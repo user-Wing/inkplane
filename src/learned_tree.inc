@@ -1,0 +1,1 @@
+return (f[3]<=51 ? (f[3]<=23 ? (f[3]<=16 ? (f[6]<=3 ? (f[0]<=16 ? true : false) : (f[4]<=0 ? false : true)) : (f[1]<=0 ? (f[6]<=5 ? true : false) : true)) : (f[0]<=16 ? (f[6]<=6 ? (f[0]<=8 ? true : false) : false) : false)) : (f[0]<=8 ? (f[6]<=27 ? (f[6]<=10 ? (f[6]<=6 ? true : false) : false) : false) : false));

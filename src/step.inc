@@ -1,0 +1,208 @@
+  // Two-color antialiased geometry, fitted to a single chroma component.
+  // The decoder reads only the signaled geometry, causal chroma and residual.
+  struct StepGeom {
+    int axis = 0, a = 0, slope = 0, span = 0, l0 = 0, l1 = 0;
+    bool band = false, valid = false;
+  };
+
+  bool stepExtent(int x, int y, int bw, int bh) const {
+    const int side = max(bw, bh);
+    return (side == 8 || side == 16) && x <= w - bw && y <= h - bh;
+  }
+
+  static int stepWeight(const StepGeom& p, int u, int v) {
+    const int half = 4 + (abs(p.slope) + 1) / 2;
+    const auto aa = [&](int pos) {
+      static constexpr auto table = [] {
+        std::array<std::array<int,17>,5> t{};
+        for (int r=4; r<=8; ++r)
+          for (int p=-8; p<=8; ++p)
+            t[r-4][p+8] = p <= -r ? 0 : p >= r ? 256 : ((p+r)*256+r)/(2*r);
+        return t;
+      }();
+      return table[half-4][clampi(pos,-8,8)+8];
+    };
+    const int pos = 8 * v - p.a - p.slope * u;
+    return aa(pos) - (p.band ? aa(pos - p.span) : 0);
+  }
+
+  int stepQuant() const { return max(1, (q + 2) / 4); }
+
+  std::array<int, 2> stepAnchors(int x, int y, int bw, int bh, int dc, const StepGeom& p) const {
+    int sum[2]{}, count[2]{};
+    auto add = [&](int i, int j) {
+      const int f = stepWeight(p, p.axis ? j : i, p.axis ? i : j);
+      if (f > 64 && f < 192) return;
+      const int c = f >= 192;
+      sum[c] += ref(x + i, y + j);
+      ++count[c];
+    };
+    if (y) for (int i = 0; i < bw; ++i) add(i, -1);
+    if (x) for (int j = 0; j < bh; ++j) add(-1, j);
+    return {count[0] ? (sum[0] + count[0] / 2) / count[0] : dc,
+            count[1] ? (sum[1] + count[1] / 2) / count[1] : dc};
+  }
+
+  int stepPhase(int x, int y, int axis, int other, int slope) const {
+    int best = 0, start = 4 * (other - 1);
+    if (!(axis ? y : x)) return start;
+    const auto at = [&](int v) { return axis ? ref(x + v, y - 1) : ref(x - 1, y + v); };
+    for (int v = 1; v < other; ++v) {
+      const int mag = abs(at(v) - at(v - 1));
+      if (mag > best) { best = mag; start = 8 * v - 4 + slope; }
+    }
+    return start;
+  }
+
+#include "step_model.inc"
+
+  // Finite order-0 Exp-Golomb magnitude. Omit the final prefix zero if the
+  // next group cannot be reached; reject unused remainders in the last group.
+  static int stepUnsigned(AC& coder, int value, int limit, int base) {
+    ck(limit >= 0 && limit <= 65535 && (!coder.enc || (value >= 0 && value <= limit)));
+    const int a = coder.enc ? value + 1 : 1;
+    int n = 0;
+    while ((2 << n) <= limit + 1 && coder.bit(base + min(n, 6), a >= (2 << n))) ++n;
+    const int decoded = (1 << n) - 1 + (n ? coder.fixed(base + 7, n, a) : 0);
+    ck(decoded <= limit);
+    return decoded;
+  }
+
+  static int stepSigned(AC& coder, int value, int lo, int hi, int base) {
+    ck(lo <= hi && (!coder.enc || (lo <= value && value <= hi)));
+    const int mag = stepUnsigned(coder, coder.enc ? abs(value) : 0, max(-lo, hi), base);
+    const int written = mag && coder.bit(base + 23, value < 0) ? -mag : mag;
+    ck(written >= lo && written <= hi);
+    return written;
+  }
+
+  struct StepRecord { StepGeom shape; std::array<int,2> color; };
+  StepRecord stepParameters(AC& coder, int x, int y, int bw, int bh, int dc, int cls,
+                            StepGeom p, const StepPeers& peers, bool model) const {
+    NtPhaseScope ntGeometry(coder.ntTrace, ntStepGeom);
+    coder.bucket = B_GEOM;
+    const StepPeer* ref = nullptr;
+    if (model && peers.count) {
+      const auto& first = peers.p[0].shape;
+      p.band = first.band ^ (coder.bit(CX_STEP_MODEL_BAND + 2 * cls + first.band, p.band != first.band) != 0);
+      p.axis = first.axis ^ coder.bit(CX_STEP_MODEL_AXIS + 2 * p.band + (p.band == first.band), p.axis ^ first.axis);
+      for (int i = 0; i < peers.count; ++i) {
+        const auto& peer = peers.p[i];
+        if (p.band == peer.shape.band && p.axis == peer.shape.axis) { ref = &peer; break; }
+      }
+    } else {
+      p.band = coder.bit(CX_STEP_BAND + cls, p.band) != 0;
+      p.axis = coder.bit(CX_STEP_AXIS + int(p.band), p.axis);
+    }
+    const int start = ref ? CX_STEP_MODEL_PARAM : CX_STEP_PARAM;
+    auto delta = [&](int value, int prediction, int lo, int hi, int group) {
+      return prediction + stepSigned(coder, value - prediction, lo - prediction, hi - prediction, start + 24 * group);
+    };
+    p.slope = delta(p.slope, ref ? ref->shape.slope : 0, -8, 8, 0);
+    const int len = p.axis ? bh : bw, other = p.axis ? bw : bh;
+    const int base = ref ? ref->shape.a : stepPhase(x, y, p.axis, other, p.slope);
+    p.a = delta(p.a, base, -8 * len, 8 * (len + other), 1);
+    p.span = !p.band ? 0 : ref ? delta(p.span, ref->shape.span, 4, 8 * other, 2)
+                              : 4 + stepUnsigned(coder, p.span - 4, 8 * other - 4, start + 48);
+    const auto a = stepAnchors(x, y, bw, bh, dc, p);
+    const int s = stepQuant();
+    NtPhaseScope ntColors(coder.ntTrace, ntStepColors);
+    p.l0 = delta(p.l0, ref ? stepLevel(ref->c0, a[0]) : 0, -a[0] / s, (mx - a[0]) / s, 3);
+    p.l1 = delta(p.l1, ref ? stepLevel(ref->c1, a[1]) : 0, -a[1] / s, (mx - a[1]) / s, 4);
+    const int c0 = a[0] + s * p.l0, c1 = a[1] + s * p.l1;
+    ck(c0 != c1);
+    return {p, {c0, c1}};
+  }
+
+  StepState stepCodedLeaf(int x, int y, int bw, int bh, int dc, int cls, const StepGeom& p, const StepPeers& peers) {
+    const double prior = rectDiag ? io.cost[B_GEOM] : 0.0;
+    AC* dest = io.mirror;
+    // Only a step-model switch changes the number and meaning of parameter
+    // bits. Mirror other commands normally; this one re-emits the record.
+    if (stepMirrorTools) io.mirror = nullptr;
+    const StepRecord record = stepParameters(io, x, y, bw, bh, dc, cls, p, peers, railTools & T_STEP_MODEL);
+    io.mirror = dest;
+    if (stepMirrorTools) {
+      ck(dest);
+      const auto mirror = stepParameters(*dest, x, y, bw, bh, dc, cls, record.shape, peers, stepMirrorTools & T_STEP_MODEL);
+      ck(mirror.color == record.color);
+    }
+    if (rectDiag) stepParameterBits += io.cost[B_GEOM] - prior;
+    const auto& g = record.shape;
+    const int slot = (bw != bh) ? 3 : 0;
+    ++stepCounts[slot + 1];
+    stepCounts[slot + 2] += g.band;
+    int pr[16 * 16];
+    for (int j = 0; j < bh; ++j)
+      for (int i = 0; i < bw; ++i) {
+        const int f = stepWeight(g, g.axis ? j : i, g.axis ? i : j);
+        pr[j * bw + i] = ((256 - f) * record.color[0] + f * record.color[1] + 128) / 256;
+      }
+    NtFamilyScope ntMode(io.ntTrace, g.band ? ntBand : ntStep);
+    codeLeaf(x, y, bw, bh, 0, pr);
+    return stepState(g, x, y, record.color);
+  }
+
+#include "cached_fit.inc"
+#include "step_fit.inc"
+
+  void stepLeaf(int x, int y, int bw, int bh, int dc, int fallback) {
+    const int rect = bw != bh, cls = 2 * rect + (max(bw, bh) == 16);
+    const StepPeers peers = stepPeers(x, y, bw, bh);
+    const int ctx = stepSelectorCtx(cls, (railTools & T_STEP_MODEL) ? peers.count : 0);
+    const int mirrorCtx = stepMirrorTools ? stepSelectorCtx(cls, (stepMirrorTools & T_STEP_MODEL) ? peers.count : 0) : -1;
+    auto emit = [&](const StepGeom& p) {
+      ++stepCounts[3 * rect];
+      io.bucket = B_GEOM;
+      const double prior = rectDiag ? io.cost[B_GEOM] : 0.0;
+      const bool use = ntTagged(io.ntTrace, ntStepUse, [&] { return io.bit(ctx, p.valid, mirrorCtx); }) != 0;
+      if (rectDiag) stepControlBits += io.cost[B_GEOM] - prior;
+      if (!use) railLeaf(x, y, bw, bh, dc, fallback);
+      else {
+        const StepState mode = stepCodedLeaf(x, y, bw, bh, dc, cls, p, peers);
+        leafHistory(x, y, bw, bh, fallback, 0, &mode);
+      }
+    };
+    if (!(enc && stepMode && (rd || partRd || pixelRdoq))) { emit({}); return; }
+    std::array<StepGeom,4> picks{};
+    if (!omitStep(x,y,bw,bh)) {
+      ++stepFits;
+      if (profile && (stepFits % 64) == 0) {
+        const auto start = FrameClock::now();
+        picks = stepProposals(x,y,bw,bh,dc);
+        fitSampleMs += msSince(start);
+        ++fitSamples;
+      } else {
+        picks = stepProposals(x,y,bw,bh,dc);
+      }
+    }
+    const auto carry = searchStepCarry ? stepCarryPicks(x, y, bw, bh, dc, peers) : std::array<StepGeom,4>{};
+    const auto available = [](const auto& a) {
+      return std::any_of(a.begin(), a.end(), [](const StepGeom& p) { return p.valid; });
+    };
+    if (!available(picks) && !available(carry)) {
+      emit({});
+      return;
+    }
+    auto& entry = stepTrials.entry;
+    auto& winner = stepTrials.winner;
+    entry.p = winner.p = this;
+    entry.snapshot(x, y, bw, true, SIZE_MAX, bh);
+    const double prior = io.rdBits();
+    emit({});
+    double best = rdObjective(blockSse(x, y, bw, bh), io.rdBits() - prior);
+    winner.snapshot(x, y, bw, true, entry.state.pos / 8, bh);
+    const auto trial = [&](const StepGeom& p) {
+      if (!p.valid) return;
+      entry.restore(x, y, bw);
+      emit(p);
+      const double j = rdObjective(blockSse(x, y, bw, bh), io.rdBits() - prior);
+      if (j < best) {
+        best = j;
+        winner.snapshot(x, y, bw, true, entry.state.pos / 8, bh);
+      }
+    };
+    for (const StepGeom& p : picks) trial(p);
+    for (const StepGeom& p : carry) trial(p);
+    winner.restore(x, y, bw);
+  }

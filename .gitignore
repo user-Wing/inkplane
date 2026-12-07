@@ -1,0 +1,38 @@
+# Build outputs (never commit)
+build/
+src/*.obj
+src/*.exe
+src/*.dll
+src/*.lib
+src/*.pdb
+src/*_shader.h
+src/inkz.lib
+*.obj
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+
+# Generated / runtime artefacts
+__pycache__/
+*.pyc
+*.ic3s
+*.ipl
+*.yuv
+*.y4m
+*.raw
+*.gray
+*.bin
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.avif
+
+# Local experiment trees that must never leak into the release
+results/
+corpus/
+runs/
+tests/output/
