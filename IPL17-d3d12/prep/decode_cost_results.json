@@ -1,0 +1,164 @@
+{
+  "measured": {
+    "ctx_steps": {
+      "source": "C:\\Private\\Open Source Projects\\InkPlane-Lab\\IPL17-d3d12\\work\\ctx-steps\\083de90a97cd18c79b4f5811\\steps.json",
+      "image": "083de90a97cd18c79b4f5811",
+      "stages": {
+        "g_a": 18.894221500493586,
+        "h_a_h_s": 1.048981700092554,
+        "s1_2steps": 2.4909958001226187,
+        "s2_3steps": 2.3713574009016156,
+        "s3_6steps": 30.790510998107493
+      },
+      "context_total_s": 35.65286419913173,
+      "per_iteration_s": {
+        "s10": 0.0007954994216561317,
+        "s11": 2.4902003007009625,
+        "s20": 0.8030302999541163,
+        "s21": 0.7740890001878142,
+        "s22": 0.794238100759685,
+        "s30": 5.086007199250162,
+        "s31": 4.944998600520194,
+        "s32": 5.161997199989855,
+        "s33": 5.195119199343026,
+        "s34": 5.281493899412453,
+        "s35": 5.1208948995918036
+      },
+      "invocation_cost_s": {
+        "s1": 2.4902003007009625,
+        "s2": 0.7904524669672052,
+        "s3": 5.1317518330179155
+      },
+      "hyper_only_cost_s": {
+        "s1_it0": 0.0007954994216561317
+      }
+    },
+    "native4k": {
+      "source": "C:\\Private\\Open Source Projects\\InkPlane-Lab\\IPL17-d3d12\\work\\native4k\\all.json",
+      "n_images": 20,
+      "stages_agg": {
+        "g_a": {
+          "mean": 19.688,
+          "min": 17.44,
+          "max": 22.05,
+          "n": 20
+        },
+        "h_a_h_s": {
+          "mean": 1.0635000000000001,
+          "min": 0.96,
+          "max": 1.16,
+          "n": 20
+        },
+        "context_10step": {
+          "mean": 34.914,
+          "min": 31.45,
+          "max": 40.13,
+          "n": 20
+        },
+        "rans_encode": {
+          "mean": 1.603,
+          "min": 1.38,
+          "max": 1.95,
+          "n": 20
+        },
+        "dec_hyper": {
+          "mean": 0.808,
+          "min": 0.73,
+          "max": 0.91,
+          "n": 20
+        },
+        "dec_context_rans": {
+          "mean": 35.9985,
+          "min": 32.58,
+          "max": 40.23,
+          "n": 20
+        },
+        "g_s": {
+          "mean": 21.055,
+          "min": 18.09,
+          "max": 26.77,
+          "n": 20
+        }
+      },
+      "encode_s_mean": 57.268,
+      "decode_s_mean": 57.861
+    },
+    "invocation_cost_train_res": {
+      "s1": 0.012528300285339355,
+      "s2": 0.012490300461649895,
+      "s3": 0.04906939994543791
+    }
+  },
+  "schedules": {
+    "teacher-10": {
+      "schedule": [
+        1,
+        3,
+        6
+      ],
+      "context_network_s": 35.65206869971007,
+      "dec_hyper_s": 0.808,
+      "rans_decode_s": 1.603,
+      "g_s_s": 21.055,
+      "colour_s": 0.15,
+      "decode_total_s": 59.26806869971007,
+      "speedup_vs_teacher": null
+    },
+    "A-4": {
+      "schedule": [
+        1,
+        1,
+        2
+      ],
+      "context_network_s": 13.544156433703998,
+      "dec_hyper_s": 0.808,
+      "rans_decode_s": 1.603,
+      "g_s_s": 21.055,
+      "colour_s": 0.15,
+      "decode_total_s": 37.160156433703996,
+      "speedup_vs_teacher": 1.594935931054218
+    },
+    "B-3": {
+      "schedule": [
+        1,
+        1,
+        1
+      ],
+      "context_network_s": 8.412404600686083,
+      "dec_hyper_s": 0.808,
+      "rans_decode_s": 1.603,
+      "g_s_s": 21.055,
+      "colour_s": 0.15,
+      "decode_total_s": 32.02840460068608,
+      "speedup_vs_teacher": 1.850484575758122
+    },
+    "C-4": {
+      "schedule": [
+        1,
+        2,
+        1
+      ],
+      "context_network_s": 9.202857067653287,
+      "dec_hyper_s": 0.808,
+      "rans_decode_s": 1.603,
+      "g_s_s": 21.055,
+      "colour_s": 0.15,
+      "decode_total_s": 32.81885706765328,
+      "speedup_vs_teacher": 1.805915074298108
+    },
+    "D-2": {
+      "schedule": [
+        1,
+        1,
+        0
+      ],
+      "context_network_s": 3.2806527676681676,
+      "dec_hyper_s": 0.808,
+      "rans_decode_s": 1.603,
+      "g_s_s": 21.055,
+      "colour_s": 0.15,
+      "decode_total_s": 26.896652767668165,
+      "speedup_vs_teacher": 2.2035481222018385
+    }
+  }
+}

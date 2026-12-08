@@ -1,0 +1,83 @@
+{
+  "teacher-10": {
+    "min_res": 256,
+    "per_resolution": {
+      "64": false,
+      "96": false,
+      "128": false,
+      "160": false,
+      "192": false,
+      "256": true,
+      "320": false,
+      "384": false,
+      "512": true
+    },
+    "first_error": "RuntimeError: The size of tensor a (3) must match the size of tensor b (2) at non-singleton dimension 3",
+    "min_res_eval": 256
+  },
+  "A-4": {
+    "min_res": 256,
+    "per_resolution": {
+      "64": false,
+      "96": false,
+      "128": false,
+      "160": false,
+      "192": false,
+      "256": true,
+      "320": false,
+      "384": false,
+      "512": true
+    },
+    "first_error": "RuntimeError: The size of tensor a (3) must match the size of tensor b (2) at non-singleton dimension 3"
+  },
+  "B-3": {
+    "min_res": 256,
+    "per_resolution": {
+      "64": false,
+      "96": false,
+      "128": false,
+      "160": false,
+      "192": false,
+      "256": true,
+      "320": false,
+      "384": false,
+      "512": true
+    },
+    "first_error": "RuntimeError: The size of tensor a (3) must match the size of tensor b (2) at non-singleton dimension 3",
+    "min_res_eval": 256
+  },
+  "C-4": {
+    "min_res": 256,
+    "per_resolution": {
+      "64": false,
+      "96": false,
+      "128": false,
+      "160": false,
+      "192": false,
+      "256": true,
+      "320": false,
+      "384": false,
+      "512": true
+    },
+    "first_error": "RuntimeError: The size of tensor a (3) must match the size of tensor b (2) at non-singleton dimension 3"
+  },
+  "D-2": {
+    "min_res": 256,
+    "per_resolution": {
+      "64": false,
+      "96": false,
+      "128": false,
+      "160": false,
+      "192": false,
+      "256": true,
+      "320": false,
+      "384": false,
+      "512": true
+    },
+    "first_error": "RuntimeError: The size of tensor a (3) must match the size of tensor b (2) at non-singleton dimension 3"
+  },
+  "constraint": {
+    "min_res_exact": 256,
+    "reason": "attn_s1 window_size=4 at latent/4 and attn_s2/attn_s3 window_size=8 at latent/2 and latent/1 respectively; einops rearrange in HPCM_Large.py:163-164 needs the spatial dims divisible by the window size"
+  }
+}

@@ -1,0 +1,134 @@
+{
+  "mask_algebra": {
+    "latent_shape": [
+      1,
+      320,
+      16,
+      16
+    ],
+    "s1": {
+      "res": [
+        4,
+        4
+      ],
+      "n_masks": 2,
+      "support_per_mask": [
+        2560,
+        2560
+      ],
+      "support_total": 5120,
+      "latent_elems": 81920,
+      "mask_covers_all_coeffs": true
+    },
+    "s2": {
+      "res": [
+        8,
+        8
+      ],
+      "n_masks_total": 4,
+      "n_masks_used": 3,
+      "support_per_mask": [
+        5120,
+        5120,
+        5120,
+        5120
+      ],
+      "support_used_total": 15360,
+      "all_masks_total": 20480,
+      "partition_complete": true,
+      "overlap_max": 0
+    },
+    "s3": {
+      "res": [
+        16,
+        16
+      ],
+      "n_masks_total": 8,
+      "n_masks_used": 6,
+      "support_per_mask": [
+        10240,
+        10240,
+        10240,
+        10240,
+        10240,
+        10240,
+        10240,
+        10240
+      ],
+      "support_used_total": 61440,
+      "all_masks_total": 81920,
+      "partition_complete": true,
+      "overlap_max": 0
+    }
+  },
+  "schedules": {
+    "teacher-10": {
+      "max_abs_latent_diff": 0.0,
+      "roundtrip_exact": true,
+      "y_bytes": 25928,
+      "z_bytes": 212,
+      "bpp": 3.19091796875,
+      "n_groups": 11
+    },
+    "A-4": {
+      "max_abs_latent_diff": 0.0,
+      "roundtrip_exact": true,
+      "y_bytes": 40936,
+      "z_bytes": 212,
+      "bpp": 5.02294921875,
+      "n_groups": 11,
+      "ctx": [
+        1,
+        1,
+        2
+      ],
+      "bpp_ratio_vs_teacher": 1.5741392501912777
+    },
+    "B-3": {
+      "max_abs_latent_diff": 0.0,
+      "roundtrip_exact": true,
+      "y_bytes": 42720,
+      "z_bytes": 212,
+      "bpp": 5.24072265625,
+      "n_groups": 11,
+      "ctx": [
+        1,
+        1,
+        1
+      ],
+      "bpp_ratio_vs_teacher": 1.6423871461361899
+    },
+    "C-4": {
+      "max_abs_latent_diff": 0.0,
+      "roundtrip_exact": true,
+      "y_bytes": 39964,
+      "z_bytes": 212,
+      "bpp": 4.904296875,
+      "n_groups": 11,
+      "ctx": [
+        1,
+        2,
+        1
+      ],
+      "bpp_ratio_vs_teacher": 1.5369548584544759
+    },
+    "D-2": {
+      "max_abs_latent_diff": 0.0,
+      "roundtrip_exact": true,
+      "y_bytes": 110584,
+      "z_bytes": 212,
+      "bpp": 13.52490234375,
+      "n_groups": 11,
+      "ctx": [
+        1,
+        1,
+        0
+      ],
+      "bpp_ratio_vs_teacher": 4.2385615914307575
+    }
+  },
+  "teacher_equivalence": {
+    "max_abs_recon_diff": 0.0,
+    "identical": true
+  }
+}

@@ -1,0 +1,146 @@
+{
+  "teacher_named_params_upstream": 89709203,
+  "teacher_params_with_adaptive": 89718803,
+  "adaptor_params": 922560,
+  "adaptive_total": 9600,
+  "schedules": [
+    {
+      "schedule": "teacher-10",
+      "ctx": [
+        1,
+        3,
+        6
+      ],
+      "dropped_adaptors_s1": 0,
+      "dropped_adaptors_s2": 0,
+      "dropped_adaptors_s3": 0,
+      "dropped_adaptors_total": 0,
+      "dropped_state_dict_keys": 0,
+      "student_params": 89718803,
+      "pct_of_teacher": 100.0,
+      "dropped_key_list": []
+    },
+    {
+      "schedule": "A-4",
+      "ctx": [
+        1,
+        1,
+        2
+      ],
+      "dropped_adaptors_s1": 0,
+      "dropped_adaptors_s2": 2,
+      "dropped_adaptors_s3": 4,
+      "dropped_adaptors_total": 6,
+      "dropped_state_dict_keys": 12,
+      "student_params": 84183443,
+      "pct_of_teacher": 93.83032339385981,
+      "dropped_key_list": [
+        "y_spatial_prior_adaptor_list_s2.1.weight",
+        "y_spatial_prior_adaptor_list_s2.1.bias",
+        "y_spatial_prior_adaptor_list_s2.2.weight",
+        "y_spatial_prior_adaptor_list_s2.2.bias",
+        "y_spatial_prior_adaptor_list_s3.2.weight",
+        "y_spatial_prior_adaptor_list_s3.2.bias",
+        "y_spatial_prior_adaptor_list_s3.3.weight",
+        "y_spatial_prior_adaptor_list_s3.3.bias",
+        "y_spatial_prior_adaptor_list_s3.4.weight",
+        "y_spatial_prior_adaptor_list_s3.4.bias",
+        "y_spatial_prior_adaptor_list_s3.5.weight",
+        "y_spatial_prior_adaptor_list_s3.5.bias"
+      ]
+    },
+    {
+      "schedule": "B-3",
+      "ctx": [
+        1,
+        1,
+        1
+      ],
+      "dropped_adaptors_s1": 0,
+      "dropped_adaptors_s2": 2,
+      "dropped_adaptors_s3": 5,
+      "dropped_adaptors_total": 7,
+      "dropped_state_dict_keys": 14,
+      "student_params": 83260883,
+      "pct_of_teacher": 92.80204395950311,
+      "dropped_key_list": [
+        "y_spatial_prior_adaptor_list_s2.1.weight",
+        "y_spatial_prior_adaptor_list_s2.1.bias",
+        "y_spatial_prior_adaptor_list_s2.2.weight",
+        "y_spatial_prior_adaptor_list_s2.2.bias",
+        "y_spatial_prior_adaptor_list_s3.1.weight",
+        "y_spatial_prior_adaptor_list_s3.1.bias",
+        "y_spatial_prior_adaptor_list_s3.2.weight",
+        "y_spatial_prior_adaptor_list_s3.2.bias",
+        "y_spatial_prior_adaptor_list_s3.3.weight",
+        "y_spatial_prior_adaptor_list_s3.3.bias",
+        "y_spatial_prior_adaptor_list_s3.4.weight",
+        "y_spatial_prior_adaptor_list_s3.4.bias",
+        "y_spatial_prior_adaptor_list_s3.5.weight",
+        "y_spatial_prior_adaptor_list_s3.5.bias"
+      ]
+    },
+    {
+      "schedule": "C-4",
+      "ctx": [
+        1,
+        2,
+        1
+      ],
+      "dropped_adaptors_s1": 0,
+      "dropped_adaptors_s2": 1,
+      "dropped_adaptors_s3": 5,
+      "dropped_adaptors_total": 6,
+      "dropped_state_dict_keys": 12,
+      "student_params": 84183443,
+      "pct_of_teacher": 93.83032339385981,
+      "dropped_key_list": [
+        "y_spatial_prior_adaptor_list_s2.2.weight",
+        "y_spatial_prior_adaptor_list_s2.2.bias",
+        "y_spatial_prior_adaptor_list_s3.1.weight",
+        "y_spatial_prior_adaptor_list_s3.1.bias",
+        "y_spatial_prior_adaptor_list_s3.2.weight",
+        "y_spatial_prior_adaptor_list_s3.2.bias",
+        "y_spatial_prior_adaptor_list_s3.3.weight",
+        "y_spatial_prior_adaptor_list_s3.3.bias",
+        "y_spatial_prior_adaptor_list_s3.4.weight",
+        "y_spatial_prior_adaptor_list_s3.4.bias",
+        "y_spatial_prior_adaptor_list_s3.5.weight",
+        "y_spatial_prior_adaptor_list_s3.5.bias"
+      ]
+    },
+    {
+      "schedule": "D-2",
+      "ctx": [
+        1,
+        1,
+        0
+      ],
+      "dropped_adaptors_s1": 0,
+      "dropped_adaptors_s2": 2,
+      "dropped_adaptors_s3": 6,
+      "dropped_adaptors_total": 8,
+      "dropped_state_dict_keys": 16,
+      "student_params": 82338323,
+      "pct_of_teacher": 91.77376452514642,
+      "dropped_key_list": [
+        "y_spatial_prior_adaptor_list_s2.1.weight",
+        "y_spatial_prior_adaptor_list_s2.1.bias",
+        "y_spatial_prior_adaptor_list_s2.2.weight",
+        "y_spatial_prior_adaptor_list_s2.2.bias",
+        "y_spatial_prior_adaptor_list_s3.0.weight",
+        "y_spatial_prior_adaptor_list_s3.0.bias",
+        "y_spatial_prior_adaptor_list_s3.1.weight",
+        "y_spatial_prior_adaptor_list_s3.1.bias",
+        "y_spatial_prior_adaptor_list_s3.2.weight",
+        "y_spatial_prior_adaptor_list_s3.2.bias",
+        "y_spatial_prior_adaptor_list_s3.3.weight",
+        "y_spatial_prior_adaptor_list_s3.3.bias",
+        "y_spatial_prior_adaptor_list_s3.4.weight",
+        "y_spatial_prior_adaptor_list_s3.4.bias",
+        "y_spatial_prior_adaptor_list_s3.5.weight",
+        "y_spatial_prior_adaptor_list_s3.5.bias"
+      ]
+    }
+  ]
+}
