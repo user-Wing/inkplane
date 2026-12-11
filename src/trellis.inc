@@ -52,20 +52,28 @@
       int group = 0;
       for (; group < maxGroup; ++group) {
         const bool more = end >= (2 << group);
-        bits += price(CX_REV_EOB_PREFIX + 10*s + group,more);
+        bits += price(eobPrefix(s,g) + group,more);
         if (!more) break;
       }
       if (group < maxGroup)
         for (int j = 0; j < group; ++j)
-          bits += price(CX_REV_EOB_LOW + 10*s + j,((end >> (group-1-j)) & 1) != 0);
+          bits += price(eobLow(s) + j,((end >> (group-1-j)) & 1) != 0);
       return bits;
     };
-    const auto levelBits = [&](int ctx, int band, int level) {
+    const auto levelBits = [&](int ctx, int band, int level, int tail) {
       float bits = price(ctx+1,level>1);
       if (level == 1) return bits;
       bits += price(ctx+2,level>2);
       if (level == 2) return bits;
-      const int m = level - 2;
+      int m=level-2;
+      if (tail>=0) {
+        for (int i=0;i<6;++i) {
+          const bool more=level>i+3;
+          bits+=price(tail+i,more);
+          if (!more) return bits;
+        }
+        m=level-8;
+      }
       int lg = 0;
       for (int r=m; r>1; r>>=1) bits += price(cxLevel(band,lg++),true);
       bits += price(cxLevel(band,lg),false);
@@ -75,10 +83,10 @@
 
     struct Path {
       float score = HUGE_VALF;
-      array<uint64_t,2> clipped{};
+      array<uint64_t,4> clipped{};
       int level = 0, predecessor = -1;
       int tap(int pos) const {
-        return pos < 0 ? 0 : int((clipped[pos/32] >> (2*(pos%32))) & 3);
+        return pos < 0 ? 0 : int((clipped[pos/21] >> (3*(pos%21))) & 7);
       }
     };
     struct Choice { int level, predecessor; };
@@ -98,7 +106,13 @@
       const float ratio=magnitude/float(qs[i]);
       const float signBits=price(cxSign(i),target[i]<0);
       const auto expand = [&](const Path& curr, int st, int from, bool starting) {
-        const int ctx=base+3*min(4,curr.tap(a)+curr.tap(b)+curr.tap(c));
+        const int ctx=modeledResidual() ? modeledBase(u,v,bw,bh,band,[&](int p){return curr.tap(p);})
+                         : starting ? finalLevelCtx(k,n,s,base) : base+3*min(4,curr.tap(a)+curr.tap(b)+curr.tap(c));
+        int tail=-1;
+        if (rangeTail()) {
+          const int near=(u+1<bw?curr.tap(i+1):0)+(v+1<bh?curr.tap(i+bw):0)+curr.tap(c);
+          tail=CX_R_TAIL+6*(min(2,(band+1)/2)*5+min(4,(near+1)/2));
+        }
         const float center=ratio+(dependent && (st&2) ? .5f : 0.f);
         const int nearest=int(center+.5f);
         const int other=nearest+(center<nearest ? -1 : 1);
@@ -109,7 +123,7 @@
           if (!m && starting) continue;
           const float amp=float(dependent ? latticeMagnitude(st,m,qs[i]) : I(m)*qs[i]);
           const float bits=(starting ? 0.f : price(ctx,m!=0)) +
-              (m ? signBits+levelBits(ctx,min(5,band),m) : 0.f);
+              (m ? signBits+levelBits(ctx,min(5,band),m,tail) : 0.f);
           const float score=curr.score + (amp-2.f*magnitude)*amp + lambda*bits;
           const int to=dependent ? nextQuantState(st,m) : 0;
           if (score < next[to].score) {
@@ -117,7 +131,7 @@
             next[to].score=score;
             next[to].level=m;
             next[to].predecessor=from;
-            next[to].clipped[i/32] |= uint64_t(min(3,m)) << (2*(i%32));
+            next[to].clipped[i/21] |= uint64_t(min(modeledResidual() ? 5 : 3,m)) << (3*(i%21));
           }
         }
       };

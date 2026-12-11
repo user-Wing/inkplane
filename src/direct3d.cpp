@@ -196,6 +196,11 @@ static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Acti
     return true;
   };
   const size_t outBytes = out.readBytes(native != nullptr), aligned = (bytes + 3) & ~size_t(3);
+  D3D12_FEATURE_DATA_ARCHITECTURE1 architecture{};
+  const char* useUma=std::getenv("INKPLANE_SPEED_UMA");
+  const bool shared=useUma && *useUma=='1' && !native && !view &&
+    SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1,&architecture,sizeof(architecture))) && architecture.UMA;
+  const bool copyInput=(!native || view) && !shared;
   const size_t timestampOffset = (outBytes+7) & ~size_t(7);
   auto& input = session.upload;
   auto& output = session.output;
@@ -224,7 +229,7 @@ static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Acti
   reserve(output,outBytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   UINT64 ticks[8];
   reserve(staging,timestampOffset+sizeof(ticks),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
-  if (!native || view) reserve(session.localSource,view ? uploadBytes : aligned,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_NONE);
+  if (copyInput) reserve(session.localSource,view ? uploadBytes : aligned,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_NONE);
   auto scratch=[&](ComPtr<ID3D12Resource>& r,size_t n) {
     reserve(r,n,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   };
@@ -242,7 +247,7 @@ static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Acti
   times.upload = msSince(t);
   t = FrameClock::now();
   list->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
-  if (!native || view) {
+  if (copyInput) {
     list->CopyBufferRegion(session.localSource.Get(),0,input.Get(),0,view ? uploadBytes : aligned);
     D3D12_RESOURCE_BARRIER ready{};
     ready.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -252,7 +257,7 @@ static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Acti
   }
   list->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
   list->SetComputeRootSignature(session.root.Get());
-  auto* current=(!native || view) ? session.localSource.Get() : input.Get();
+  auto* current=copyInput ? session.localSource.Get() : input.Get();
   auto pass=[&](uint32_t mode,ID3D12Resource* target,uint32_t srcW,uint32_t dstW,uint32_t dstH,uint32_t offset,uint32_t stride) {
     const uint32_t args[]={srcW,yFirst && mode==1 ? view->contentH : view->h,dstW,dstH,
                            yFirst && mode==2 ? view->w : view->contentW,view->contentH,mode,
@@ -328,7 +333,7 @@ static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Acti
   times.unpack = msSince(t);
   times.read = times.wait + times.unpack;
   auto elapsed = [&](int i) { return 1000.0 * (ticks[i+1]-ticks[i]) / session.frequency; };
-  times.copyIn = !native || view ? elapsed(0) : 0;
+  times.copyIn = copyInput ? elapsed(0) : 0;
   auto duration=[&](int a,int b) { return 1000.0*(ticks[b]-ticks[a])/session.frequency; };
   times.color=color ? duration(1,5) : 0;
   times.horizontal=horizontal ? (yFirst ? duration(6,7) : duration(5,6)) : 0;

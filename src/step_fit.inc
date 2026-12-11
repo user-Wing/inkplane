@@ -6,8 +6,9 @@
     if (!enc || stepMode < 1 || bw < 4 || bh < 4 || side < 8 || side > 16 ||
         x < 0 || y < 0 || x > w - bw || y > h - bh) return answer;
     if (fineFrame) {
-      const auto& line = fineFrame->lineAt(finePlane,gpuX+x,gpuY+y,bw,bh);
       ++fineLookups;
+      for (int slot=0;slot<2;++slot) {
+      const auto& line=fineFrame->lineAt(finePlane,gpuX+x,gpuY+y,bw,bh,slot!=0);
       if (line.levels) {
         StepGeom p;
         p.axis = line.axis(); p.a = line.intercept(); p.slope = line.slope();
@@ -18,6 +19,7 @@
         p.valid = anchors[0] + p.l0*stepQuant() != anchors[1] + p.l1*stepQuant();
         answer[2*int(p.band) + p.axis] = p;
         fineCandidates += p.valid;
+      }
       }
       return answer;
     }

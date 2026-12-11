@@ -27,6 +27,7 @@
 
 #include <immintrin.h>
 #include "residual_simd.hpp"
+#include "speed_kernels.hpp"
 
 // For the four DCT matrices, width * max(abs(weight)) <= 1024.
 // The largest 10-bit two-pass dot sum is therefore at most 1023 * 1024^2.
@@ -77,11 +78,7 @@ static uint32_t getLE(const V& v, size_t o, int n) {
   return a;
 }
 static uint32_t crc32part(uint32_t c, const V& v, size_t start, size_t end) {
-  for (size_t j = start; j < end; ++j) {
-    c ^= v[j];
-    for (int i = 0; i < 8; ++i) c = (c >> 1) ^ ((0u - (c & 1)) & 0xedb88320u);
-  }
-  return c;
+  return ~uint32_t(::crc32(uLong(~c),v.data()+start,uInt(end-start)));
 }
 static uint32_t crc32(const V& v, size_t start = 0) { return ~crc32part(~0u, v, start, v.size()); }
 static inline int rnd(I a, I n) { return a >= 0 ? int((a + n / 2) / n) : -int((-a + n / 2) / n); }
@@ -94,12 +91,58 @@ enum SyntaxBucket { B_OTHER, B_GEOM, B_CBP, B_SIG, B_MODE, B_TX, B_SPLIT,
 struct AC {
   NtTrace* ntTrace = nullptr;
   bool enc;
+  int xSyntax=0;
   bool measureCost;
   uint32_t lo = 0, hi = ~0u, val = 0;
   int pending = 0;
   size_t pos = 0;
   V b;
-  vector<uint16_t> p;
+  vector<uint16_t> p,slow;
+  int cdfMode=0,stepSyntax=0;
+  vector<uint8_t> cdfAge;
+  vector<uint32_t> cdfSlow;
+  vector<int16_t> cdfLocal;
+  array<int16_t,NBUCKET> cdfMix{};
+  void enableCountCDF(int mode) {
+    ck(mode>=1 && mode<=3 && !cdfMode);
+    cdfMode=mode;
+    cdfAge.resize(p.size());
+    if (mode>=2) cdfSlow.assign(p.size(),2048u*16);
+    if (mode==3) cdfLocal.resize(p.size());
+  }
+  int wideEstimate(int c) const {
+    const int bias=cdfMode==3 ? cdfLocal[c] : cdfMix[bucket];
+    const int w=clampi(12+rnd(bias,64),1,15);
+    return (p[c]*(16-w)+int(cdfSlow[c]>>4)*w+8)>>4;
+  }
+  int countStep(int c,int x,int sh) const {
+    const int z=p[c],d=x?z:4096-z;
+    return clampi(z+(x?-1:1)*max(1,d>>sh),1,4095);
+  }
+  void advanceCDF(int c,int x) {
+    const int age=cdfAge[c];
+    cdfAge[c]=uint8_t(min(63,age+1));
+    const int fixed=(bucket==B_SIGN || bucket==B_LOW), meta=(bucket==B_MODE || bucket==B_SPLIT || bucket==B_TX);
+    if (cdfMode==1) {
+      p[c]=uint16_t(countStep(c,x, age<8?4:age<24?5:fixed?7:meta?6:5));
+      return;
+    }
+    const int l=cdfSlow[c]>>4,f=p[c],est=wideEstimate(c);
+    const int better=x?f-l:l-f;
+    int16_t& bias=cdfMode==3 ? cdfLocal[c] : cdfMix[bucket];
+    const int gain=clampi(rnd(40*better,128+(x?4096-est:est)),-80,80);
+    bias=int16_t(clampi(bias+gain-rnd(bias,160),-704,192));
+    const int z=cdfSlow[c],d=(x?0:65536)-z;
+    cdfSlow[c]=uint32_t(clampi(z+rnd(d,1<<(age<8?5:age<24?6:fixed?9:8)),16,65520));
+    p[c]=uint16_t(countStep(c,x, fixed?5:4));
+  }
+  void enableTwin() {slow.assign(p.size(),2048);}
+  int shared(int c) const {
+    if (cdfMode>=2) return wideEstimate(c);
+    if (slow.empty()) return p[c];
+    const int w=(bucket==B_SIGN || bucket==B_LOW)?6:bucket==B_SIG?3:4;
+    return (p[c]*(8-w)+slow[c]*w+4)>>3;
+  }
   // A syntax-only recoder can mirror decoded binary values into another
   // arithmetic stream. Ordinary codec operation has no mirror.
   AC* mirror = nullptr;
@@ -118,9 +161,9 @@ struct AC {
     ++pos;
   }
   void emit(int v) { put(v); while (pending) { put(1 - v); --pending; } }
-  inline int bitCore(int c, int x) {
+  inline int bitCore(int c, int x, int chance=0) {
     const size_t ntBefore = pos;
-    uint32_t pr = p[c];
+    uint32_t pr = chance ? unsigned(chance) : unsigned(shared(c));
     uint32_t mid = lo + uint32_t(((uint64_t(hi) - lo + 1) * pr) >> 12) - 1;
     if (!enc) x = val > mid;
     if (measureCost) {
@@ -129,8 +172,12 @@ struct AC {
       cost[bucket] += 12.0 - std::log2(double(px));
     }
     if (x) lo = mid + 1; else hi = mid;
-    p[c] = x ? uint16_t(p[c] - max(1, p[c] >> 5)) : uint16_t(p[c] + max(1, (4096 - p[c]) >> 5));
-    p[c] = uint16_t(clampi(p[c], 1, 4095));
+    if (cdfMode) advanceCDF(c,x);
+    else p[c]=uint16_t(countStep(c,x,5));
+    if (!slow.empty()) {
+      const int a=slow[c],d=(x?0:4096)-a;
+      slow[c]=uint16_t(clampi(a+rnd(d,128),1,4095));
+    }
     while (((lo ^ hi) & 0x80000000u) == 0) {
       if (enc) emit(lo >> 31);
       lo <<= 1; hi = (hi << 1) | 1;
@@ -153,6 +200,7 @@ struct AC {
     }
     return x;
   }
+  #include "rich_ac.inc"
   int fixed(int c, int n, int v = 0) {
     int k = 0;
     for (int i = n - 1; i >= 0; i--) k = k * 2 + bit(c + n - 1 - i, (v >> i) & 1);
@@ -269,6 +317,40 @@ static constexpr int CX_STEP_MODEL_BAND = CX_STEP_MODEL_ON + 8;  // 1259..1266: 
 static constexpr int CX_STEP_MODEL_AXIS = CX_STEP_MODEL_BAND + 8;// 1267..1270: kind x same kind
 static constexpr int CX_STEP_MODEL_PARAM = CX_STEP_MODEL_AXIS + 4;// 1271..1390: five groups of 24
 static constexpr int NCTX_STEP_MODEL = CX_STEP_MODEL_PARAM + 24 * 5;
+// Frame-level experimental syntax, from IXR1 in the frame payload.
+static constexpr int X_BLOCK=1, X_REPEAT=2, X_LINECODE=4, X_EOB=8, X_EXPLICIT=16, X_MRL=32, X_PALETTE=64, X_DPCM=128;
+static constexpr int CX_X_CFL=NCTX_STEP_MODEL, CX_X_REPEAT=CX_X_CFL+8;
+static constexpr int CX_X_EOB=CX_X_REPEAT+8, CX_X_EOB_LOW=CX_X_EOB+120;
+static constexpr int CX_X_EOB_LEVEL=CX_X_EOB_LOW+40;
+static constexpr int CX_X_EXPLICIT=CX_X_EOB_LEVEL+24, CX_X_SLOPE=CX_X_EXPLICIT+8;
+static constexpr int NCTX_X_LEGACY=CX_X_SLOPE+24;
+static constexpr int CX_N_USE=NCTX_X_LEGACY, CX_N_ID=CX_N_USE+32, CX_N_MRL=CX_N_ID+16;
+static constexpr int CX_N_PALETTE=CX_N_MRL+8, CX_N_PAL_LEVEL=CX_N_PALETTE+2;
+static constexpr int CX_N_PAL_DIFF=CX_N_PAL_LEVEL+24, CX_N_PAL_MAP=CX_N_PAL_DIFF+48;
+static constexpr int CX_N_DPCM=CX_N_PAL_MAP+16, NCTX_X_INTRA=CX_N_DPCM+4;
+static constexpr int X_DQ=256, X_COEFF5=512;
+static constexpr int CX_N_DQ=NCTX_X_INTRA, CX_N_B5=CX_N_DQ+8;
+static constexpr int NCTX_X_V5=CX_N_B5+3*16*6;
+static constexpr int X_MRL_MODEL=1024, X_FARONLY=2048, X_IBPONLY=4096, X_IBC=8192;
+static constexpr int CX_N_MRL_PEER=NCTX_X_V5, CX_N_MRL_TUPLE=CX_N_MRL_PEER+3, CX_N_MRL_SLOPE=CX_N_MRL_TUPLE+8;
+static constexpr int CX_N_IBC=CX_N_MRL_SLOPE+48, CX_N_IBC_DX=CX_N_IBC+4, CX_N_IBC_DY=CX_N_IBC_DX+24;
+static constexpr int CX_N_USE6=CX_N_IBC_DY+24, CX_N_ID6=CX_N_USE6+192, NCTX_X_V6=CX_N_ID6+48;
+static constexpr int X_IBC_LS=16384, X_IBC_1PX=32768;
+static constexpr int CX_N_REFINE=NCTX_X_V6, CX_N_DIAG=CX_N_REFINE+6, NCTX_X=CX_N_DIAG+48;
+static constexpr int X_STX=65536, X_TILE=131072, X_DEBLOCK=262144, X_TAIL=524288;
+static constexpr int NCTX_R=CX_N_DIAG+48+16+90, CX_R_STX=NCTX_X, CX_R_TAIL=CX_R_STX+16;
+static constexpr int X_TXSUB=1<<20, X_IDIF=1<<21;
+static constexpr int CX_R9_SUB=NCTX_R, NCTX_R9=CX_R9_SUB+40;
+static constexpr int X_AQ=1<<22, X_NEARDIR=1<<23;
+static constexpr int CX_R10_AQ=NCTX_R9, CX_R10_NEAR=CX_R10_AQ+12, NCTX_R10=CX_R10_NEAR+4;
+static constexpr int X_WIENER=1<<24, X_EDGEPRED=1<<25, X_RU=1<<26, X_MACRO=1<<27, X_SEAM_LAST=1<<28, X_MIX_BANK=1<<29, X_LONG64=1<<30, X_RECT_WIDE=(-2147483647-1);
+static constexpr int CX_R11_EP=NCTX_R10, NCTX_R11=CX_R11_EP+12;
+static constexpr int CX_R14_MACRO=NCTX_R11, NCTX_R14=CX_R14_MACRO+8, CX_R18_SHAPE=NCTX_R14, NCTX_R18=CX_R18_SHAPE+4;
+static constexpr int X_NEW=X_MACRO | X_EDGEPRED | X_AQ | X_NEARDIR | X_TXSUB | X_IDIF | X_MRL | X_PALETTE | X_DPCM | X_DQ | X_COEFF5 | X_IBC | X_MRL_MODEL | X_STX | X_TAIL;
+static bool validNext(int x) {
+  const bool mode=x & X_MRL_MODEL, far=x & X_FARONLY, ibp=x & X_IBPONLY;
+  return (!(x & (X_LONG64|X_RECT_WIDE)) || (x & X_MACRO)) && (!(x & X_SEAM_LAST) || (x & X_TILE)) && (!(x & X_MIX_BANK) || (x & X_RU)) && (!(x & X_RU) || (x & X_WIENER)) && (!(x & X_NEARDIR) || mode) && (!(x & (X_IBC_LS|X_IBC_1PX)) || (x & X_IBC)) && (!mode || (x & X_MRL)) && ((!far && !ibp) || mode) && !(far && ibp);
+}
 static int contextsFor(int flags, int tools = 0) {
   return (tools & T_STEP_MODEL) ? NCTX_STEP_MODEL : (tools & T_STEP) ? NCTX_STEP :
          (tools & T_RAIL_MODEL) ? NCTX_RAIL_MODEL : tools ? NCTX_RAIL :
@@ -327,6 +409,9 @@ static bool validQmProfile(int profile, int d, int flags, int oldQm, int tools) 
 #include "forward_simd.hpp"
 #include "cache.hpp"
 
+#include "long64_basis.inc"
+#include "wide_dst.inc"
+#include "coarse_guide.inc"
 struct Pic {
   int w, h, d, q, flags, qm;
   bool enc;
@@ -361,7 +446,7 @@ struct Pic {
   double railControlBits = 0, railParameterBits = 0, stepControlBits = 0, stepParameterBits = 0;
   bool rd = false, partRd = false, pixelRdoq = false;
   int trial = 3;
-  int rdMinLeaf = 4;
+  int rdMinLeaf = 4, edgeRd = 0, msRd = 0, edgeRdThreshold = 48;
   int rdLambdaQ8 = 48;  // SSE per bit = q*q*48/256, same scale as legacy mode RD
 
   static bool envOn(const char* name) {
@@ -371,11 +456,53 @@ struct Pic {
   double rdObjective(I sse, double bits) const {
     return double(sse) + double(q) * q * (rdLambdaQ8 / 256.0) * bits;
   }
+#include "linked_grid_rd.inc"
+  template<class Err> I multiLoss(int x,int y,int cw,int ch,Err diff) const {
+    I se=0,pool=0;
+    for (int j=0;j<ch;++j) for (int i=0;i<cw;++i) {
+      const size_t k=size_t(y+j)*W+x+i;
+      const I d=diff(i,j);
+      se+=d*d;
+      if (edgeRd) {
+        if (i) {
+          const int g=abs(src[k]-src[k-1]);
+          const I z=d-diff(i-1,j);
+          se+=z*z*edgeRd*(g>=edgeRdThreshold?3:g<=8?1:0)/256;
+        }
+        if (j) {
+          const int g=abs(src[k]-src[k-W]);
+          const I z=d-diff(i,j-1);
+          se+=z*z*edgeRd*(g>=edgeRdThreshold?3:g<=8?1:0)/256;
+        }
+      }
+    }
+    if (gridRd) se+=causalGridLoss(x,y,cw,ch,diff);
+    if (!msRd) return se;
+    I last=0;
+    for (int step:{2,4}) {
+      I err=0;
+      for (int j=0;j<ch;j+=step) for (int i=0;i<cw;i+=step) {
+        I d=0; int n=0;
+        for (int a=j;a<min(ch,j+step);++a) for (int b=i;b<min(cw,i+step);++b) {d+=diff(b,a);++n;}
+        err+=(d*d+n/2)/n;
+      }
+      if (step==2) last=err; else pool=(3*last+err+2)/4;
+    }
+    return (se*(256-msRd)+pool*msRd+128)/256;
+  }
   I blockSse(int x, int y, int bw, int bh = 0) const {
     if (!bh) bh = bw;
     I se = 0;
     const int cw = std::max(0, std::min(bw, w - x));
     const int ch = std::max(0, std::min(bh, h - y));
+    if (msRd || edgeRd || gridRd) return multiLoss(x,y,cw,ch,[&](int i,int j) {
+      const size_t k=size_t(y+j)*W+x+i; return I(rec[k]-src[k]);
+    });
+    if (d==10 && cw>=8 && cw<=64 && ch<=64) {
+      static const SpeedSse kernel=chooseSpeedSse();
+      const size_t pos=size_t(y)*W+x;
+      return (cw<16 ? speedSseScalar : kernel)(rec.data()+pos,src.data()+pos,cw,ch,W);
+    }
     for (int j = 0; j < ch; ++j)
       for (int i = 0; i < cw; ++i) {
         const size_t k = size_t(y + j) * W + x + i;
@@ -438,7 +565,7 @@ struct Pic {
     // 255 = "no decoded mode yet"; the causal neighbour predictor treats it as
     // unavailable.  Sized for the padded plane so mapIdx never runs off the end.
     modeMap.assign(size_t(H / 4 + 1) * (W / 4 + 1), 0xFF);
-    if (railTools & T_RAIL_MODEL) railModeMap.resize(modeMap.size(), 0);
+    if ((railTools & T_RAIL_MODEL) || (lumaExperiment && (experiment & X_MRL_MODEL))) railModeMap.resize(modeMap.size(), 0);
     if (railTools & T_STEP_MODEL) stepModeMap.resize(modeMap.size());
   }
 
@@ -455,7 +582,7 @@ struct Pic {
   }
 
   inline int ref(int x, int y) const {
-    if (x < 0 || y < 0) return (mx + 1) / 2;
+    if (x < 0 || y < 0) return linkedSample(linkedFrame,x,y);
     return rec[size_t(y) * W + x];
   }
   inline int anchor(int x, int y) const {
@@ -904,7 +1031,7 @@ struct Pic {
     }
   }
 
-  int codeMagnitude(int a, int band) {
+  int codeMagnitude(int a, int band, uint32_t hint=0) {
     int lg = 0;
     if (enc) {
       ck(a > 0 && a < (1 << 22));
@@ -912,9 +1039,9 @@ struct Pic {
     }
     io.bucket = B_LEVEL;
     int nb = 0;
-    while (io.bit(cxLevel(band, nb), nb < lg)) ck(++nb < 22);
+    while (hint ? io.richBit(cxLevel(band,nb),nb<lg,hint) : io.bit(cxLevel(band,nb),nb<lg)) ck(++nb < 22);
     io.bucket = B_LOW;
-    return (1 << nb) + (nb ? io.fixed(cxLow(band), nb, a) : 0);
+    return (1 << nb) + (nb ? (hint ? io.richFixed(cxLow(band),nb,a,hint) : io.fixed(cxLow(band),nb,a)) : 0);
   }
 
   int signedLevel(int a, int sign, int qs) const {
@@ -925,18 +1052,67 @@ struct Pic {
 
   // Reverse zigzag makes the high-frequency spatial neighbours available when
   // coding the next base level. This is an IPC1 binary model, not AV2 syntax.
-  void codeReverseCoeff(int bw, int bh, int s, const uint16_t* zz, int last, int* co, const int* qs) {
+  int eobPrefix(int s,int g) const {
+    return (experiment & X_EOB) ? CX_X_EOB+10*(s*3+g) : CX_REV_EOB_PREFIX+10*s;
+  }
+  int eobLow(int s) const { return ((experiment & X_EOB) ? CX_X_EOB_LOW : CX_REV_EOB_LOW)+10*s; }
+  int finalLevelCtx(int k,int area,int s,int base) const {
+    if (!(experiment & X_EOB)) return base;
+    const int p = k==0 ? 0 : k < area/8 ? 1 : k < area/4 ? 2 : 3;
+    return CX_X_EOB_LEVEL+3*(4*(s>=2)+p);
+  }
+  // AVM txb_common.h uses committed above/left DC signs for TXB context.
+  // This codec also stores two bits of activity and never reads future TXBs.
+  vector<uint8_t> txbHistory;
+  int txbActivity=0,txbDC=0,txbHave=0;
+  void startTxbContext(int x,int y,int bw,int bh) {
+    txbActivity=txbDC=txbHave=0;
+    if (x<0 || y<0) return;
+    if (txbHistory.empty()) txbHistory.resize(modeMap.size());
+    int activity=0,d=0,n=0;
+    const auto add=[&](int u,int v) {
+      const int c=txbHistory[mapIdx(W,u,v)];
+      if (!c) return;
+      activity+=(c-1)>>2; d+=((c-1)&3)-1; ++n;
+    };
+    if (y) for (int i=0;i<bw;i+=4) add(x+i,y-4);
+    if (x) for (int j=0;j<bh;j+=4) add(x-4,y+j);
+    txbActivity=n?rnd(activity,n):0;
+    txbDC=d<0?-1:d>0?1:0;
+    txbHave=n!=0;
+  }
+  void saveTxbContext(int x,int y,int w,int h,int level,int active) {
+    if (x<0 || y<0) return;
+    const uint8_t code=uint8_t(2+(level>0)-(level<0)+4*active);
+    for (int j=0;j<h;j+=4) for (int i=0;i<w;i+=4)
+      txbHistory[mapIdx(W,x+i,y+j)]=code;
+  }
+  void codeReverseCoeff(int bw, int bh, int s, int g, const uint16_t* zz, int last, int* co, const int* qs, bool dq) {
     io.bucket = B_EOB;
     const int maxGroup = 4 + 2 * s - (bw != bh);  // log2(area) for the supported shapes
+    const bool rich=(io.richMode && io.richMode!=3) || (io.mirror && io.mirror->richMode && io.mirror->richMode!=3);
+    const uint32_t shape=unsigned(bw==bh?0:bw>bh?1:2);
+    AC* modelIO=io.richMode ? &io : io.mirror;
+    const int spectral=rich && modelIO ? modelIO->spectral : 0;
+    uint8_t* prev=spectral==2?modelIO->oldBands[12*int(groupMacro)+3*s+shape].data():nullptr;
+    const unsigned family=spectral?unsigned(groupMacro):0u;
+    const bool spatial=spectral==3;
+    const int most=spatial?txbActivity:prev?min(2,int(prev[1])+int(prev[bw])):0;
+    const uint32_t eobHint=1u+shape+3u*g+9u*s+36u*(family+2u*most);
     int group = 0;
-    while (group < maxGroup && io.bit(CX_REV_EOB_PREFIX + 10 * s + group,
-                                      (last + 1) >= (2 << group))) ++group;
-    const int low = group < maxGroup ? io.fixed(CX_REV_EOB_LOW + 10 * s, group, last + 1) : 0;
+    while (group < maxGroup && (rich ? io.richBit(eobPrefix(s,g)+group,(last+1)>=(2<<group),eobHint)
+                                     : io.bit(eobPrefix(s,g)+group,(last+1)>=(2<<group)))) ++group;
+    const int low = group < maxGroup ? (rich ? io.richFixed(eobLow(s),group,last+1,eobHint+37u)
+                                               : io.fixed(eobLow(s),group,last+1)) : 0;
     last = (1 << group) + low - 1;
 
-    if (hier15) { progressiveCoeff(bw,bh,s,zz,last,co,qs); return; }
     const int widthShift = sizeCls(bw)+2;
     uint8_t levels[32 * 32]{};  // clipped absolute levels, visited positions only
+    int8_t signs[32 * 32];
+    if (rich) std::fill_n(signs,bw*bh,0);
+    int run=0,state=0;
+    const int blockBand=(last<max(bw,bh)/2?0:last<max(bw,bh)?1:last<bw*bh/4?2:3);
+    const bool model=modeledResidual();
     const int step = (flags & F_NEAR_COEFF) ? 1 : 2;
     for (int k = last; k >= 0; --k) {
       const int idx = zz[k];
@@ -951,22 +1127,56 @@ struct Pic {
                              + (u + 1 < bw && v + 1 < bh ? levels[idx + bw + 1] : 0));
       };
       const int base = CX_REV_BASE + ((s >= 2 ? 8 : 0) + band) * 15;
-      const int ctx = base + energy(step) * 3;
+      const int ctx = model ? modeledBase(u,v,bw,bh,band,[&](int p){return int(levels[p]);})
+                           : k==last ? finalLevelCtx(k,bw*bh,s,base) : base + energy(step) * 3;
       const int alt = mirrorNear ? base + energy(3 - step) * 3 : ctx;
       const int srcLevel = co[idx], a = abs(srcLevel);
+      const int right=rich && u+1<bw?levels[idx+1]:0,down=rich && v+1<bh?levels[idx+bw]:0;
+      const int flat=int(!u || !v), hot=right+down;
+      const int shapeSig=(shape==2?2:shape==1?1:0);
+      const unsigned lastBand=spatial ? unsigned(txbActivity) : prev?min(2,int(prev[idx])):0u;
+      const unsigned familyActivity=family+2u*lastBand;
+      const uint32_t hint=spatial
+        ? 1u+flat+2u*(int(run!=0)+2u*(blockBand+4u*(int(s>=2)+2u*familyActivity)))
+        : 1u+flat+2u*(min(3,run)+4u*(blockBand+4u*(shapeSig+3u*(s>=2))))+192u*familyActivity;
+      const uint32_t lh=1u+int(k==last)+2u*(flat+2u*(blockBand+4u*min(2,hot/2)))+48u*familyActivity;
       io.bucket = B_SIG;
-      if (k != last && !io.bit(ctx, a != 0, alt)) continue;
+      if (k != last && !(rich ? io.richBit(ctx,a!=0,hint,alt) : io.bit(ctx,a!=0,alt))) {
+        if (dq) state=nextQuantState(state,0);
+        run=min(3,run+1);
+        continue;
+      }
       io.bucket = B_LEVEL;
       int m = 1;
-      if (io.bit(ctx + 1, a > 1, alt + 1)) {
+      if (rich ? io.richBit(ctx+1,a>1,lh,alt+1) : io.bit(ctx+1,a>1,alt+1)) {
         m = 2;
-        if (io.bit(ctx + 2, a > 2, alt + 2)) m = 2 + codeMagnitude(a - 2, min(5, band));
+        if (rich ? io.richBit(ctx+2,a>2,lh,alt+2) : io.bit(ctx+2,a>2,alt+2)) {
+          if (rangeTail()) m=extendedTail(a,tailContext(bw,bh,u,v,band,idx,levels),min(5,band));
+          else if (io.richMode==2) m=3+io.riceTail(enc?a-3:0,band,hot);
+          else if (io.mirror && io.mirror->richMode==2) {
+            AC* dest=io.mirror; io.mirror=nullptr;
+            m=2+codeMagnitude(a-2,min(5,band));
+            io.mirror=dest; dest->riceTail(m-3,band,hot);
+          } else m=2+codeMagnitude(a-2,min(5,band),rich?1u+flat+2u*(min(3,hot/2)+4u*(band<2)):0);
+        }
       }
       io.bucket = B_SIGN;
-      int sign = io.bit(cxSign(idx), srcLevel < 0);
-      co[idx] = signedLevel(m, sign, qs[idx]);
-      levels[idx] = uint8_t(min(3, m));
+      const int rs=right ? signs[idx+1]:0,ds=down ? signs[idx+bw]:0;
+      const uint32_t sh=spatial && !idx
+        ? unsigned(160+txbDC+1+3*(int(m>1)+2*(txbHave+2*int(groupMacro))))
+        : unsigned((rs+1)+3*(ds+1)+9*(min(3,band)+4*(flat+2*(m>1))));
+      int sign = rich ? io.richBit(cxSign(idx),srcLevel<0,sh) : io.bit(cxSign(idx),srcLevel<0);
+      if (rich) signs[idx]=int8_t(sign ? -1 : 1);
+      run=0;
+      if (dq) {
+        const I scaled=latticeMagnitude(state,m,qs[idx]);
+        ck(scaled < (1 << 23));
+        co[idx]=int(sign ? -scaled : scaled);
+        state=nextQuantState(state,m);
+      } else co[idx] = signedLevel(m, sign, qs[idx]);
+      levels[idx] = uint8_t(min(model ? 5 : 3, m));
     }
+    if (prev) copy_n(levels,bw*bh,prev);
   }
 
   static const uint16_t* scanOf(int n) {
@@ -998,15 +1208,47 @@ struct Pic {
 
   // Shared writer/reader, including CBP. On return co holds dequantized
   // coefficients. No prediction history is changed by this function.
-  int codeCoeffs(int bw, int bh, int g, int* co, const int* qs, const uint16_t* zz) {
+#include "group_ac.inc"
+  int codeCoeffs(int bw,int bh,int g,int* co,const int* qs,const uint16_t* zz,bool dq=false,int x=-1,int y=-1,int w=0,int h=0) {
+    if (max(bw,bh)>=8 && io.richMode==3) {
+      ck(!dq && !io.mirror);
+      return groupedCoeffs(io,bw,bh,g,co,qs);
+    }
+    if (max(bw,bh)>=8 && io.mirror && io.mirror->richMode==3) {
+      ck(!dq && !enc);
+      AC* mirror=io.mirror; io.mirror=nullptr;
+      const int any=normalCoeffs(bw,bh,g,co,qs,zz,false);
+      int levels[32*32];
+      for (int i=0;i<bw*bh;++i) {
+        ck(qs[i]>0 && co[i]%qs[i]==0);
+        levels[i]=co[i]/qs[i];
+      }
+      ck(any==groupedCoeffs(*mirror,bw,bh,g,levels,qs));
+      io.mirror=mirror;
+      return any;
+    }
+    const bool spatial=io.spectral==3 || (io.mirror && io.mirror->spectral==3);
+    if (spatial) startTxbContext(x,y,w?w:bw,h?h:bh);
+    const int any=normalCoeffs(bw,bh,g,co,qs,zz,dq);
+    if (spatial) {
+      int n=0;
+      for (int i=0;i<bw*bh;++i) n+=co[i]!=0;
+      const int activity=n==0?0:n<=max(bw,bh)/2?1:n<=max(bw,bh)?2:3;
+      saveTxbContext(x,y,w?w:bw,h?h:bh,co[0],activity);
+    }
+    return any;
+  }
+  int normalCoeffs(int bw,int bh,int g,int* co,const int* qs,const uint16_t* zz,bool dq) {
     const int s = sizeCls(max(bw, bh)), count = bw * bh;
     int last = -1;
     if (enc) for (int k = count - 1; k >= 0; --k) if (co[zz[k]]) { last = k; break; }
     io.bucket = B_CBP;
-    const int any = io.bit(cxCbp(g, s), last >= 0);
+    const bool spatial=io.spectral==3 || (io.mirror && io.mirror->spectral==3);
+    const int any = spatial ? io.richBit(cxCbp(g,s),last>=0,1+txbActivity+4*int(groupMacro)+8*txbHave)
+                            : io.bit(cxCbp(g, s), last >= 0);
     if (!enc) fill_n(co, count, 0);
     if (any && (flags & F_REVERSE_COEFF)) {
-      codeReverseCoeff(bw, bh, s, zz, last, co, qs);
+      codeReverseCoeff(bw, bh, s, g, zz, last, co, qs,dq);
     } else if (any) {
       // Legacy square syntax retains forward traversal, including the last significance.
       io.bucket = B_EOB;
@@ -1031,8 +1273,7 @@ struct Pic {
   // Keep the work bounded, including for large transforms/high bit depths.
   int quantSearch = 0;
 #include "picture.inc"
-#include "partition.inc"
-#include "context.inc"
+#include "greedy_quant.inc"
 
   void pixelQuant(int x, int y, int bw, int bh, int type, int g,
                   const int* pr, int* co, const int* qs, const I* unrounded, const uint16_t* zz,
@@ -1042,7 +1283,8 @@ struct Pic {
       const auto s = activity.block(x,y,bw,bh);
       if (s.noise >= std::max(4,q/3) && s.line*4 < s.noise) { ++noiseTrials; return; }
     }
-    if (quantSearch == 2) {
+    const bool largeClosure=(greedyQuant&1) && type==0 && max(bw,bh)>=16;
+    if (quantSearch == 2 && !largeClosure) {
       if (max(bw, bh) <= 8 && residualSearch && type == 0) {
         int proposal[64];
         if (trellisProposal<false>(bw, bh, g, qs, unrounded, zz, proposal))
@@ -1066,7 +1308,11 @@ struct Pic {
       if (rdObjective(0, bits) >= best) return;
       invTx(bw, bh, type, temp, out);
       I se = 0;
-      if (d == 10 && cw == bw && ch == bh && !residualMap)
+      if (edgeRd || msRd || gridRd) se=multiLoss(x,y,cw,ch,[&](int i,int j) {
+        const int k=j*bw+i;
+        return I(clampi(pr[k]+out[residualMap?residualMap[k]:k],0,mx)-src[size_t(y+j)*W+x+i]);
+      });
+      else if (d == 10 && cw == bw && ch == bh && !residualMap)
         se = residualSse10(bw, bh, W, mx, src.data() + size_t(y) * W + x, pr, out);
       else for (int j = 0; j < ch; ++j)
         for (int i = 0; i < cw; ++i) {
@@ -1081,6 +1327,11 @@ struct Pic {
       }
     };
     test(co);       // nearest scalar rounding, not the legacy RDOQ proxy
+    if (largeClosure) {
+      if (reverseProposal(bw,bh,g,qs,unrounded,zz,co,proposal)) test(proposal);
+      if (quantSearch==2) return;
+      fill_n(proposal,count,0);
+    }
     test(proposal); // whole-block skip
     if (quantSearch == 1) {
       if (residualSearch && type == 0 && max(bw, bh) <= 8 &&
@@ -1134,14 +1385,14 @@ struct Pic {
   }
 
   // Only the residual is optionally permuted. src/pr stay in picture order.
-  void codeLeaf(int x, int y, int bw, int bh, int type, const int* pr, const int* residualMap = nullptr) {
+  int codeLeafCore(int x, int y, int bw, int bh, int type, const int* pr, const int* residualMap, bool dq, int st=0, bool stEligible=false) {
     int co[32 * 32];
     const int* qs = cachedSteps(bw,bh,type);
     const int g = nbrCtx(x, y);
     const uint16_t* zz = scanOf(bw, bh);
     if (enc) {
       I unrounded[32 * 32];
-      I* target = pixelRdoq ? unrounded : nullptr;
+      I* target = pixelRdoq || dq || st ? unrounded : nullptr;
       if (!cachedSourceDct(x, y, bw, bh, type, pr, residualMap, qs, co, target)) {
         int res[32 * 32];
         for (int j = 0; j < bh; ++j)
@@ -1151,20 +1402,27 @@ struct Pic {
           }
         fwdTx(bw, bh, type, res, co, qs, target);
       }
-      if (pixelRdoq) pixelQuant(x, y, bw, bh, type, g, pr, co, qs, unrounded, zz, residualMap);
+      if (st) {
+        secondaryFwd(bw,st,zz,qs,unrounded,co);
+        if (bw<=8) {
+          int z[64];
+          if (trellisProposal<false>(bw,bh,g,qs,unrounded,zz,z)) copy_n(z,bw*bh,co);
+        }
+      } else if (dq) searchDependent(x,y,bw,bh,g,pr,co,qs,unrounded,zz,residualMap);
+      else if (pixelRdoq) pixelQuant(x, y, bw, bh, type, g, pr, co, qs, unrounded, zz, residualMap);
       else if (bw == bh) rdoq(bw, co, qs);
-      if ((preset==1 || preset==2) && residualSearch && type==0) {
+      if (!st && !dq && (preset==1 || preset==2) && residualSearch && type==0) {
         for (int v=0; v<bh; ++v) for (int u=0; u<bw; ++u) {
           const int i=v*bw+u;
           if (abs(co[i])==1 && 4*(u*bh+v*bw)>=bw*bh &&
-              4*abs(unrounded[i]) < I(3)*IPC1_NORM*qs[i]) co[i]=0;
+              I(100)*abs(unrounded[i]) < I(deadZone)*IPC1_NORM*qs[i]) co[i]=0;
         }
       }
     }
     const int any = [&] {
       const int visible = io.ntTrace ? max(0, min(bw, w - x)) * max(0, min(bh, h - y)) : 0;
       NtCoeffScope scope(io.ntTrace, bw, bh, type, visible);
-      const int result = codeCoeffs(bw, bh, g, co, qs, zz);
+      const int result = codeCoeffs(bw, bh, g, co, qs, zz,dq,x,y);
       scope.nonempty(result);
       return result;
     }();
@@ -1173,8 +1431,16 @@ struct Pic {
     if (!any) {
       for (int j=0; j<bh; ++j) for (int i=0; i<bw; ++i)
         rec[size_t(y+j)*W+x+i] = clampi(pr[j*bw+i],0,mx);
-      return;
+      return 0;
     }
+    if (stEligible) {
+      io.bucket=B_TX;
+      const int cx=CX_R_STX+3*sizeCls(bw)+int(g!=0);
+      if (ntTagged(io.ntTrace,ntSecondarySelect,[&]{return io.bit(cx,st!=0);}))
+        st=1+ntTagged(io.ntTrace,ntSecondaryKind,[&]{return io.bit(CX_R_STX+12+sizeCls(bw),st==2);});
+      else st=0;
+    }
+    if (st) secondaryInv(bw,st,zz,co);
     int out[32 * 32];
     invTx(bw, bh, type, co, out);
     for (int j = 0; j < bh; ++j)
@@ -1182,6 +1448,7 @@ struct Pic {
         const int k = j * bw + i;
         rec[size_t(y + j) * W + x + i] = clampi(pr[k] + out[residualMap ? residualMap[k] : k], 0, mx);
       }
+    return any;
   }
   void codeLeaf(int x, int y, int n, int type, const int* pr) { codeLeaf(x, y, n, n, type, pr); }
 
@@ -1197,7 +1464,7 @@ struct Pic {
   // Only modes whose prediction depends solely on causal reconstructed neighbours
   // are eligible to be inherited (all of V/H/SMOOTH*/PAETH/directional/DC do, so
   // the whole set qualifies).  DC itself is cheap already, so we exclude it.
-  vector<uint8_t> modeMap;
+  vector<uint8_t> modeMap, lfEdges;
   static inline int mapIdx(int W, int x, int y) { return (y / 4) * (W / 4 + 1) + x / 4; }
   int nbrMode(int x, int y) const {
     int a = -1, b = -1;
@@ -1361,6 +1628,7 @@ struct Pic {
       for (int i = 0; i < bw; i += 4) {
         const int idx = mapIdx(W, x + i, y + j);
         modeMap[idx] = k;
+        if (!lfEdges.empty()) lfEdges[idx]=uint8_t((lfEdges[idx]&12) | (i==0) | ((j==0)<<1));
         if (!railModeMap.empty()) railModeMap[idx] = railWord;
         if (!stepModeMap.empty()) stepModeMap[idx] = step ? *step : StepState{};
       }
@@ -1452,8 +1720,8 @@ struct Pic {
   RailNeighbor railNeighbor(int x, int y, int mask) const {
     if (railModeMap.empty()) return {};
     int top = railModeMap[mapIdx(W, x, y - 4)], left = railModeMap[mapIdx(W, x - 4, y)];
-    if (top && !(mask & (1 << railForWord(top).pick.axis))) top = 0;
-    if (left && !(mask & (1 << railForWord(left).pick.axis))) left = 0;
+    if (top && (top>36 || !(mask & (1 << railForWord(top).pick.axis)))) top = 0;
+    if (left && (left>36 || !(mask & (1 << railForWord(left).pick.axis)))) left = 0;
     return {int(top != 0) + int(left != 0), top ? top : left,
             top && left ? (top == left ? 2 : 1) : 0};
   }
@@ -1524,7 +1792,7 @@ struct Pic {
       NtFamilyScope ntMode(io.ntTrace, shear ? ntShear : ntRail);
       type = bw == bh ? codeTx(bw, nbrCtx(x, y), type) : 0;
       if (txDiag && bw == bh && bw == 8) ++txCounts[3 + type];
-      codeLeaf(x, y, bw, bh, type, pr, shear ? map : nullptr);
+      codeLeaf(x, y, bw, bh, type, pr, shear ? map : nullptr,true);
       leafHistory(x, y, bw, bh, fallback, railModeMap.empty() ? 0 : uint8_t(wordForRail(t)));
     };
     if (!(enc && proposeRail && (rd || partRd || pixelRdoq)) || omitRail(x,y,bw,bh)) {
@@ -1602,7 +1870,7 @@ struct Pic {
 
 #include "step.inc"
 
-  void chromaLeaf(int x, int y, int bw, int bh, int dc, int fallback) {
+  void chromaLeafOld(int x, int y, int bw, int bh, int dc, int fallback) {
     if (railTools) {
       if ((railTools & T_STEP) && stepExtent(x, y, bw, bh)) stepLeaf(x, y, bw, bh, dc, fallback);
       else railLeaf(x, y, bw, bh, dc, fallback);
@@ -1817,7 +2085,7 @@ struct Pic {
     Pic* p;
     AC::Checkpoint state;
     vector<int> rect;
-    vector<uint8_t> nzr, modes, railModes;
+    vector<uint8_t> nzr, modes, railModes, lf;
     vector<StepState> stepModes;
     array<int, 16> hits;
     array<int, 6> rectSplits;
@@ -1835,6 +2103,7 @@ struct Pic {
       rect.resize(size_t(n) * bh);
       const int cells = n / 4, rows = bh / 4;
       nzr.resize(cells * rows);
+      if (p->lfEdges.empty()) lf.clear(); else lf.resize(cells*rows);
       for (int j = 0; j < bh; ++j)
         std::copy_n(&p->rec[size_t(y + j) * p->W + x], n, &rect[size_t(j) * n]);
       if (p->rectDiag) {
@@ -1874,6 +2143,7 @@ struct Pic {
       for (int j = 0; j < rows; ++j) {
         const int idx = mapIdx(p->W, x, y + 4 * j);
         std::copy_n(&p->nz[idx], cells, &nzr[j * cells]);
+        if (!lf.empty()) std::copy_n(&p->lfEdges[idx],cells,&lf[j*cells]);
         if (tree) std::copy_n(&p->modeMap[idx], cells, &modes[j * cells]);
         if (!railModes.empty()) std::copy_n(&p->railModeMap[idx], cells, &railModes[j * cells]);
         if (!stepModes.empty()) std::copy_n(&p->stepModeMap[idx], cells, &stepModes[j * cells]);
@@ -1887,6 +2157,7 @@ struct Pic {
       for (int j = 0; j < bh / 4; ++j) {
         const int idx = mapIdx(p->W, x, y + 4 * j);
         std::copy_n(&nzr[j * cells], cells, &p->nz[idx]);
+        if (!lf.empty()) std::copy_n(&lf[j*cells],cells,&p->lfEdges[idx]);
         if (!modes.empty()) std::copy_n(&modes[j * cells], cells, &p->modeMap[idx]);
         if (!railModes.empty()) std::copy_n(&railModes[j * cells], cells, &p->railModeMap[idx]);
         if (!stepModes.empty()) std::copy_n(&stepModes[j * cells], cells, &p->stepModeMap[idx]);
@@ -1921,7 +2192,13 @@ struct Pic {
 
   // Reuse checkpoint storage. Recursive partition calls descend by one size.
   struct Trials { Vegas entry, winner; };
-  Trials templateTrials, railTrials, stepTrials;
+  Trials templateTrials, railTrials, stepTrials, cflTrials, extraTrials, dqTrials, stTrials, subTrials, epTrials, wideTrials;
+#include "secondary.inc"
+#include "edge_pred.inc"
+#include "tx_sub.inc"
+#include "next_residual.inc"
+#include "next_predict.inc"
+#include "block_cfl.inc"
   std::array<Trials,4> partitionTrials;
   AC::Checkpoint quantTrial;
 
@@ -2062,12 +2339,7 @@ struct Pic {
       leaf(x, y, n);
       return;
     }
-    const bool routed=routedNode15(x,y,n);
-    if (routed && n==8 && !residualSearch) {
-      ++routeStops15; codeSplit(n,SPLIT_NONE); leaf(x,y,n); return;
-    }
-    const bool searchRect = (flags & F_RECT) && proposeRect && !routed;
-    if (routed && proposeRect) ++routedRect15;
+    const bool searchRect = (flags & F_RECT) && proposeRect;
     auto& entry = partitionTrials[sizeCls(n)].entry;
     auto& winner = partitionTrials[sizeCls(n)].winner;
     entry.p = winner.p = this;
@@ -2076,13 +2348,7 @@ struct Pic {
     codeSplit(n, SPLIT_NONE);
     leaf(x, y, n);
     double best = rdObjective(blockSse(x, y, n), io.rdBits() - prior);
-    if (fastPartition && best <= double(n*n)*q*q/32) return;
-    if (routed && best < double(n*n)*q*q*(n==8 ? .50:.15)) { ++routeStops15; return; }
-    const bool tracing=train15.is_open();
-    Features15 f{};
-    if (advanced15 || tracing) f=features15(x,y,n,best);
-    if (advanced15 && tree15(f)) { ++treeStops15; return; }
-    const double leafCost=best;
+    if (!relaxPartition && fastPartition && best <= double(n*n)*q*q/32) return;
     winner.snapshot(x, y, n, true, entry.state.pos / 8);
     entry.restore(x, y, n);
     codeSplit(n, SPLIT_QUAD);
@@ -2099,7 +2365,7 @@ struct Pic {
       return rdObjective(dist, io.rdBits() - prior);
     };
     if (double score = tryQuad(); score < best) {
-      if (!searchRect) { if(tracing) observe15(f,leafCost,score); return; }
+      if (!searchRect) return;
       winner.snapshot(x, y, n, true, entry.state.pos / 8);
       best = score;
     }
@@ -2112,12 +2378,11 @@ struct Pic {
       const double score = rdObjective(blockSse(x, y, n), io.rdBits() - prior);
       if (score < best) {
         // V is the last branch; if it wins the state is already committed.
-        if (split == SPLIT_V) { if(tracing) observe15(f,leafCost,score); return; }
+        if (split == SPLIT_V) return;
         winner.snapshot(x, y, n, true, entry.state.pos / 8);
         best = score;
       }
     }
-    if(tracing) observe15(f,leafCost,best);
     winner.restore(x, y, n);
   }
 
@@ -2280,7 +2545,13 @@ struct Pic {
     for (size_t i = 0; i < rec.size(); i++) rec[i] = clampi(tmp[i], 0, mx);
   }
 
+#include "aq.inc"
+#include "long64.inc"
+#include "macro_residual.inc"
   void run() {
+    const bool deltaQ=lumaExperiment && (experiment & X_AQ);
+    const int baseQ=q;
+    if (deltaQ) aqMap.assign(size_t(W/64)*(H/64),0);
     buildModeList();
     int nstripe = (W + 63) / 64;
     line.assign(nstripe, Fit{});
@@ -2288,12 +2559,15 @@ struct Pic {
       for (int x = 0; x < W; x += 64) lineHeader(x);
     for (int y = 0; y < H; y += 64)
       for (int x = 0; x < W; x += 64) {
-        if (flags & F_LOCAL_LINE) localTile(x, y);
+        if (deltaQ) setAq(x,y,baseQ);
+        if (macroEnabled(x,y)) macroTrial(x,y);
+        else if (flags & F_LOCAL_LINE) localTile(x, y);
         else {
           if ((flags & 16) && line[x / 64].on) geomUsed++;
           normalTile(x, y);
         }
       }
+    q=baseQ;
     loopFilter();
     if (enc) io.flushEnc();
   }
@@ -2366,7 +2640,7 @@ static uint32_t taggedCrc(const V& b) {
 }
 
 static Header readHeader(const V& b) {
-  ck(b.size() >= HDR_V1 && (!memcmp(b.data(), MAGIC, 4) || !memcmp(b.data(),"HP15",4)));
+  ck(b.size() >= HDR_V1 && !memcmp(b.data(), MAGIC, 4));
   int version = b[4];
   ck((version >= 1 && version <= 3) || version == 5 || version == 15);
   size_t size = version == 1 ? HDR_V1 : version == 2 ? HDR_V2 : version == 3 ? HDR_V3 : HDR_V5;
@@ -2396,7 +2670,6 @@ static V wrap(const Pic& p, const ChromaTag* tag, int flags, const V& payload, i
   ck(!p.qmProfile || validQmProfile(p.qmProfile, p.d, flags, p.qm, tools));
   const int version = p.qmProfile == 5 ? 15 : p.qmProfile ? 5 : tools ? 3 : tag ? 2 : 1;
   V o(MAGIC, MAGIC + 4);
-  if(p.hier15) o={'H','P','1','5'};
   o.reserve((version == 5 || version == 15 ? HDR_V5 : version == 3 ? HDR_V3 : version == 2 ? HDR_V2 : HDR_V1) + payload.size());
   o.push_back(uint8_t(version));
   o.push_back(uint8_t(p.d));

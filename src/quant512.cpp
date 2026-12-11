@@ -11,3 +11,6 @@ void quantizeDct512(const int* sums, const int* steps, int* levels, int count) {
                                                            _mm512_setzero_si512(), m));
   }
 }
+
+#include "speed_kernels.hpp"
+#include "speed_kernels512.inc"

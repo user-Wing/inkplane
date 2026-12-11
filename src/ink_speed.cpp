@@ -20,6 +20,8 @@ struct Job {
   Rect rect;
   int component;
   V bitstream;
+  vector<uint8_t> edges;
+  int edgeW=0,compactQ=0;
 };
 
 constexpr int envelope = 28;
@@ -27,7 +29,7 @@ constexpr int flags = 31493, qm = 2, tools = 111;
 
 int cells(int n) { return (n + 63) / 64; }
 
-vector<Job> jobsFor(int w, int h, int nx, int ny) {
+vector<Job> jobsFor(int w, int h, int nx, int ny,int uvGrid=1) {
   ck(nx >= 1 && nx <= min(4, cells(w)) && ny >= 1 && ny <= min(4, cells(h)));
   auto cut = [](int full, int i, int n) { return min(full, 64 * (cells(full) * i / n)); };
   vector<Job> jobs;
@@ -35,20 +37,27 @@ vector<Job> jobsFor(int w, int h, int nx, int ny) {
     int x = cut(w, i, nx), y = cut(h, j, ny);
     jobs.push_back({{x, y, cut(w, i + 1, nx) - x, cut(h, j + 1, ny) - y}, 0, {}});
   }
-  for (int component : {1, 2}) jobs.push_back({{0, 0, (w + 1) / 2, (h + 1) / 2}, component, {}});
+  const int cw=(w+1)/2,ch=(h+1)/2;
+  ck(uvGrid>=1 && uvGrid<=min({4,cells(cw),cells(ch)}));
+  for (int component:{1,2}) for (int j=0;j<uvGrid;++j) for (int i=0;i<uvGrid;++i) {
+    const int x=cut(cw,i,uvGrid),y=cut(ch,j,uvGrid);
+    jobs.push_back({{x,y,cut(cw,i+1,uvGrid)-x,cut(ch,j+1,uvGrid)-y},component,{}});
+  }
   return jobs;
 }
 
 template<class Work>
-void runJobs(vector<Job>& jobs, int n, Work work) {
+void runJobs(vector<Job>& jobs, int n, Work work, int first=0, int count=-1) {
+  const bool whole=count<0;
+  if (whole) count=int(jobs.size());
   atomic<size_t> next{0};
   auto worker = [&] {
-    for (size_t k; (k = next.fetch_add(1, memory_order_relaxed)) < jobs.size();)
+    for (size_t k; (k = next.fetch_add(1, memory_order_relaxed)) < size_t(count);)
       // Start both whole chroma planes early. The wire stays in tile order.
-      work(jobs[(k + jobs.size() - 2) % jobs.size()]);
+      work(jobs[whole ? (k+jobs.size()-2)%jobs.size() : first+k]);
   };
   vector<future<void>> pool;
-  for (int i = 1; i < min(n, int(jobs.size())); ++i) pool.push_back(async(launch::async, worker));
+  for (int i = 1; i < min(n,count); ++i) pool.push_back(async(launch::async, worker));
   worker();
   for (auto& item : pool) item.get();
 }
@@ -61,7 +70,7 @@ size_t pictureSize(int w, int h, I maxPixels=50000000) {
 size_t sourcePos(int w, int h, const Job& job, int row) {
   if (job.component == 0) return 2 * (size_t(job.rect.y + row) * w + job.rect.x);
   const size_t cw = (w + 1) / 2, ch = (h + 1) / 2;
-  return 2 * (size_t(w) * h + cw * (ch * (job.component - 1) + row));
+  return 2 * (size_t(w)*h + cw*(ch*(job.component-1)+job.rect.y+row)+job.rect.x);
 }
 
 V getPlane(const V& src, int w, int h, const Job& job) {
@@ -80,7 +89,14 @@ void putPlane(V& dst, int w, int h, const Job& job, const V& pixels) {
 
 void append(V& out, const V& src) { out.insert(out.end(), src.begin(), src.end()); }
 
-V packFrame(int w, int h, int nx, int ny, const vector<Job>& jobs) {
+static vector<uint16_t> cropGuide(const vector<uint16_t>& plane,int stride,const Rect& r) {
+  vector<uint16_t> out(size_t(r.w)*r.h);
+  for (int y=0;y<r.h;++y)
+    copy_n(plane.data()+size_t(r.y+y)*stride+r.x,r.w,out.data()+size_t(y)*r.w);
+  return out;
+}
+
+V packFrame(int w, int h, int nx, int ny, const vector<Job>& jobs,int rich=0,int detail=0,int wideKernel=0,int cross=0,int linked=0,int carry=0,int profile=0,int qweight=0,int spectral=0,int extraAC=0,int sampled=0,int lowWide=0,int cdfMode=0,int stepMode=0,int warpLuma=0,int jointCfL=0,int uvGrid=1) {
   const int n = nx * ny;
   V y;
   if (n > 1) {
@@ -88,30 +104,54 @@ V packFrame(int w, int h, int nx, int ny, const vector<Job>& jobs) {
     for (int i = 0; i < n; ++i) putLE(y, uint32_t(jobs[i].bitstream.size()), 4);
   }
   for (int i = 0; i < n; ++i) append(y, jobs[i].bitstream);
-  V out{'I','C','3','S',uint8_t(n == 1 ? 1 : 2),10,1,1};
+  V chroma[2];
+  const int nc=uvGrid*uvGrid;
+  for (int plane=0;plane<2;++plane) {
+    auto& p=chroma[plane];
+    const int first=n+plane*nc;
+    if (nc>1) {
+      const int q=jobs[first].compactQ;
+      p={'I','C','T',uint8_t(q?'2':'1'),uint8_t(uvGrid)};
+      if (q) putLE(p,uint32_t(q),2);
+      for (int t=0;t<nc;++t) {
+        ck(jobs[first+t].compactQ==q);
+        putLE(p,uint32_t(jobs[first+t].bitstream.size()),4);
+      }
+    }
+    for (int t=0;t<nc;++t) append(p,jobs[first+t].bitstream);
+  }
+  V out{'I','C','3','S',uint8_t((n == 1 ? 1 : 2)+2*lowWide+4*cdfMode+16*stepMode+64*warpLuma+128*jointCfL),10,uint8_t(1|(rich<<6)|(extraAC<<1)|(qweight<<3)|(detail<<4)|(wideKernel<<5)),uint8_t(1|(cross<<4)|(linked<<5)|(carry<<6)|(profile<<7)|(spectral<<1)|(sampled<<3))};
   putLE(out, w, 2); putLE(out, h, 2);
-  for (size_t size : {y.size(), jobs[n].bitstream.size(), jobs[n + 1].bitstream.size()})
+  for (size_t size : {y.size(), chroma[0].size(), chroma[1].size()})
     putLE(out, uint32_t(size), 4);
   putLE(out, 0, 4);
   append(out, y);
-  append(out, jobs[n].bitstream);
-  append(out, jobs[n + 1].bitstream);
+  append(out,chroma[0]);
+  append(out,chroma[1]);
   uint32_t crc = ~crc32part(crc32part(~0u, out, 0, 24), out, envelope, out.size());
   for (int k = 0; k < 4; ++k) out[24 + k] = uint8_t(crc >> (8 * k));
   return out;
 }
 
 vector<Job> unpackFrame(const V& in, int w, int h) {
-  ck(in.size() >= envelope && !memcmp(in.data(), "IC3S", 4) && (in[4] == 1 || in[4] == 2) &&
-     in[5] == 10 && in[6] == 1 && in[7] == 1);
+  ck(in.size() >= envelope && !memcmp(in.data(), "IC3S", 4) && (in[4]>=1 && in[4]<=240 && ((in[4]-1)&63)<48) &&
+     in[5] == 10 && (in[6]&1)==1 && (in[7]&1)==1);
   const size_t ny = getLE(in, 12, 4), nu = getLE(in, 16, 4), nv = getLE(in, 20, 4);
   ck(envelope + ny + nu + nv == in.size() && ny > 0 && nu > 0 && nv > 0);
   ck(~crc32part(crc32part(~0u, in, 0, 24), in, envelope, in.size()) == getLE(in, 24, 4));
-  const bool tiled = in[4] == 2;
+  const bool tiled = !(in[4]&1);
   ck(!tiled || ny >= 2);
   const int nx = tiled ? in[envelope] : 1, nr = tiled ? in[envelope + 1] : 1;
-  auto jobs = jobsFor(w, h, nx, nr);
-  const int n = nx * nr;
+  const size_t uStart=envelope+ny,vStart=uStart+nu;
+  const auto version=[&](size_t start,size_t n) {
+    return n>=5 && !memcmp(in.data()+start,"ICT",3) ? in[start+3]-'0' : 0;
+  };
+  const int uvVersion=version(uStart,nu);
+  ck(uvVersion>=0 && uvVersion<=2 && uvVersion==version(vStart,nv));
+  const int uvGrid=uvVersion ? in[uStart+4] : 1;
+  ck(!uvVersion || (uvGrid>=2 && uvGrid==in[vStart+4]));
+  auto jobs = jobsFor(w,h,nx,nr,uvGrid);
+  const int n=nx*nr,nc=uvGrid*uvGrid;
   size_t offset = envelope + (tiled ? 2 + 4 * n : 0);
   ck(offset <= envelope + ny && (!tiled || n > 1));
   auto take = [&](Job& job, size_t size, size_t end) {
@@ -122,8 +162,21 @@ vector<Job> unpackFrame(const V& in, int w, int h) {
   for (int i = 0; i < n; ++i)
     take(jobs[i], tiled ? getLE(in, envelope + 2 + 4 * i, 4) : ny, envelope + ny);
   ck(offset == envelope + ny);
-  take(jobs[n], nu, envelope + ny + nu);
-  take(jobs[n + 1], nv, in.size());
+  for (int plane=0;plane<2;++plane) {
+    const size_t end=plane?in.size():vStart;
+    const size_t sizes=offset+(uvVersion==2?7:5);
+    if (nc>1) ck(sizes+4*nc<=end);
+    const int q=uvVersion==2 ? getLE(in,offset+5,2) : 0;
+    ck(uvVersion!=2 || (q>=1 && q<=512));
+    if (nc>1) offset=sizes+4*nc;
+    for (int t=0;t<nc;++t) {
+      auto& j=jobs[n+plane*nc+t];
+      take(j,nc>1?getLE(in,sizes+4*t,4):end-offset,end);
+      ck(!q || j.bitstream.size()>=4);
+      j.compactQ=q;
+    }
+    ck(offset==end);
+  }
   return jobs;
 }
 
@@ -134,40 +187,380 @@ int quantizer(int q, int component, bool finerChroma) {
 }
 
 #include "fast_rd_filter.inc"
+#include "oriented_restore.inc"
+#include "restoration_unit.inc"
+#include "deblock.inc"
+#include "seam_guided.inc"
+#include "seam_final.inc"
+#include "seam_select.inc"
+#include "grid_guard.inc"
+#include "class_offset.inc"
+#include "contour_guard.inc"
+#include "compact_seam.inc"
+#include "grid_long.inc"
+#include "phase_guard.inc"
+#include "contour_focus.inc"
 #include "preset.inc"
-#include "encode.inc"
-#include "project_codec.inc"
-
-V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc) {
-  if (packet.size()>=18 && !memcmp(packet.data(),"IPF1",4)) {
-    int w=getLE(packet,4,2),h=getLE(packet,6,2); layout=yuvLayout(w,h);
-    return projectFrame(w,h,getLE(packet,8,2),packet,false);
+#include "cfl.inc"
+// IXR1 (8 bytes) is inside the normal ICR1 CRC and outside optional legacy
+// ICF1. Syntax is determined from the packet, not the encoder environment.
+static V packExperiment(V body,int flags) {
+  const uint32_t f=uint32_t(flags);
+  V out{'I','X','R','1',uint8_t(f),uint8_t(f>>8),uint8_t(f>>16),uint8_t(f>>24)};
+  append(out,body);
+  return out;
+}
+static vector<uint16_t> blockLuma420(const uint8_t* y,int w,int h) {
+  const int cw=(w+1)/2,ch=(h+1)/2;
+  vector<uint16_t> out(size_t(cw)*ch);
+  auto pixel = [&](int x,int j) {const auto* p=y+2*(size_t(j)*w+x);return p[0]|(int(p[1])<<8);};
+  for(int j=0;j<ch;++j) for(int i=0;i<cw;++i) {
+    const int a=2*i,b=min(a+1,w-1),c=2*j,d=min(c+1,h-1);
+    out[size_t(j)*cw+i]=uint16_t(2*(pixel(a,c)+pixel(b,c)+pixel(a,d)+pixel(b,d)));
   }
+  return out;
+}
+#include "coarse_packet.inc"
+#include "lifting_residual.inc"
+static vector<uint16_t> blockChroma420(const uint8_t* raw,int w,int h) {
+  const size_t offset=size_t(2)*w*h, n=size_t((w+1)/2)*((h+1)/2);
+  vector<uint16_t> u(n);
+  for (size_t i=0;i<n;++i) u[i]=uint16_t(readSample(raw+offset,int(i))*8);
+  return u;
+}
+#include "encode.inc"
+
+struct PostOnly { int wanted; int base=0; V body; vector<Job> jobs; };
+V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const char* audit=nullptr, int recode=0, V* recoded=nullptr, PostOnly* post=nullptr,int recodeRich=0,bool recodeCarry=false,int recodeSpectral=0,int recodeExtra=0,int recodeCDF=0,int recodeStep=0) {
   if (packet.size()>=4 && !memcmp(packet.data(),"ICL1",4)) return unpackLossless(packet,layout,icc);
   FilterTable table{};
   const bool filtered=packet.size()>=4 && !memcmp(packet.data(),"ICR1",4);
   V inner;
   if (filtered) inner=readFiltered(packet,table);
-  const V& stream=filtered ? inner : packet;
+  const V& wrapped=filtered ? inner : packet;
+  V experimental;
+  int experiment=0;
+  if (wrapped.size()>=8 && !memcmp(wrapped.data(),"IXR1",4)) {
+    const uint32_t f=getLE(wrapped,4,4);
+    experiment=int(f&0x7fffffffu) | ((f&0x80000000u)?X_RECT_WIDE:0);
+    ck(experiment!=0 && validNext(experiment) && (!(experiment & X_EXPLICIT) || (experiment & X_BLOCK)));
+    experimental.assign(wrapped.begin()+8,wrapped.end());
+  }
+  const V& wBody=experiment ? experimental : wrapped;
+  RUInfo ru; V ruBody;
+  if (experiment & X_RU) {
+    ck(filtered && wBody.size()>=8 && !memcmp(wBody.data(),"IRU1",4));
+    ruBody=readRU(wBody,ru);
+  }
+  const V& extendedBody=experiment & X_RU ? ruBody : wBody;
+  V control,bodyBuf;
+  const auto seamIs=[&](const char* magic) {return extendedBody.size()>=4 && !memcmp(extendedBody.data(),magic,4);};
+  const bool contour=seamIs("ISF6") || seamIs("ISF7");
+  const bool focus=seamIs("ISFF"),phaseFine=focus || seamIs("ISFE");
+  const bool longGrid=seamIs("ISFA"),fine=phaseFine || longGrid || seamIs("ISFB");
+  const bool compact=fine || seamIs("ISF8") || seamIs("ISF9");
+  const bool offset=seamIs("ISF5") || seamIs("ISF7") || seamIs("ISF9");
+  const bool phaseRing=seamIs("ISFD"), phase=phaseFine || phaseRing || seamIs("ISFC");
+  const bool grid=phase || contour || offset || compact || seamIs("ISF4");
+  const bool entropy=grid || (extendedBody.size()>=4 && !memcmp(extendedBody.data(),"ISF3",4));
+  const bool select=entropy || (extendedBody.size()>=4 && !memcmp(extendedBody.data(),"ISF2",4));
+  if (select || (extendedBody.size()>=4 && !memcmp(extendedBody.data(),"ISF1",4))) {
+    ck((experiment & X_TILE) && (!select || (experiment & X_SEAM_LAST)));
+    bodyBuf=unpackSeams(extendedBody,control);
+  }
+  const V& body=control.empty() ? extendedBody : bodyBuf;
+  V gains,core;
+  int cfl=0;
+  V coarseWrap,afterCoarse;
+  if (body.size()>=8 && !memcmp(body.data(),"IPG1",4)) {
+    const size_t end=8+size_t(getLE(body,4,4));
+    ck(end>11 && end<body.size() && (experiment & X_MACRO));
+    coarseWrap.assign(body.begin(),body.begin()+end);
+    afterCoarse.assign(body.begin()+end,body.end());
+  }
+  const V& coreBody=coarseWrap.empty()?body:afterCoarse;
+  if (coreBody.size()>=4 && !memcmp(coreBody.data(),"ICF1",4)) core=unpackCfl(coreBody,gains,cfl);
+  ck(coarseWrap.empty() || !cfl);
+  ck(!(cfl && (experiment & X_BLOCK)));
+  if (post) {
+    constexpr int postFlags=X_TILE|X_DEBLOCK|X_WIENER|X_RU|X_MIX_BANK|X_SEAM_LAST;
+    const int coreFlags=experiment & ~postFlags;
+    ck(filtered && !cfl && (coreFlags & ~(X_MACRO|X_LONG64|X_RECT_WIDE))==58929);
+    post->base=coreFlags;
+  }
+  if (recodeRich) ck((recodeRich>=1 && recodeRich<=3) && recoded && filtered && experiment && !cfl && !recode && !post && !(experiment & (X_DQ|X_TAIL)));
+  ck(!recoded || recodeRich || (!experiment && recode && !(recode & ~(X_REPEAT | X_LINECODE))));
+  const V& stream=cfl ? core : coreBody;
   ck(workers >= 1 && workers <= 32);
   ck(stream.size()>=envelope);
   const int w = int(getLE(stream, 8, 2)), h = int(getLE(stream, 10, 2));
   V recon(pictureSize(w, h));
   auto jobs = unpackFrame(stream, w, h);
-  runJobs(jobs, workers, [&](Job& job) {
-    const auto hdr = readHeader(job.bitstream);
+  const int nY=int(count_if(jobs.begin(),jobs.end(),[](const Job& j){return !j.component;}));
+  const int nC=(int(jobs.size())-nY)/2;
+  ck(nC==1 || (!cfl && !recoded && !recode && !(stream[6]&0xc6)));
+  const int cross=(stream[7]>>4)&1,linked=(stream[7]>>5)&1,carry=(stream[7]>>6)&1,profile=stream[7]>>7;
+  ck(!profile || ((experiment & X_MACRO) && coarseWrap.empty()));
+  ck(!linked || (!cfl && (experiment & X_BLOCK) && !(flags & 64)));
+  ck(!cross || (!cfl && (experiment & X_BLOCK)));
+  const int richDecoder=stream[6]>>6,detail=(stream[6]>>4)&1,wideKernel=(stream[6]>>5)&1;
+  const int qweight=(stream[6]>>3)&1;
+  const int sampled=(stream[7]>>3)&1,lowWide=((stream[4]-1)>>1)&1,cdfMode=((stream[4]-1)>>2)&3,stepMode=((stream[4]-1)>>4)&3,warpLuma=((stream[4]-1)>>6)&1,jointCfL=(stream[4]-1)>>7;
+  ck(!jointCfL || (!cfl && (experiment & X_BLOCK)));
+  ck(!stepMode || (richDecoder==1 && !recode && stepMode<=2));
+  ck(!recodeStep || (recodeRich==1 && recodeCarry && recodeStep<=2));
+  ck(!cdfMode || (richDecoder==1 && !recode));
+  ck(!recodeCDF || (recodeRich==1 && recodeCarry && !(recodeExtra&2)));
+  ck(!(detail || qweight || sampled || lowWide || warpLuma) || (experiment & X_MACRO));
+  ck(!wideKernel || (experiment & (X_MACRO|X_LONG64|X_RECT_WIDE))==(X_MACRO|X_LONG64|X_RECT_WIDE));
+  ck(!richDecoder || (experiment && !recoded && !(experiment & (X_DQ|X_TAIL))));
+  const int spectral=(stream[7]>>1)&3,extraAC=(stream[6]>>1)&3;
+  ck(!extraAC || (richDecoder<=2 && carry && (experiment & X_BLOCK)));
+  ck(!recodeExtra || (recodeExtra<=3 && recodeRich<=2 && recodeCarry && (experiment & X_BLOCK)));
+  ck(!(spectral || recodeSpectral) || (carry && richDecoder<3) || (recodeCarry && recodeRich<3));
+  ck(!carry || (richDecoder && (experiment & X_BLOCK)));
+  ck(!recodeCarry || (recodeRich && !carry && (experiment & X_BLOCK)));
+  vector<uint16_t> cflY,cflU;
+  struct Seed {
+    decltype(AC::p) probabilities,slow;
+    vector<AC::Specialist> experts;
+    vector<uint8_t> age;
+    vector<uint32_t> longP;
+    array<uint16_t,12> means{};
+    void receive(const AC& ac) {
+      probabilities=ac.p; experts=ac.experts; slow=ac.slow;
+      age=ac.cdfAge; longP=ac.cdfSlow;
+      for (auto& model:experts) model.seen=uint16_t(min(int(model.seen),24));
+      for (int i=0;i<12;++i) means[i]=ac.tailMean[i];
+    }
+    void start(AC& ac,int w=7) const {
+      if (probabilities.empty()) return;
+      ck(ac.p.size()==probabilities.size() && ac.experts.size()==experts.size());
+      ck(ac.slow.size()==slow.size());
+      for (size_t i=0;i<ac.p.size();++i) ac.p[i]=(w*probabilities[i]+(8-w)*2048+4)/8;
+      for (size_t i=0;i<slow.size();++i) ac.slow[i]=(w*slow[i]+(8-w)*2048+4)/8;
+      ck(ac.cdfAge.size()==age.size() && ac.cdfSlow.size()==longP.size());
+      for (size_t i=0;i<age.size();++i) ac.cdfAge[i]=uint8_t(min(32,int(age[i])));
+      for (size_t i=0;i<longP.size();++i) ac.cdfSlow[i]=(w*longP[i]+(8-w)*32768u+4)/8;
+      ac.experts=experts;
+      for (int i=0;i<12;++i) ac.tailMean[i]=means[i];
+    }
+  } seed,uvSeed;
+  const CoarseGuide guideGrid=coarseWrap.empty()?CoarseGuide{}:readCoarse(coarseWrap,w,h);
+  const auto decodeJob = [&](Job& job) {
+    if (!job.compactQ && waveTile(job.bitstream)) {
+      ck(!job.component && experiment && !recoded && !audit && !linked);
+      V y;
+      liftTile(job.rect.w,job.rect.h,lumaTileQ(job.bitstream),nullptr,0,y,job.bitstream);
+      if ((experiment | (post?post->wanted:0)) & X_DEBLOCK) {
+        job.edgeW=((job.rect.w+63)/64)*16+1;
+        job.edges.assign(size_t(job.edgeW)*((job.rect.h+63)/64*16+1),0);
+      }
+      putPlane(recon,w,h,job,y);
+      return;
+    }
+    const auto hdr=job.compactQ ? Header{3,10,flags,qm,job.rect.w,job.rect.h,job.compactQ,tools,0,0,{},false}
+                               : readHeader(job.bitstream);
     const bool luma = job.component == 0;
     ck(hdr.version == (luma ? 15 : 3) && hdr.d == 10 && hdr.f == flags && hdr.tools == tools &&
        hdr.qm == qm && hdr.w == job.rect.w && hdr.h == job.rect.h && !hdr.tagged);
     Pic p(hdr.w, hdr.h, hdr.d, hdr.q, hdr.f, hdr.qm, false,
           V(job.bitstream.begin() + hdr.size, job.bitstream.end()), hdr.tools, hdr.qmProfile);
-    p.hier15=!memcmp(job.bitstream.data(),"HP15",4);
-    ck(!p.hier15 || luma);
+    p.setExperiment(experiment);
+    p.lumaExperiment=luma && (experiment & X_NEW);
+    p.boundaryMap=luma && ((experiment | (post?post->wanted:0)) & X_DEBLOCK);
+    if (p.boundaryMap) p.lfEdges.assign(p.modeMap.size(),0);
+    p.detailMode=luma && detail;
+    p.wideKernel=luma && wideKernel;
+    if (p.wideKernel || p.detailMode) p.io.p.resize(NCTX_R18+(p.wideKernel?9:2),2048);
+    if (luma && !coarseWrap.empty()) {
+      p.coarseGuide=&guideGrid;
+      p.coarseX=job.rect.x; p.coarseY=job.rect.y;
+      p.io.p.resize(NCTX_R18+11,2048);
+    }
+    if (luma && profile) { p.macroProfile=true; p.io.p.resize(NCTX_R18+64,2048); }
+    if (luma && qweight) {p.macroQWeight=true;p.io.p.resize(NCTX_R18+72,2048);}
+    if (luma && sampled) {p.macroIDIF=true;p.io.p.resize(NCTX_R18+76,2048);}
+    if (luma && lowWide) {p.macroLow=true;p.io.p.resize(NCTX_R18+79,2048);}
+    if (luma && warpLuma) {p.macroWarp=true;p.io.p.resize(NCTX_R18+85,2048);}
+    vector<uint16_t> localY,localU;
+    if (cross && job.component==2) {
+      if (nC>1) localU=cropGuide(cflU,(w+1)/2,job.rect);
+      p.chromaUQ3=nC>1 ? &localU : &cflU;
+    }
+    if (!luma && ((cross && job.component==2) || ((extraAC|recodeExtra)&1))) p.io.p.resize(NCTX_R18+47,2048);
+    if (!luma && jointCfL) {p.jointCfL=true;p.io.p.resize(NCTX_R18+102,2048);}
+    if (richDecoder && luma) {
+      p.io.stepSyntax=stepMode;
+      p.io.enableRich(richDecoder); p.io.enableSpectral(spectral);
+      if (extraAC&2) p.io.enableTwin();
+      if (cdfMode) p.io.enableCountCDF(cdfMode);
+      if (carry) seed.start(p.io);
+    } else if (!luma && (extraAC&1)) {
+      p.io.enableRich(1);
+      p.io.stepSyntax=stepMode;
+      if (cdfMode) p.io.enableCountCDF(cdfMode);
+      if (extraAC&2) {
+        p.io.enableTwin();
+        if (job.component==2) uvSeed.start(p.io,4);
+      }
+    }
+    std::unique_ptr<AC> mirror;
+    if (recodeRich && (luma || (recodeExtra&1))) {
+      mirror=std::make_unique<AC>(true,V{},int(p.io.p.size()));
+      mirror->xSyntax=experiment; mirror->stepSyntax=recodeStep;
+      mirror->enableRich(luma?recodeRich:1); mirror->enableSpectral(luma?recodeSpectral:0);
+      if (recodeExtra&2) mirror->enableTwin();
+      if (recodeCDF) mirror->enableCountCDF(recodeCDF);
+      if (luma && recodeCarry) seed.start(*mirror);
+      if (job.component==2 && recodeExtra==3) uvSeed.start(*mirror,4);
+      p.io.mirror=mirror.get();
+    } else if (recoded && !recodeRich) {
+      mirror=std::make_unique<AC>(true,V{},NCTX_X);
+      mirror->xSyntax=recode;
+      p.io.mirror=mirror.get();
+      p.stepMirrorTools=hdr.tools;
+    }
+    if (luma && linked) {
+      p.linkedFrame=recon.data(); p.linkedStride=w;
+      p.linkedX=job.rect.x; p.linkedY=job.rect.y;
+    }
+    if (!luma && (experiment & X_BLOCK)) {
+      if (nC>1) localY=cropGuide(cflY,(w+1)/2,job.rect);
+      p.lumaQ3=nC>1 ? &localY : &cflY;
+    }
+
+    std::unique_ptr<NtTrace> trace;
+    if (audit) { trace=std::make_unique<NtTrace>(); p.io.ntTrace=trace.get(); }
     p.run();
-    putPlane(recon, w, h, job, p.pixels());
-  });
+    if (luma && carry) seed.receive(p.io);
+    if (luma && recodeCarry) seed.receive(*mirror);
+    if (job.component==1 && extraAC==3) uvSeed.receive(p.io);
+    if (job.component==1 && recodeExtra==3) uvSeed.receive(*mirror);
+    if (trace) {
+      const string dst=string(audit)+"."+to_string(&job-jobs.data())+".json";
+      trace->finish(dst.c_str(),p.io.b,p.io.pos);
+    }
+    if (p.boundaryMap) { job.edgeW=p.W/4+1; job.edges=std::move(p.lfEdges); }
+    putPlane(recon,w,h,job,p.pixels());
+    if (mirror) { mirror->flushEnc(); job.bitstream=wrap(p,nullptr,flags,mirror->b); }
+  };
+  if (experiment & X_BLOCK) {
+    runJobs(jobs,(linked || carry || recodeCarry)?1:workers,decodeJob,0,nY);
+    cflY=blockLuma420(recon.data(),w,h);
+    if (cross) {
+      runJobs(jobs,workers,decodeJob,nY,nC);
+      cflU=blockChroma420(recon.data(),w,h);
+      runJobs(jobs,workers,decodeJob,nY+nC,nC);
+    } else runJobs(jobs,(extraAC==3 || recodeExtra==3)?1:workers,decodeJob,nY,2*nC);
+  } else runJobs(jobs,workers,decodeJob);
+  if (cfl) cflPlanes(recon.data(),recon.data()+size_t(2)*w*h,w,h,cfl,gains,0);
+  if (recodeRich) {
+    V out=packFrame(w,h,!(stream[4]&1) ? stream[28] : 1,!(stream[4]&1) ? stream[29] : 1,jobs,recodeRich,detail,wideKernel,cross,linked,int(recodeCarry),profile,qweight,recodeSpectral,recodeExtra,sampled,lowWide,recodeCDF,recodeStep,warpLuma,jointCfL);
+    V merged(inner.begin(),inner.begin()+inner.size()-stream.size());
+    append(merged,out);
+    *recoded=filterStream(merged,table);
+  } else if (recoded) {
+    V out=packFrame(w,h,!(stream[4]&1) ? stream[28] : 1,!(stream[4]&1) ? stream[29] : 1,jobs,0,detail,wideKernel,cross,linked,0,profile,qweight,0,0,sampled,lowWide);
+    if (cfl) out=packCfl(out,gains,cfl);
+    out=packExperiment(std::move(out),recode);
+    *recoded=filtered ? filterStream(out,table) : std::move(out);
+  }
+  if (post) {
+    layout=yuvLayout(w,h);
+    post->jobs=std::move(jobs); post->body=body;
+    return recon;
+  }
+  if (boundaryFilterOn(experiment)) {
+    const int baseQ=lumaTileQ(jobs[0].bitstream);
+    if (!control.empty() && !(experiment & X_SEAM_LAST)) guidedSeams(recon,w,h,jobs,baseQ,nullptr,control);
+    reduceEdges(recon,w,h,jobs,baseQ,experiment & (control.empty() ? ~0 : ~X_TILE));
+  }
   layout=yuvLayout(w,h);
-  return filtered ? applyFilter(recon,w,h,table) : std::move(recon);
+  if (filtered) recon=experiment & X_RU ? applyRU(recon,w,h,table,ru,experiment & X_MIX_BANK) : experiment & X_WIENER ? orientedRestore(recon,w,h,table,workers) : applyFilter(recon,w,h,table,workers);
+  if (experiment & X_SEAM_LAST) {
+    ck(filtered && !control.empty());
+    const int q=lumaTileQ(jobs[0].bitstream);
+    if (phase) {
+      ck((experiment & X_DEBLOCK) && (nY==1 ? control.size()==phaseGuardBytes
+                                                    : control.size()>phaseGuardBytes));
+      phaseGuard(recon,w,h,jobs,q,nullptr,V(control.begin(),control.begin()+phaseGuardBytes),phaseRing,workers);
+      control.erase(control.begin(),control.begin()+phaseGuardBytes);
+    } else if (longGrid) {
+      ck((experiment & X_DEBLOCK) && control.size()>gridLongBytes);
+      guardGridLong(recon,w,h,jobs,q,nullptr,V(control.begin(),control.begin()+gridLongBytes));
+      control.erase(control.begin(),control.begin()+gridLongBytes);
+    } else if (grid) {
+      ck((experiment & X_DEBLOCK) && control.size()>16);
+      guardGrid(recon,w,h,jobs,q,nullptr,V(control.begin(),control.begin()+16));
+      control.erase(control.begin(),control.begin()+16);
+    }
+    if (offset) {
+      ck(control.size()>offsetClasses);
+      classOffset(recon,w,h,q,nullptr,V(control.begin(),control.begin()+offsetClasses));
+      control.erase(control.begin(),control.begin()+offsetClasses);
+    }
+    if (contour) {
+      ck(control.size()>contourBytes);
+      guardContours(recon,w,h,jobs,q,nullptr,V(control.begin(),control.begin()+contourBytes));
+      control.erase(control.begin(),control.begin()+contourBytes);
+    }
+    if (focus) {
+      ck(control.size()>focusBytes);
+      focusContours(recon,w,h,jobs,q,nullptr,V(control.begin(),control.begin()+focusBytes));
+      control.erase(control.begin(),control.begin()+focusBytes);
+    }
+    if (fine) compactFine(recon,w,h,jobs,q,nullptr,control);
+    else if (compact) compactSeams(recon,w,h,jobs,q,nullptr,control);
+    else if (select) selectedSeams(recon,w,h,jobs,q,nullptr,control,entropy);
+    else finalSeams(recon,w,h,jobs,q,nullptr,control);
+  }
+  return recon;
+}
+
+#include "recode_coeffs.inc"
+
+void retunePost(char** a) {
+  // workers, postfilter mask, gradient strength, guide, baseline, source, output, recon.
+  const int flag=stoi(a[1]),fw=stoi(a[2]),guide=stoi(a[3]);
+  ck(!(flag & ~(X_TILE|X_DEBLOCK|X_WIENER|X_RU|X_SEAM_LAST|X_MIX_BANK)) && validNext(flag|58929) && fw>=0 && fw<=128 && (guide==0 || (guide==1 && (flag & X_TILE)) || ((guide==2 || guide==3 || (guide>=4 && guide<=17 && (flag & X_DEBLOCK))) && (flag & X_SEAM_LAST))));
+  InkLayout layout{}; V icc;
+  PostOnly post{flag};
+  V recon=decodeFrame(loadFile(a[4]),stoi(a[0]),layout,icc,nullptr,0,nullptr,&post);
+  const auto src=loadFile(a[5]);
+  ck(validNext(post.base|flag) && src.size()==recon.size());
+  const int w=layout.w,h=layout.h, q=lumaTileQ(post.jobs[0].bitstream);
+  const bool last=flag & X_SEAM_LAST;
+  if (guide && !last) post.body=packSeams(post.body,guidedSeams(recon,w,h,post.jobs,q,src.data(),{}));
+  reduceEdges(recon,w,h,post.jobs,q,flag & (guide?~X_TILE:~0));
+  auto table=fitFilter<21>(recon,src.data(),w,h,fw);
+  for (auto& plane:table) for (auto& row:plane) for (int& c:row) c=c*3/4;
+  const YBank legacy=table[0];
+  if (flag & X_WIENER) fitOrientedY(recon,src.data(),w,h,table,fw);
+  RUInfo ru;
+  if (flag & X_RU) {
+    ru=fitRU(recon,src.data(),w,h,table[0],q,fw,flag & X_MIX_BANK ? &legacy : nullptr);
+  }
+  V out=flag & X_RU ? applyRU(recon,w,h,table,ru,flag & X_MIX_BANK) : flag & X_WIENER ? orientedRestore(recon,w,h,table) : applyFilter(recon,w,h,table);
+  if (last && guide) {
+    V g;
+    if (guide>=14) g=phaseGuard(out,w,h,post.jobs,q,src.data(),{},guide==15);
+    else if (guide==10) g=guardGridLong(out,w,h,post.jobs,q,src.data(),{});
+    else if (guide>=4) g=guardGrid(out,w,h,post.jobs,q,src.data(),{});
+    if (guide==5 || guide==7 || guide==9) append(g,classOffset(out,w,h,q,src.data(),{}));
+    if ((guide==6 || guide==7)) append(g,guardContours(out,w,h,post.jobs,q,src.data(),{}));
+    if (guide==17) append(g,focusContours(out,w,h,post.jobs,q,src.data(),{}));
+    const auto payload=guide>=16 ? compactFine(out,w,h,post.jobs,q,src.data(),{}) : guide>=12 ? selectedSeams(out,w,h,post.jobs,q,src.data(),{},true,guide==13?28:8) :
+        guide>=10 ? compactFine(out,w,h,post.jobs,q,src.data(),{}) :
+        guide>=8 ? compactSeams(out,w,h,post.jobs,q,src.data(),{}) :
+        guide>=2 ? selectedSeams(out,w,h,post.jobs,q,src.data(),{},guide>=3) : finalSeams(out,w,h,post.jobs,q,src.data(),{});
+    append(g,payload);
+    post.body=packSeams(post.body,g,guide>=14?guide-2:guide>=12?4:guide);
+  }
+  if (flag & X_RU) post.body=packRU(post.body,ru);
+  const V stream=filterStream(packExperiment(std::move(post.body),post.base|flag),table);
+  saveFile(a[6],stream);
+  saveFile(a[7],out);
 }
 
 void decode(char** arg) {
@@ -205,10 +598,12 @@ static void batchFine(const std::string& mode, const char* manifest, bool rgb) {
 
 }  // namespace
 
+#include "speed_microbench.inc"
+
 int main(int argc, char** argv) {
   try {
     const string command = argc > 1 ? argv[1] : "";
-    if (argc==7 && command=="enc-frappe") { saveFile(argv[6],projectFrame(stoi(argv[2]),stoi(argv[3]),stoi(argv[4]),loadFile(argv[5]),true)); }
+    if (argc == 3 && command == "speed-microbench") speedMicrobench(argv[2]);
     else if (argc == 11 && (command == "enc" || command == "enc-fine")) encode(argv + 2, command == "enc-fine");
     else if (argc == 11 && (command == "enc-fine-d3d11" || command == "enc-fine-d3d12"))
       encode(argv+2, true, command.substr(9));
@@ -216,7 +611,18 @@ int main(int argc, char** argv) {
       encode(argv+2, true, command == "enc-rgbx" ? "cpu" : command.substr(9), true);
     else if (argc == 4 && (command == "batch-fine" || command == "batch-rgbx")) batchFine(argv[2],argv[3],command == "batch-rgbx");
     else if (argc == 6 && command == "split-rgbx") splitRgbFile(argv+2);
+    else if (argc == 10 && command == "retune-post") retunePost(argv+2);
+    else if (argc == 7 && command == "recode-coeffs") recodeCoeffs(argv+2);
     else if (argc == 5 && command == "dec") decode(argv + 2);
+    else if (argc == 6 && command == "recode-lines") {
+      InkLayout layout{}; V icc, recoded;
+      decodeFrame(loadFile(argv[4]),stoi(argv[2]),layout,icc,nullptr,stoi(argv[3]),&recoded);
+      saveFile(argv[5],recoded);
+    }
+    else if (argc == 6 && command == "audit") {
+      InkLayout layout{}; V icc;
+      saveFile(argv[4],decodeFrame(loadFile(argv[3]),stoi(argv[2]),layout,icc,argv[5]));
+    }
     else throw runtime_error("enc|enc-fine[-d3d11|-d3d12]|enc-rgbx[-d3d11|-d3d12] W H Q workers grid speed input.yuv stream.ic3s recon.yuv | dec workers stream.ic3s output.yuv | batch-fine|batch-rgbx cpu|d3d11|d3d12 manifest|- | split-rgbx W H input.rgbx output.yuv");
     return 0;
   } catch (const exception& error) {

@@ -1,5 +1,16 @@
 // The ICR1 envelope carries a fitted residual predictor around a complete IC3S.
 // The four activity classes, clamped taps and Q7 rounding are decoder syntax.
+template<class Work>
+static void restoreRows(int count,int workers,Work work) {
+  const int n=min({count,workers,8});
+  if (n<=1) { work(0,count); return; }
+  vector<future<void>> tasks;
+  for (int j=1;j<n;++j)
+    tasks.push_back(async(launch::async,[&,j]{work(count*j/n,count*(j+1)/n);}));
+  work(0,count/n);
+  for (auto& t:tasks) t.get();
+}
+
 using FilterTable = std::array<std::array<std::array<int,8>,4>,3>;
 constexpr size_t filterBytes = 3*4*8*2;
 
@@ -29,7 +40,7 @@ struct FilterRow {
 };
 
 template<int stride=7>
-static FilterTable fitFilter(const V& raw, const uint8_t* source, int w, int h) {
+static FilterTable fitFilter(const V& raw, const uint8_t* source, int w, int h, int weight=0) {
   FilterTable table{};
   size_t offset=0;
   for (int plane=0; plane<3; ++plane) {
@@ -47,6 +58,24 @@ static FilterTable fitFilter(const V& raw, const uint8_t* source, int w, int h) 
         for (int i=0; i<8; ++i) {
           for (int j=i; j<8; ++j) sums[k][i][j]+=f[i]*f[j];
           sums[k][i][8]+=f[i]*err;
+        }
+        if (weight && !plane && x>0 && x+1<cols && y>0 && y+1<rows) {
+          // Gradient residual to a crossed contour. Compare taps only within
+          // the same coefficient class; keep ordinary SSE as the anchor.
+          for (int axis=0;axis<2;++axis) {
+            int z[8]; const int xx=x-int(!axis), yy=y-int(axis);
+            const FilterRow other(raw.data()+offset,cols,rows,yy);
+            if (other.taps(xx,z)!=k) continue;
+            const int prev=readSample(source+offset+size_t(2)*cols*yy,xx);
+            const int grad=readSample(ref,x)-prev;
+            if (abs(grad)<48) continue;
+            const int errGrad=err-(prev-readSample(other.c,xx));
+            for (int i=0;i<8;++i) z[i]=f[i]-z[i];
+            for (int i=0;i<8;++i) {
+              for (int j=i;j<8;++j) sums[k][i][j]+=I(weight)*z[i]*z[j]/32;
+              sums[k][i][8]+=I(weight)*z[i]*errGrad/32;
+            }
+          }
         }
       }
     }
@@ -76,12 +105,13 @@ static FilterTable fitFilter(const V& raw, const uint8_t* source, int w, int h) 
   return table;
 }
 
-static V applyFilter(const V& raw, int w, int h, const FilterTable& table) {
+static V applyFilter(const V& raw, int w, int h, const FilterTable& table,int workers=1,int firstPlane=0) {
   V out(raw.size());
-  size_t offset=0;
-  for (int plane=0; plane<3; ++plane) {
+  size_t offset=firstPlane ? size_t(2)*w*h : 0;
+  for (int plane=firstPlane; plane<3; ++plane) {
     const int cols=plane ? (w+1)/2 : w, rows=plane ? (h+1)/2 : h;
-    for (int y=0; y<rows; ++y) {
+    restoreRows(rows,workers,[&](int first,int last) {
+    for (int y=first; y<last; ++y) {
       const FilterRow row(raw.data()+offset,cols,rows,y);
       auto* dst=out.data()+offset+size_t(2)*cols*y;
       for (int x=0; x<cols; ++x) {
@@ -92,6 +122,7 @@ static V applyFilter(const V& raw, int w, int h, const FilterTable& table) {
         dst[2*x]=uint8_t(z); dst[2*x+1]=uint8_t(z>>8);
       }
     }
+    });
     offset+=size_t(2)*cols*rows;
   }
   return out;

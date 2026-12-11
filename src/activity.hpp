@@ -69,14 +69,14 @@ struct Activity {
         auto& g = grids[i][index++];
         if (squaresOnly && shape) { g = {}; continue; }
         g = {bw,bh,p.width/bw,p.height/bh,records};
-        records += g.cols*g.rows;
+        records += 2*g.cols*g.rows;
       }
     }
     fine.resize(records);
   }
-  const FineLine& lineAt(int i, int x, int y, int bw, int bh) const {
+  const FineLine& lineAt(int i, int x, int y, int bw, int bh, bool second=false) const {
     const auto& g = grids[i][3*(std::max(bw,bh)==16) + (bw==bh ? 0 : bw<bh ? 1 : 2)];
-    return fine[g.first + (y/bh)*g.cols + x/bw];
+    return fine[g.first + (second ? g.rows*g.cols : 0) + (y/bh)*g.cols + x/bw];
   }
   size_t fineOffset(bool rgb) const { return rgb ? endWord*size_t(4) : data.size()*sizeof(Cell); }
   size_t readBytes(bool rgb) const { return fineOffset(rgb) + fine.size()*sizeof(FineLine); }

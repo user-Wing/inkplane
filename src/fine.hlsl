@@ -32,7 +32,8 @@ float crossing(uint axis, uint u, uint v, uint extent, float sign, float peak) {
 void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     uint2 origin = group.xy * uint2(bw,bh);
     uint address = firstByte + 8*(group.y*(width/bw)+group.x);
-    uint qs = max(1u,(q+2)/4), minGrad = max(12u,(qs+1)/2);
+    uint second=address+8*(width/bw)*(height/bh);
+    uint qs=max(1u,(q+2)/4),minGrad=max(6u,(qs+3)/4);
     if (!lane) {
         uint low=1023, high=0, noise=0, lineGain=0;
         for (uint j=origin.y/8; j<=(origin.y+bh-1)/8; ++j)
@@ -46,7 +47,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     if (skipBlock) {
-        if (!lane) output.Store2(address,0);
+        if (!lane) { output.Store2(address,0); output.Store2(second,0); }
         return;
     }
     uint n=bw*bh;
@@ -149,7 +150,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
                     uint2 colors=uint2(round(levels));
                     // A coherent thin line can have zero coarse line gain.
                     // In a noisy cell require the fit to explain most of its energy.
-                    if (colors.x!=colors.y && gain>max(0.25*n*qs*qs,(noisy ? 0.60 : 0.20)*blockEnergy)) {
+                    if (colors.x!=colors.y && gain>max(0.25*n*qs*qs,(noisy ? 0.30 : 0.08)*blockEnergy)) {
                         gains[lane]=gain;
                         finalists[lane]=uint2(uint(a+128)|(uint(slope+8)<<9)|(uint(span)<<14)|(ax<<22),
                                               colors.x|(colors.y<<10));
@@ -162,6 +163,9 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     if (!lane) {
         uint best=0;
         [unroll] for (uint s=1; s<32; ++s) if (gains[s]>gains[best]) best=s;
+        uint other=best<16 ? 16 : 0, begin=other;
+        [unroll] for (uint t=1;t<16;++t) if (gains[begin+t]>gains[other]) other=begin+t;
         output.Store2(address,finalists[best]);
+        output.Store2(second,finalists[other]);
     }
 }

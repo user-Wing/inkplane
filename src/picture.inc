@@ -1,3 +1,11 @@
+  int experiment = 0;
+  bool lumaExperiment=false, boundaryMap=false;
+  bool relaxPartition = false, refineLine = false;
+  const vector<uint16_t>* lumaQ3 = nullptr;
+  void setExperiment(int mask) {
+    experiment = io.xSyntax = mask;
+    if (mask) io.p.resize((mask & X_RECT_WIDE) ? NCTX_R18 : (mask & X_MACRO) ? NCTX_R14 : (mask & X_EDGEPRED) ? NCTX_R11 : (mask & (X_AQ|X_NEARDIR)) ? NCTX_R10 : (mask & X_TXSUB) ? NCTX_R9 : (mask & (X_STX|X_TAIL)) ? NCTX_R : (mask & (X_IBC_LS|X_IBC_1PX)) ? NCTX_X : (mask & (X_MRL_MODEL | X_IBC)) ? NCTX_X_V6 : (mask & X_COEFF5) ? NCTX_X_V5 : (mask & X_DQ) ? CX_N_B5 : (mask & X_NEW) ? NCTX_X_INTRA : NCTX_X_LEGACY,2048);
+  }
   ActivityView activity;
   const Activity* fineFrame = nullptr;
   int finePlane = 0;
@@ -5,7 +13,8 @@
   mutable size_t stepPruned = 0, stepFits = 0, flatLeaves = 0, noiseTrials = 0;
   bool profile = false;
   bool fastPartition = false;
-  int preset = 0;
+  int speedBudget=0;
+  int preset = 0, lineBonus = 0, deadZone = 75;
   mutable size_t fitSamples = 0;
   mutable double fitSampleMs = 0;
   std::array<std::vector<int>,32> quantMatrices;
@@ -28,7 +37,7 @@
   bool omitStep(int x, int y, int bw, int bh) const {
     if (!activity.cells) return false;
     const auto s = activity.block(x,y,bw,bh);
-    const bool weak = s.high - s.low < std::max(12, (stepQuant() + 1) / 2);
+    const bool weak = s.high - s.low < std::max(6,(stepQuant()+3)/4);
     // Flat cells cannot have a STEP seed. In noisy cells spending a full
     // shape fit is a speed-7 search decision and can change the chosen leaf.
     if (weak || (s.noise >= std::max(4,q/3) && 4*s.line < s.noise &&
@@ -50,7 +59,7 @@
   // Compare square leaves against their quad children with the real coder.
   // Once an 8x8 reaches the noise floor or has a fitted edge, retain the leaf.
   bool endFastTree(int x, int y, int n) const {
-    if (!fastPartition || n != 8) return false;
+    if (relaxPartition || !fastPartition || n != 8) return false;
     const auto s = activity.block(x,y,n,n);
     return !residualSearch || s.high-s.low <= 2*q ||
         (s.noise <= q/4 && stepExtent(x,y,n,n) && fineFrame->lineAt(finePlane,gpuX+x,gpuY+y,n,n).levels);
@@ -64,7 +73,7 @@
   }
 
   bool tryLineSplit(int x, int y, int n, int split) const {
-    if (preset!=1) return true;
+    if (preset!=1 && preset!=2) return true;
     if (n!=8 && n!=16) return false;
     const int bw=split==SPLIT_V ? n/2 : n, bh=split==SPLIT_H ? n/2 : n;
     const auto fitted = [&](int tx,int ty) {

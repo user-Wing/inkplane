@@ -8,8 +8,7 @@ rem  Requirements (run inside "x64 Native Tools Command Prompt for VS",
 rem  or a shell where vcvars64 has been called):
 rem    - Visual Studio 2022/2026 Build Tools with the C++ x64 toolset
 rem      (cl.exe, lib.exe), Windows SDK (fxc.exe)
-rem    - Set ZLIB_DIR to a zlib source checkout containing zlib.h (or drop
-rem      the zlib sources into .\zlib\ and pass /zlocal).
+rem    - Uses .\zlib\ by default. Set ZLIB_DIR to use another zlib checkout.
 rem
 rem  Usage:  build.cmd            (expects zlib sources in .\zlib)
 rem          build.cmd /noverify  (skip the self-test binary)
@@ -27,8 +26,13 @@ if not exist "%Z%\zlib.h" (
 )
 if not exist "%OUT%" mkdir "%OUT%"
 
-cd /d "%SRC%" || exit /b 1
+pushd "%SRC%" || exit /b 1
+call :build %1
+set "BUILD_STATUS=%ERRORLEVEL%"
+popd
+exit /b %BUILD_STATUS%
 
+:build
 echo [build] zlib
 cl /nologo /O2 /MT /c "%Z%\adler32.c" "%Z%\crc32.c" "%Z%\deflate.c" "%Z%\trees.c" "%Z%\zutil.c" "%Z%\compress.c" "%Z%\inflate.c" "%Z%\inftrees.c" "%Z%\inffast.c" "%Z%\uncompr.c" || exit /b 1
 lib /nologo /OUT:inkz.lib adler32.obj crc32.obj deflate.obj trees.obj zutil.obj compress.obj inflate.obj inftrees.obj inffast.obj uncompr.obj || exit /b 1
@@ -51,4 +55,4 @@ cl /nologo /O2 /Ob3 /fp:precise /EHsc /std:c++17 /MT /utf-8 /I"%Z%" /arch:AVX2 v
 
 :done
 echo [build] OK -^> %OUT%\ink-d3d.exe
-endlocal
+exit /b 0
