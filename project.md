@@ -14,6 +14,7 @@
 - `python tools/check_devices.py` 使用模拟工作进程检查设备顺序、错误回退及码流匹配。
 - `python tools/check_merge.py -v` 运行合并入口端到端自测，要求完整的 LinAlg 构建、模型和 FFmpeg。还会强制普通 D3D12 复核非 4 倍数尺寸。
 - `build\image-env\Scripts\python.exe tools\check_image.py -v` 在 LinAlg 上检查四种模式、采样、位深、色度边界与 CRF 端点。
+- `build\image-env\Scripts\python.exe tools\check_large_png.py -v` 检查 PNG16 流式输出与整帧分配边界。图片测试中的 JXL 回退用例需要 `ipl-jxl.exe`。
 - `python tools/check_ffmpeg.py -v` 检查自动搜索和显式路径。`cargo test --manifest-path gui/Cargo.toml --locked --release` 检查界面、递归扫描与同名输出。
 - 遇到构建目录缺模型、裸帧布局错误或编译时 EXE 被占用，先查第 11 节。
 
@@ -36,6 +37,7 @@
 | `gui/src/batch.rs`、`gui/src/settings.rs` | 子目录枚举与同名处理、外部程序验证与路径偏好 |
 | `ffmpeg_path.py` | 枚举本地安装目录，验证 FFmpeg 与 FFprobe，按需为图片 CLI 提供路径 |
 | `ipl_image.py`、`image_io.py`、`ipl_info.py` | 图片 CLI、外部 FFmpeg 进程、旧包探测 |
+| `src/ipl_jxl.cpp`、`large_png.py` | 绕过整帧大小限制，分别提供 libjxl 映射输入、PNG16 按行输出 |
 | `ipl_color.py`、`crf.py` | D65 IPT 与 BT.709 变换、居中采样、预设量化步长 |
 | `ipl_frame.py`、`ipl_planes.py`、`src/ipl_plane.cpp` | IPF1 容器与大图、分量编解码、IPC1 原生位深和设备调度 |
 | `inkplane.py` | 裸帧命令、设备调度、传统配方、透明度和多块读写 |
@@ -62,7 +64,7 @@
 | Python 3.11+、MSVC x64、Windows SDK | Python 官网、Visual Studio 2022/2026，x64 开发者命令行含 cl、lib、fxc | 完整构建不可用 |
 | DXC 与 Agility SDK | 普通 DXC 设 `DXC`。LinAlg 用支持 SM 6.10 的 DXC、Agility 1.621.0，设 `IPL_LINALG_DXC`、`IPL_AGILITY_SDK`，传统侧设置 `INK_DXC`、`INK_AGILITY`、`INK_HLSL`，见 build.cmd | 缺 LinAlg 时新编码优先尝试 Vulkan，N17L 解码不可用 |
 | Vulkan、glslc | Vulkan SDK，设置 `VULKAN_SDK`，可用 `GLSLC`、`VULKAN_LIB` 覆盖 | 传统和无损构建不带 Vulkan 时改用其他可用路径 |
-| libjxl 0.13.0 静态 SDK | [无损构建说明](docs/lossless.zh.md)，设置 `JXL_DIR` | 跳过便携版 |
+| libjxl 0.13.0 静态 SDK | [无损构建说明](docs/lossless.zh.md)，设置 `JXL_DIR`，在 x64 MSVC 环境运行 `build-image.cmd` 生成 `ipl-jxl.exe` | 跳过便携版和超大 JXL 回退工具，普通 JXL 仍可使用 FFmpeg |
 | HPCM-Large q1 | [依赖和许可](THIRD-PARTY-NOTICES.md)，按 `export.py` 校验原权重，PyTorch/NumPy 仅导出时使用 | 缺模型时对应的神经工作进程无法启动 |
 | 外部 FFmpeg 与 FFprobe | `-find-ffmpeg` 按 `IPL_FFMPEG`、文档目录下的 VS-Renderer-GUI 10-full 依赖、PATH、常见安装目录依次尝试两个程序的 `-version`。独立裸帧入口仍用 PATH | 自动查找跳过不可用版本，手选失败不替换当前路径。缺少可用程序时请到设置页指定 |
 | NumPy 2.5.5、PyInstaller 6.22.3 | `build-image.cmd` 在本地 Python 虚拟环境安装，生成 EXE 与 `image-runtime` | 无法构建图片 CLI。首次构建建议用 Python 3.12 x64 |
@@ -100,7 +102,7 @@ python tools/integrate.py merge --build
 
 远端是 origin，顺序为 main、lossless、neural-intra-codec-ipl17。检查用支持 `merge-tree --write-tree` 的 Git 和本地 Git 身份，临时提交对象只用于累计模拟，不移动分支。遇到冲突会显示路径并终止。需要人工处理时先在干净的 integration 分支按顺序合并相应远端，解决冲突后重建并复测。
 
-仅改桥接可运行 `build-image.cmd`，仅改界面可运行 `gui\build.cmd`。原生分量工具通过 `tools\build_plane.cmd` 复用主构建产物。完整运行目录应同时保留 `InkPlane.exe`、`ipl-image.exe`、`ipl-plane.exe`、`ink-d3d.exe`、`ink-vk.exe`、`agility/`、`neural/` 和 `image-runtime/`。FFmpeg 存放在外部。
+仅改桥接可运行 `build-image.cmd`，仅改界面可运行 `gui\build.cmd`。原生分量工具通过 `tools\build_plane.cmd` 复用主构建产物。完整运行目录应同时保留 `InkPlane.exe`、`ipl-image.exe`、`ipl-jxl.exe`、`ipl-plane.exe`、`ink-d3d.exe`、`ink-vk.exe`、`agility/`、`neural/` 和 `image-runtime/`。GUI 与图片 CLI 同步更新，预览依赖 `-thumbnail`。随 JXL 工具分发 SDK 的许可证。FFmpeg 存放在外部。
 
 合并和构建仅在本地执行，构建失败保留已合并的历史。发布前另外核对权重授权、二进制依赖及设备覆盖。结构或重要决策改变时同步本文件。测试图片、测量报告和开发记录留在仓库外。
 
@@ -117,6 +119,7 @@ python tools/integrate.py merge --build
 | 旧工具无法打开新图片 | IPF1 使用 `ipl-image.exe` 或图形界面的解码预览页 |
 | 批量任务重复运行没有生成新文件 | 已存在的输出会跳过，更改质量或采样后改选新的输出目录 |
 | 图片入口找不到 FFprobe | 检查指定 FFmpeg 目录，同时保留其共享 DLL 和 ffprobe.exe |
+| JXL 探测返回 0×0 或出现 `Picture size ... is invalid` | 检查 `ipl-jxl.exe` 和临时磁盘。FFmpeg 的整帧大小限制与 IPL 单边上限独立。GUI 的“错误详情”显示子进程输出 |
 | 无法读预览 | 确认编码时使用 `--progressive`，且已取得完整预览前缀 |
 | .part 已存在 | 确认原任务是否仍在运行，另选输出名可保留旧前缀 |
 | 链接器无法写 EXE | 结束占用该文件的本地编解码任务后重建 |

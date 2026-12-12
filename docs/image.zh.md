@@ -36,10 +36,10 @@ $env:IPL_FFMPEG = "D:\Tools\FFmpeg\ffmpeg.exe"
 .\build\ipl-image.exe -i a.ipl a.jxl
 ```
 
-- 输入由本机 FFmpeg 解出第一帧。常用 PNG、JXL、JPEG、WebP、AVIF、TIFF 和 BMP 可通过同一入口读取。动画只取第一帧，不自动旋转。
+- 输入通常由本机 FFmpeg 解出第一帧。常用 PNG、JXL、JPEG、WebP、AVIF、TIFF 和 BMP 可通过同一入口读取。动画只取第一帧，不自动旋转。
 - PNG、JXL、TIFF 可导出 16 位像素。JPEG 丢弃透明度，WebP 限 8 位且可能清除完全透明像素下的颜色，AVIF 输出 10 位。图形界面另存为完整分辨率的 PNG。
 - 解码可读取新分量包 IPF1 和原有主要的 IPL 裸帧包。IPF1 需使用新版图片入口，旧的 `ipl.exe` 是独立无损工具。
-- 处理 SDR 图像，不迁移 EXIF、ICC、HDR 元数据。默认 RGB 无损保证 FFmpeg 解出的整数像素和透明度，原文件结构、元数据、调色板不随包保存。
+- 处理 SDR 图像，不迁移 EXIF、ICC、HDR 元数据。默认 RGB 无损保留输入解码后的整数像素和透明度，原文件结构、元数据、调色板不随包保存。
 
 ## 选择模式
 
@@ -76,9 +76,14 @@ $env:IPL_FFMPEG = "D:\Tools\FFmpeg\ffmpeg.exe"
 .\build\ipl-image.exe -i planes.ipl -f rawvideo restored.yuv
 .\build\ipl-image.exe -i poster.png -progressive poster.ipl
 .\build\ipl-image.exe -i poster.ipl -preview preview.png
+.\build\ipl-image.exe -i poster.ipl -thumbnail thumb.png full.png
 ```
 
-裸分量逐面存放 Y、U、V 或 I、P、T。灰度只有第一面。奇数尺寸的色度宽高向上取整。8 位各占一字节，其他位深使用小端 16 位无符号整数低位对齐。裸分量输出不附带透明度。编码器按原尺寸切块，单边上限 262144。FFmpeg 的输入和导出上限、可用磁盘和图像格式仍可能限制整图大小。预览只从带预览的码流提取。
+裸分量逐面存放 Y、U、V 或 I、P、T。灰度只有第一面。奇数尺寸的色度宽高向上取整。8 位各占一字节，其他位深使用小端 16 位无符号整数低位对齐。裸分量输出不附带透明度。编码器按原尺寸切块，单边上限 262144。
+
+当 FFprobe 无法给出有效尺寸，或 JXL 超出整帧缓冲区限制时，完整构建自动调用同目录的 `ipl-jxl.exe`。超大图请导出 PNG，程序按行分批写出 16 位像素。其他输入和输出格式仍受外部 FFmpeg 限制。请预留临时磁盘空间，光是输入栅格就需要宽 × 高 × 8 字节，另有分量数据和输出文件。
+
+`-preview` 只提取编码时写入的渐进预览。`-thumbnail` 可在完整解码时另写一张最长 1680×1080 的等比例 PNG，无需渐进码流。图形界面使用这张小图预览，另存时复制完整 PNG。出现错误时点“错误详情”可查看并复制完整信息。
 
 ## 设备
 

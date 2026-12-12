@@ -12,6 +12,8 @@
 
 **设置**　启动时自动查找外部 FFmpeg 和 FFprobe。也可以在“设置”页选择 `ffmpeg.exe`，点击“验证并保存”。程序不内置 FFmpeg，无需修改系统 PATH。
 
+**超大图片**　完整构建可读取超出 FFmpeg 单帧缓冲区限制的 JXL，按原尺寸编码并导出 PNG。界面单独生成缩略图，另存保留原始宽高。处理失败时可点击“错误详情”查看并复制完整信息。
+
 ```powershell
 .\build\ipl-image.exe -i input.png -c:v ipl -mode fusion -crf 36 output.ipl
 .\build\ipl-image.exe -i input.jxl -mode traditional -preset p2 -pix_fmt yuv444p12le -colorspace yuv photo.ipl
