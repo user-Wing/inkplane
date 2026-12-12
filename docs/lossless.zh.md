@@ -30,19 +30,19 @@ python tools\package_lossless.py
 ~~~bat
 python inkplane.py enc l1 input.rgb frame.ipl --bits 16 --alpha input.a16
 python inkplane.py enc mmax input.rgb neural.ipl --bits 16 --backend vulkan --adapter 4070 --alpha input.a16
-python inkplane.py enc p1 input.yuv traditional.ipl --q 124 --alpha input.a16
+python inkplane.py enc p1-classic input.yuv traditional.ipl --q 124 --alpha input.a16
 python inkplane.py dec frame.ipl pixels.rgba
 python inkplane.py dec traditional.ipl restored.yuv --alpha restored.a16
 ~~~
 
-- l1、l2、l3、mmax 输入交错 RGB48LE。10 位数值用 `--bits 10` 标明，解码保持原数值。mmax 可逐图训练，权重随包存储。l1 和 mmax 的 GPU 后端可指定 linalg、d3d12、vulkan、d3d11。GPU 用于拟合与训练，硬件间可产生不同的包，按还原像素验收。
-- p1、p2 的颜色输入为 YUV420P10LE，颜色经过有损编码，Alpha 始终无损。
+- l1、l2、l3、mmax 输入交错 RGB48LE。10 位数值用 `--bits 10` 标明，解码保持原数值。mmax 可逐图训练，权重随包存储。l1 和 mmax 的 GPU 后端可指定 linalg、d3d12、vulkan、d3d11。合并版也支持 `--device d3d12-linalg` 和 `--device cpu`。GPU 用于拟合与训练，硬件间可产生不同的包，按还原像素验收。
+- p1-classic、p2 的颜色输入为 YUV420P10LE，颜色经过有损编码，Alpha 始终无损。
 - 有 Alpha 时默认解码为交错 RGBA64LE 或 YUV420P10LE 后接整幅 A16LE。使用 `dec --alpha` 时向新文件单独写入 A16LE。无 Alpha 时保留既有颜色格式和输出布局。
 - Windows 或 Linux x64 可运行 `python tools/build_vulkan.py` 构建独立的 ink-vk。Linux 还需要 C++20 编译器、zlib 开发包和 Vulkan SDK。该入口可编解码无损颜色包，也可封装、拆分下列有损颜色包。
 
 ## 神经有损 N17
 
-用 `--n17-codec` 指定与 N17B 或 N17L 匹配的本地程序，保留它的模型、熵表和运行库。只支持 3840×2160 RGB48LE。外部工具遵循 `encode input.rgb16 color.n17` 与 `decode color.n17 output.rgb16`，模型文件不在本仓库的便携包中。
+合并版默认查找 `build/neural`。可用 `--n17-codec` 指定与 N17B 或 N17L 匹配的本地程序，保留它的模型、熵表和运行库。原生模型固定 3840×2160 RGB48LE，完整入口对其他尺寸自动分块、补边和裁边。外部工具遵循 `encode input.rgb16 color.n17` 与 `decode color.n17 output.rgb16`，模型文件不在本仓库的便携包中。
 
 ~~~bat
 python inkplane.py enc n17 input.rgb16 image.ipl --n17-codec .\ipl17.exe --alpha input.a16
@@ -55,7 +55,7 @@ python inkplane.py alpha-split wrapped.ipl extracted.n17 --alpha extracted.a16
 
 ## 单帧格式 ILA1
 
-所有多字节整数均为小端。无透明通道时直接输出颜色包。ILA1 只允许一层，颜色包为 ILB1、ILB2、ILM1、ILP1、ILG1、ILL1、IC3S、ICR1、N17B 或 N17L。旧解码器需升级后才能读取新封装。ILM1 携带神经预测参数，ILP1 保存精确调色板，ILG1 对采样网格记录完整 RGB 修正值。
+所有多字节整数均为小端。无透明通道时直接输出颜色包。ILA1 只允许一层，颜色包为 ILB1、ILB2、ILM1、ILP1、ILG1、ILL1、IC3S、IC3L、ICR1、ICR3、ICR4、N17B、N17L、N17F、IPN1、IPJ1 或 IPJ2。旧解码器需升级后才能读取新封装。ILM1 携带神经预测参数，ILP1 保存精确调色板，ILG1 对采样网格记录完整 RGB 修正值。
 
 | 字节偏移 | 长度 | 内容 |
 |---|---:|---|

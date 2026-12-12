@@ -1,32 +1,59 @@
-# InkPlane · 非神经静态图像编解码器
+# InkPlane · IPL 三分支合并版
 
-InkPlane 是面向动漫图片的帧内编解码研究项目。线条和台阶拟合与块预测、整数变换、上下文自适应算术编码和跨分量预测配合使用。编码端通过 D3D12 运行活动分析和精细线条拟合，解码使用 CPU。完整 IC3S 包包含解码所需的信息。两档均使用传统编码工具。
+在 Windows x64 上压缩静态图片，支持传统有损、神经有损、融合 P1 和 RGB 无损。完整入口由 Python 3.11+ 调用本地 C++ 编解码器。需要大图、渐进预览或单独保留透明度时使用 `inkplane.py`。
 
-项目目标是在 VMAF v1 等质下达到 AOM P4 的 0.70 倍体积，并利用 GPU 加速提高编码吞吐。画质评分统一采用源分辨率。20 张 4K 语料按 3840×2160 评分，在 VMAF 95 时，P1 和 P2 对冻结 AOM P4 的逐图等权几何体积比分别为 0.83808× 和 0.93413×。
+## 开始使用
 
-- [4K 比较页](docs/4k-pareto.html)收录当前 P1/P2 和上一代 IPL、AOM AV1、SVT-AV1 原冻结图表。
-- [历史实验与工具问题](docs/4k-tools.zh.md)收录逐图例外、边界护栏、SIMD、D3D12 和 SHA 校验。
+已配置开发环境和模型时，在仓库根目录运行 `build-all.cmd`。首次构建请看[项目地图](project.md)。融合 P1 还需 PATH 中的 FFmpeg。
 
-## 构建与使用
-
-使用 Windows x64、支持 AVX2 的 CPU、Visual Studio C++ x64 工具集及 Windows SDK 的 `fxc.exe`。P1/P2 编码需要 D3D12 设备。独立入口使用 Python 3.11 或更新版本。请在 x64 Native Tools Command Prompt 中运行：
-
-```bat
-build.cmd
-build\verify.exe
-python inkplane.py enc p1 input.yuv p1.ink --q 124
-python inkplane.py enc p2 input.yuv p2.ink --q 122
-python inkplane.py dec p2.ink decoded.yuv --workers 16
+```powershell
+python inkplane.py enc p1 input.rgb16 output.ipl --rgb --q 100
+python inkplane.py dec output.ipl output.yuv
+python inkplane.py enc l1 input.rgb16 lossless.ipl --bits 16 --alpha input.a16
+python inkplane.py dec lossless.ipl restored.rgb16 --alpha restored.a16
 ```
 
-输入是一张裸栅格，平面顺序为 Y、U、V，格式为 BT.709 全范围居中色度 `yuv420p10le`。默认尺寸为 3840×2160，可用 `--width` 和 `--height` 指定。Q 的取值范围为 1–512，质量随内容而变。命令输出字节数、墙钟时间和 SHA-256。解码也可直接调用 `build\ink-d3d.exe dec 16 p2.ink decoded.yuv`。
+默认 3840×2160。其他尺寸指定 `--width` 和 `--height`。RGB48LE 每像素依次存 R、G、B 三个小端 16 位整数。YUV420P10LE 使用 BT.709 全范围、居中色度，顺序为 Y、U、V 三平面。
 
-- **P1** 使用单亮度块、联合色度预测、固定计数 CDF 重码及相位恢复。
-- **P2** 在 4K 上每帧最多使用 16 个工作线程，采用 4×4 亮度和 3×3 色度分块、轻量搜索及紧凑 ICT2 色度包。UMA 设备可直接读上传缓冲。
-- 当前解码器可读取本轮冻结的 P1、ICT1 及 ICT2。两档公开配方由 `inkplane.py` 应用。
+| 档位 | 输入 → 输出 | 适用场景 |
+|---|---|---|
+| `p1` | 默认 YUV → YUV，加 `--rgb` 接收 RGB48LE | 新融合档，神经底图配合传统联合恢复。默认 q100 |
+| `p1-gs` | YUV → YUV | 完整传统有损，保留区域分配、熵重码和联合恢复 |
+| `p1-classic`、`p2` | YUV → YUV | 原 P1 与传统多区档，原实验档名称继续可用 |
+| `n17` | RGB48LE → RGB48LE | 单独使用神经模型，默认 q100 |
+| `l1`、`l2`、`l3`、`mmax` | RGB → 相同 RGB | 无损，指定 `--bits 10` 或 `--bits 16` |
 
-较早的实验文档仍可查阅，[单平面 IPC1 规范](docs/SPEC.zh.md)记录历史内核语法。P1/P2 的当前配置与测量口径见上面的实验报告。
+**选择质量**　传统档使用 `--q 1..512`。融合 P1 与 N17 的 `25..800` 表示神经量化步长百分比，100 保持原版步长。融合 P1 的 `1..24` 使用 q100 底图，再用 P1-GS 编码残差，耗时显著增加。两段的体积和质量不保证连续。Q 不等于 VMAF。
 
-## 许可
+## 大图、预览和透明度
 
-项目采用 [GNU GPL v3](LICENSE)。仓库附带 [zlib 许可](zlib/LICENSE)，AVM 参考代码随附 [许可](src/AVM-LICENSE)与[专利条款](src/AVM-PATENTS)。
+```powershell
+python inkplane.py enc p1 image.rgb16 image.ipl --rgb --width 7680 --height 4320 --progressive --alpha mask.a16
+python inkplane.py dec image.ipl preview.yuv --preview --alpha preview.a16
+python inkplane.py dec image.ipl full.yuv --alpha full.a16
+```
+
+宽高各支持 1 至 262144。超出单块尺寸时自动分块。启用 `--progressive` 后先写预览，再写原尺寸分块。编码期间可对已写完预览的 `image.ipl.part` 执行 `dec --preview`，完成后发布为 `image.ipl`。返回的 `preview_bytes` 包含解码预览所需的完整前缀。预览用于浏览，质量验收请解码全图。
+
+透明度为未预乘的 A16LE，每像素一个小端 16 位整数，独立无损。解码时省略 `--alpha` 会输出交错 RGBA64LE 或 YUV 后跟整幅 A16LE。单块已有颜色包可用 `alpha-pack`、`alpha-split` 原样封装和拆分。
+
+## 设备与兼容性
+
+- 编码省略 `--device` 时，依次尝试 `d3d12-linalg`、`vulkan`、`d3d12`、`d3d11`、`cpu`。显式选择时不可用会报错。兼容旧参数 `--backend linalg`。
+- LinAlg 用于 N17L 和无损线性拟合。纯传统有损在该设备上复用 D3D12 分析着色器。L2、L3 与 10 位无损只走 CPU。神经 CPU 使用 Windows WARP。
+- N17L 需要匹配的 LinAlg 环境和模型。跨后端使用 N17B。N17F 快速包可由兼容神经后端解码。新量化步长、渐进大图和融合包需要新版解码器。
+- 仅需拖放 PNG 或 JXL 做无损压缩时可用[独立便携版](docs/ipl.zh.txt)。它保留自身的图像输入限制。完整大图与融合功能使用上面的裸帧入口。
+
+## 分支更新
+
+```powershell
+python tools/integrate.py check
+python tools/integrate.py check lossless
+python tools/integrate.py merge --build
+```
+
+`check` 从 origin 获取更新，按顺序模拟合并，保留当前检出内容。要只更新一条分支，例如 `python tools/integrate.py merge neural-intra-codec-ipl17 --build`。实际合并要求当前位于干净的 `integration` 分支。
+
+[项目地图](project.md) · [变更记录](CHANGELOG.md) · [传统历史实验](docs/4k-tools.zh.md) · [无损格式](docs/lossless.zh.md) · [神经研究分支](docs/neural-README.md)
+
+代码采用 [GPL v3](LICENSE)。另见 [zlib](zlib/LICENSE)、[AVM 许可](src/AVM-LICENSE)、[AVM 专利条款](src/AVM-PATENTS)与[神经依赖声明](THIRD-PARTY-NOTICES.md)。

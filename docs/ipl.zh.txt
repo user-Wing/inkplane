@@ -24,8 +24,9 @@ InkPlane 无损单帧编解码器 · Windows x64
 
 需支持 AVX2 的 x64 CPU，神经路径还需 FMA 和 F16C。
 运行 .\ipl.exe --help 可查看此版本包含的后端。解码只使用 CPU。
-l1 和 mmax 可加 --backend cpu、d3d12、d3d11 或构建时启用的 vulkan、linalg。
-例如 .\ipl.exe -p l1 --backend vulkan --adapter 4070 "原图.png" "另存.ipl"
+l1 和 mmax 默认依次尝试 d3d12-linalg、vulkan、d3d12、d3d11、cpu。未编入或不支持的路径会跳过。
+可用 --device 固定设备，也兼容旧写法 --backend 与 linalg。
+例如 .\ipl.exe -p l1 --device vulkan --adapter 4070 "原图.png" "另存.ipl"
 强制 GPU 要求宽高均为 4 的倍数，范围 12×12 至 3840×2160。其他尺寸请用默认设置。
 Vulkan 需要显卡驱动提供运行库。LinAlg 版请保留随包的 agility 子目录。
 

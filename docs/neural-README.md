@@ -23,7 +23,7 @@ decoding needs only CPU + PyTorch + the model weights + the `.ipl`/bitstream.
 **中文。** 这是一个**原生 4K 静态图**学习式压缩器。在冻结的 20 张 3840×2160 图上，与 AOM `libaom-av1`
 `allintra` `cpu-used 4` 在等 VMAF（v1.0.16）下相比，**比特几何平均 0.577×**（**18/20 张 ≤0.70×**，范围
 0.456–0.856×）。编码在消费级 AMD Radeon 780M 上走 **D3D12 通用计算**（不使用 NVENC/QSV/AMF 等固定功能单元）；
-解码只需 CPU + PyTorch + 模型权重 + 码流。完整结论见 [`IPL17-d3d12/REPORT.zh.md`](IPL17-d3d12/REPORT.zh.md)。
+解码只需 CPU + PyTorch + 模型权重 + 码流。完整结论见 [`IPL17-d3d12/REPORT.zh.md`](../IPL17-d3d12/REPORT.zh.md)。
 
 > **Honest boundary.** 0.7× is met on 18/20 images; 2 images overshoot (one by 1.1%, one — a full-frame
 > halftone dot screen — by 18.2%). Speed is **~22× slower than AOM p4** on the reference machine and a 10×
@@ -80,7 +80,7 @@ See `ENVIRONMENT.md` for how to obtain / build each of them.
 
 Full per-image table, the halftone failure-mode analysis (`corr(8px-periodic energy, ratio)=+0.536`), the
 half-res-vs-native 3.1 dB penalty, and the speed lower-bound proof are in
-[`IPL17-d3d12/REPORT.zh.md`](IPL17-d3d12/REPORT.zh.md).
+[`IPL17-d3d12/REPORT.zh.md`](../IPL17-d3d12/REPORT.zh.md).
 
 ---
 
@@ -97,5 +97,5 @@ half-res-vs-native 3.1 dB penalty, and the speed lower-bound proof are in
 
 The learned models and their entropy coder are from **LIC-HPCM** (ICCV 2025, MIT-licensed, `lyq133/LIC-HPCM`)
 and **FRAPPE** (UT-SysML, `compressors` library). The `LIC-HPCM/` subtree here is the unmodified upstream
-model code (MIT); see [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) for exact commits, licenses and
+model code (MIT); see [`THIRD-PARTY-NOTICES.md`](../THIRD-PARTY-NOTICES.md) for exact commits, licenses and
 weight hashes. Original InkPlane code in this repository is released under **GPL-3.0** (see `LICENSE`).
