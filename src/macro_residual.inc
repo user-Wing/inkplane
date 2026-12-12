@@ -214,7 +214,7 @@
       NtFamilyScope f(io.ntTrace,ntMacro);
       NtCoeffScope c(io.ntTrace,bw,bh,0,64*64);
       groupMacro=true;
-      any=codeCoeffs(bw,bh,ctx,co,sq,zz,false,x,y,64,64);
+      any=codeCoeffs(bw,bh,ctx,co,sq,zz,false,x,y,64,64,kernel || warp ? nullptr : pre,large);
       groupMacro=false;
       c.nonempty(any);
     }

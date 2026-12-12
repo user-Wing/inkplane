@@ -188,7 +188,7 @@
     return {p, {c0, c1}};
   }
 
-  StepState stepCodedLeaf(int x, int y, int bw, int bh, int dc, int cls, const StepGeom& p, const StepPeers& peers) {
+  StepState stepCodedLeaf(int x, int y, int bw, int bh, int dc, int cls, const StepGeom& p, const StepPeers& peers, bool lift) {
     const double prior = rectDiag ? io.cost[B_GEOM] : 0.0;
     AC* dest = io.mirror;
     // Only a step-model switch changes the number and meaning of parameter
@@ -214,8 +214,32 @@
         const int f = stepWeight(g, g.axis ? j : i, g.axis ? i : j);
         pr[j * bw + i] = ((256 - f) * record.color[0] + f * record.color[1] + 128) / 256;
       }
+    int map[256];
+    const bool incoming=g.axis ? y>0 : x>0;
+    if (stepLift && incoming) {
+      io.bucket=B_GEOM;
+      lift=ntTagged(io.ntTrace,ntStepLift,[&] {return io.bit(CX_X_REPEAT+2*cls+g.band,lift);})!=0;
+    } else lift=false;
+    if (lift) {
+      if (io.ntTrace) ++io.ntTrace->stepLiftUsed[cls];
+      // Track the incoming line in Q3, lift the causal boundary error
+      // into the first four samples and permute the residual along the line.
+      railMap(bw,bh,1-g.axis,g.slope,map);
+      const int extent=g.axis ? bw : bh;
+      for (int j=0;j<bh;++j) for (int i=0;i<bw;++i) {
+        const int u=g.axis ? j : i, v=g.axis ? i : j;
+        if (u>=4) continue;
+        const int k=v-rnd(I(g.slope)*(u+1),8);
+        if (k<0 || k>=extent) continue;
+        const int f=stepWeight(g,-1,k);
+        const int base=((256-f)*record.color[0]+f*record.color[1]+128)/256;
+        const int delta=ref(x+(g.axis?k:-1),y+(g.axis?-1:k))-base;
+        int& z=pr[j*bw+i];
+        z=clampi(z+rnd(I(clampi(delta,-q,q))*(4-u),5),0,mx);
+      }
+    }
     NtFamilyScope ntMode(io.ntTrace, g.band ? ntBand : ntStep);
-    codeLeaf(x, y, bw, bh, 0, pr,nullptr,true);
+    codeLeaf(x, y, bw, bh, 0, pr, lift ? map : nullptr, true);
     return stepState(g, x, y, record.color);
   }
 
@@ -228,7 +252,7 @@
     const StepPeers peers = stepPeers(x, y, bw, bh);
     const int ctx = stepSelectorCtx(cls, (railTools & T_STEP_MODEL) ? peers.count : 0);
     const int mirrorCtx = stepMirrorTools ? stepSelectorCtx(cls, (stepMirrorTools & T_STEP_MODEL) ? peers.count : 0) : -1;
-    auto emit = [&](const StepGeom& p) {
+    auto emit = [&](const StepGeom& p,bool lift=false) {
       ++stepCounts[3 * rect];
       io.bucket = B_GEOM;
       const double prior = rectDiag ? io.cost[B_GEOM] : 0.0;
@@ -241,7 +265,7 @@
       }
       if (!use) railLeaf(x, y, bw, bh, dc, fallback);
       else {
-        const StepState mode = stepCodedLeaf(x, y, bw, bh, dc, cls, p, peers);
+        const StepState mode = stepCodedLeaf(x, y, bw, bh, dc, cls, p, peers, lift);
         leafHistory(x, y, bw, bh, fallback, 0, &mode);
       }
     };
@@ -276,16 +300,26 @@
     winner.snapshot(x, y, bw, true, entry.state.pos / 8, bh);
     const auto trial = [&](const StepGeom& p) {
       if (!p.valid) return;
-      entry.restore(x, y, bw);
-      emit(p);
-      const double j = rdObjective(blockSse(x, y, bw, bh), io.rdBits() - prior - lineBonus);
-      if (j < best) {
-        best = j;
-        winner.snapshot(x, y, bw, true, entry.state.pos / 8, bh);
+      const int extra=stepLift && (p.axis ? y>0 : x>0);
+      for (int k=0;k<=extra;++k) {
+        entry.restore(x, y, bw);
+        emit(p,k!=0);
+        const double j = rdObjective(blockSse(x, y, bw, bh), io.rdBits() - prior - lineBonus);
+        if (j < best) {
+          best = j;
+          winner.snapshot(x, y, bw, true, entry.state.pos / 8, bh);
+        }
       }
     };
     for (const StepGeom& p : picks) trial(p);
     for (const StepGeom& p : carry) trial(p);
+    if (extendStep && peers.count) {
+      // Keep the causal tuple as a candidate. Refit only its Q3 offset,
+      // end slope and width neighbours, paying the existing delta syntax.
+      std::array<StepGeom,4> seeds{};
+      for (int k=0;k<peers.count;++k) seeds[k]=peers.p[k].shape;
+      for (const auto& p:refineSteps(x,y,bw,bh,dc,seeds)) trial(p);
+    }
     if (refineLine) for (const auto& p : refineSteps(x,y,bw,bh,dc,picks)) trial(p);
     winner.restore(x, y, bw);
   }

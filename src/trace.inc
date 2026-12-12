@@ -1,12 +1,12 @@
 // Private decoder instrumentation. Never consulted by prediction, syntax, or AC state.
 enum NtPhase { ntUnknown, ntSplit, ntStepUse, ntStepGeom, ntStepColors, ntRailUse,
-               ntRailParams, ntRailRepeat, ntRailShear, ntTemplateUse, ntTxType, ntCflUse, ntStepRepeat, ntCflSlope, ntNewUse, ntNewID, ntMrlMode, ntPalColors, ntPalMap, ntDpcmMode, ntDqUse, ntIbcMode, ntSecondarySelect, ntSecondaryKind, ntSubTx, ntSubTxKind, ntAq, ntEdgePred, ntMacroUse, ntDetailFlag, ntCrossChromaUse, ntCrossChromaSlope, ntJointCfl, ntPhases };
+               ntRailParams, ntRailRepeat, ntRailShear, ntTemplateUse, ntTxType, ntCflUse, ntStepRepeat, ntCflSlope, ntNewUse, ntNewID, ntMrlMode, ntPalColors, ntPalMap, ntDpcmMode, ntDqUse, ntIbcMode, ntSecondarySelect, ntSecondaryKind, ntSubTx, ntSubTxKind, ntAq, ntEdgePred, ntMacroUse, ntDetailFlag, ntCrossChromaUse, ntCrossChromaSlope, ntJointCfl, ntStepLift, ntPhases };
 enum NtFamily { ntShared, ntBase, ntTemplate, ntRail, ntShear, ntStep, ntBand, ntCfl, ntMrl, ntPalette, ntDpcm, ntIbc, ntMacro, ntDetail, ntCrossChroma, ntJointCflFamily, ntFamilies };
 static constexpr const char* ntPhaseNames[] = {"unassigned", "partition", "step_select", "step_geometry",
-    "step_colors", "rail_select", "rail_parameters", "rail_repeat", "rail_shear_flag", "template_select", "tx_type", "block_cfl_select", "step_repeat", "block_cfl_slope", "new_intra_select", "new_intra_id", "mrl_parameters", "palette_colors", "palette_map", "dpcm_parameters", "dependent_quant_select", "ibc_vector", "secondary_select", "secondary_transpose", "tx_subpartition", "tx_subpartition_shape", "region_delta_q", "boundary_predictor", "wide_residual_use", "detail_layer_use", "cross_chroma_select", "cross_chroma_slope", "joint_cfl_select"};
+    "step_colors", "rail_select", "rail_parameters", "rail_repeat", "rail_shear_flag", "template_select", "tx_type", "block_cfl_select", "step_repeat", "block_cfl_slope", "new_intra_select", "new_intra_id", "mrl_parameters", "palette_colors", "palette_map", "dpcm_parameters", "dependent_quant_select", "ibc_vector", "secondary_select", "secondary_transpose", "tx_subpartition", "tx_subpartition_shape", "region_delta_q", "boundary_predictor", "wide_residual_use", "detail_layer_use", "cross_chroma_select", "cross_chroma_slope", "joint_cfl_select", "step_lift_flag"};
 static constexpr const char* ntFamilyNames[] = {"shared", "base", "template", "rail", "rail_shear", "step", "band", "block_cfl", "mrl", "palette", "dpcm", "ibc", "wide_residual", "wide_detail", "cross_chroma", "joint_cfl"};
 static constexpr int ntPhaseBucket[] = {-1, B_SPLIT, B_GEOM, B_GEOM, B_GEOM, B_MODE,
-    B_MODE, B_MODE, B_MODE, B_MODE, B_TX, B_MODE, B_GEOM, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_TX, B_TX, B_TX, B_TX, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE};
+    B_MODE, B_MODE, B_MODE, B_MODE, B_TX, B_MODE, B_GEOM, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_TX, B_TX, B_TX, B_TX, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_MODE, B_GEOM};
 static constexpr const char* ntBucketNames[] = {"other", "geom", "cbp", "sig", "mode", "tx", "split",
     "eob", "level", "low", "sign"};
 static_assert(sizeof(ntBucketNames) / sizeof(*ntBucketNames) == NBUCKET);
@@ -40,7 +40,7 @@ struct NtTrace {
   NtCount syntax[ntPhases][ntFamilies]{};
   NtTx coeff[ntFamilies][4][4][3]{};
   // Indexed by rect/side class. Decoder only: no trial state or encoder bias.
-  array<uint64_t,4> stepEligible{}, stepWithPeer{}, stepSelected{}, stepMatched{}, stepEqual{};
+  array<uint64_t,4> stepEligible{}, stepWithPeer{}, stepSelected{}, stepMatched{}, stepEqual{}, stepLiftUsed{};
 
   void debit(int bucket, size_t n) {
     if (active) {
@@ -87,7 +87,8 @@ struct NtTrace {
     for (int k=0;k<4;++k) {
       f << (k ? ",{" : "{") << "\"class\":" << k << ",\"eligible\":" << stepEligible[k]
         << ",\"peer_available\":" << stepWithPeer[k] << ",\"selected\":" << stepSelected[k]
-        << ",\"kind_axis_match\":" << stepMatched[k] << ",\"exact_tuple\":" << stepEqual[k] << '}';
+        << ",\"kind_axis_match\":" << stepMatched[k] << ",\"exact_tuple\":" << stepEqual[k]
+        << ",\"lift_used\":" << stepLiftUsed[k] << '}';
     }
     f << "],\"coefficients\":[";
     comma = false;

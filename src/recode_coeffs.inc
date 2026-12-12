@@ -3,11 +3,15 @@
 // luma decisions, chroma bitstreams and reconstructed samples are unchanged.
 static void recodeCoeffs(char** a) {
   const int workers=stoi(a[0]),mode=stoi(a[1]);
-  ck(mode>=1 && mode<=25);
+  ck(mode>=1 && mode<=33);
   const V before=loadFile(a[2]);
   V after;
   InkLayout format{}; V icc;
-  if (mode==25) {
+  // Modes 26-33 start from fixed-count P1. Modes 29-33 also accept tiled P2.
+  // Modes 32-33 can additionally read previous cascade, ranked and template layouts.
+  if (mode>=26) {
+    saveFile(a[4],decodeFrame(before,workers,format,icc,nullptr,0,&after,nullptr,1,true,1,1,mode-25,3));
+  } else if (mode==25) {
     saveFile(a[4],decodeFrame(before,workers,format,icc,nullptr,0,&after,nullptr,1,true,1,1,1));
   } else if (mode==22 || mode==23) {
     saveFile(a[4],decodeFrame(before,workers,format,icc,nullptr,0,&after,nullptr,1,true,0,1,0,mode-21));

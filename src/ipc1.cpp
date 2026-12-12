@@ -437,7 +437,7 @@ struct Pic {
   array<int, 6> stepCounts{};  // square eligible/used/band, then rectangle
   array<int, 2> railAxes{};
   int stepMode = 2;  // encoder: no proposals / step only / step and band
-  bool searchStepCarry = false;
+  bool searchStepCarry = false, extendStep = false, stepLift = false;
   int splits = 0, lines = 0, geomUsed = 0;
   bool proposeRect = true, proposeTemplate = true, proposeAdaptive = true, proposeRail = true;
   bool searchTx = false, rectDiag = false, txDiag = false;
@@ -548,7 +548,8 @@ struct Pic {
         ck(selection == "0" || selection == "1" || selection == "2");
         stepMode = selection[0] - '0';
       }
-      searchStepCarry = (railTools & T_STEP_MODEL) && envOn("IPC1_STEP_CARRY");
+      extendStep = (railTools & T_STEP_MODEL) && envOn("IPC1_STEP_EXTEND");
+      searchStepCarry = extendStep || ((railTools & T_STEP_MODEL) && envOn("IPC1_STEP_CARRY"));
       if (const char* s = getenv("IPC1_RECT_TRIAL")) proposeRect = string(s) != "0";
       if (const char* s = getenv("IPC1_TEMPLATE_TRIAL")) proposeTemplate = string(s) != "0";
       if (getenv("IPC1_TRIAL")) trial = atoi(getenv("IPC1_TRIAL"));
@@ -1102,15 +1103,24 @@ struct Pic {
     int group = 0;
     while (group < maxGroup && (rich ? io.richBit(eobPrefix(s,g)+group,(last+1)>=(2<<group),eobHint)
                                      : io.bit(eobPrefix(s,g)+group,(last+1)>=(2<<group)))) ++group;
+    AC* ends=io.boundary?&io:io.mirror;
+    if (ends && ends->boundary && group<maxGroup) {
+      ends->suffix=1;
+      ends->groupBase=1<<group;
+    }
     const int low = group < maxGroup ? (rich ? io.richFixed(eobLow(s),group,last+1,eobHint+37u)
                                                : io.fixed(eobLow(s),group,last+1)) : 0;
+    if (ends && ends->boundary) ends->suffix=0;
     last = (1 << group) + low - 1;
 
     const int widthShift = sizeCls(bw)+2;
     uint8_t levels[32 * 32]{};  // clipped absolute levels, visited positions only
     int8_t signs[32 * 32];
     if (rich) std::fill_n(signs,bw*bh,0);
-    int run=0,state=0;
+    AC* adaptive=io.stepSyntax==3 ? &io : io.mirror;
+    if (adaptive && adaptive->stepSyntax!=3) adaptive=nullptr;
+    int run=0,state=0,nonzero=0;
+    int rowEnergy[32]{},colEnergy[32]{};
     const int blockBand=(last<max(bw,bh)/2?0:last<max(bw,bh)?1:last<bw*bh/4?2:3);
     const bool model=modeledResidual();
     const int step = (flags & F_NEAR_COEFF) ? 1 : 2;
@@ -1136,6 +1146,42 @@ struct Pic {
       const int shapeSig=(shape==2?2:shape==1?1:0);
       const unsigned lastBand=spatial ? unsigned(txbActivity) : prev?min(2,int(prev[idx])):0u;
       const unsigned familyActivity=family+2u*lastBand;
+      if (adaptive) {
+        const int density=min(7,16*nonzero/(last-k+4));
+        const int freq=min(7,(u*32/bw+v*32/bh)/4);
+        const int near=min(3,hot+int(u+1<bw && v+1<bh && levels[idx+1+bw]));
+        const int a=u+2<bw ? levels[idx+2] : 0;
+        const int b=v+2<bh ? levels[idx+2*bw] : 0;
+        const int along=u>v ? right : down, across=u>v ? down : right;
+        const int radial=u>v ? a : b, lateral=u>v ? b : a;
+        adaptive->axisState=min(3,along)+4*(min(3,across)+4*(min(3,radial)+4*(min(3,lateral)+4*flat)));
+        adaptive->bandState=density+8*(freq+8*(near+4*(flat+2*int(run!=0))));
+        if (adaptive->projected) {
+          // Directional spectrum: decay of large levels along either
+          // frequency axis and the distance from the diagonal scan tail.
+          const int er=min(7,rowEnergy[v]),ec=min(7,colEnergy[u]);
+          const int lo=min(er,ec),hi=max(er,ec);
+          if (adaptive->ranked) {
+            const int major=u>v ? ec : er,minor=u>v ? er : ec;
+            const int distance=min(3,run);
+            const int edge=(u==0 || v==0)+2*int(u+v<=3);
+            if (adaptive->extent>=0) {
+              const int val=idx?abs(adaptive->aux[idx]):0;
+              adaptive->sub=(val>0)+(val>1)+(val>3)+(val>7)+(val>15)+(val>31);
+              adaptive->zone=(diag>2)+(diag>6)+(diag>14)+(diag>24)+5*flat;
+            }
+            if (adaptive->guided) {
+              const int z=adaptive->guide[idx];
+              const int strength=(z>0)+(z>1)+(z>3)+(z>7)+(z>15);
+              adaptive->finger=idx ? 1+strength+6*(min(3,diag/3)+4*flat) : 0;
+            } else adaptive->finger=0;
+            adaptive->lineEnergy=major+8*(minor+8*(distance+4*(edge+4*int(groupMacro))));
+          }
+          adaptive->stripe=hi+8*(lo+8*(min(3,min(u,v))+4*int(groupMacro)));
+          const int d=min(7,int(8*k/(last+1)));
+          adaptive->shell=d+8*(min(7,(last*8)/(bw*bh))+8*(min(3,diag)+4*int(groupMacro)));
+        }
+      }
       const uint32_t hint=spatial
         ? 1u+flat+2u*(int(run!=0)+2u*(blockBand+4u*(int(s>=2)+2u*familyActivity)))
         : 1u+flat+2u*(min(3,run)+4u*(blockBand+4u*(shapeSig+3u*(s>=2))))+192u*familyActivity;
@@ -1165,7 +1211,17 @@ struct Pic {
       const uint32_t sh=spatial && !idx
         ? unsigned(160+txbDC+1+3*(int(m>1)+2*(txbHave+2*int(groupMacro))))
         : unsigned((rs+1)+3*(ds+1)+9*(min(3,band)+4*(flat+2*(m>1))));
-      int sign = rich ? io.richBit(cxSign(idx),srcLevel<0,sh) : io.bit(cxSign(idx),srcLevel<0);
+      if (adaptive) {
+        ++nonzero;
+        const int r2=u+2<bw?signs[idx+2]:0,d2=v+2<bh?signs[idx+2*bw]:0;
+        const int rd=u+1<bw && v+1<bh?signs[idx+1+bw]:0;
+        adaptive->signState=rs+1+3*(ds+1+3*(r2+1+3*(d2+1+3*(rd+1+3*(flat+2*int(m>1))))));
+      }
+      int sign=enc && srcLevel<0;
+      if (!io.projected) {
+        if (io.mirror && io.mirror->projected) sign=io.richCore(cxSign(idx),srcLevel<0,sh);
+        else sign=rich ? io.richBit(cxSign(idx),srcLevel<0,sh) : io.bit(cxSign(idx),srcLevel<0);
+      }
       if (rich) signs[idx]=int8_t(sign ? -1 : 1);
       run=0;
       if (dq) {
@@ -1175,6 +1231,9 @@ struct Pic {
         state=nextQuantState(state,m);
       } else co[idx] = signedLevel(m, sign, qs[idx]);
       levels[idx] = uint8_t(min(model ? 5 : 3, m));
+      if (adaptive && adaptive->projected) {
+        rowEnergy[v]+=min(7,m); colEnergy[u]+=min(7,m);
+      }
     }
     if (prev) copy_n(levels,bw*bh,prev);
   }
@@ -1209,7 +1268,43 @@ struct Pic {
   // Shared writer/reader, including CBP. On return co holds dequantized
   // coefficients. No prediction history is changed by this function.
 #include "group_ac.inc"
-  int codeCoeffs(int bw,int bh,int g,int* co,const int* qs,const uint16_t* zz,bool dq=false,int x=-1,int y=-1,int w=0,int h=0) {
+#include "projected_sign.inc"
+  // Quantized spectral fingerprint of the same color boundary, or of
+  // the nearest complete translated blocks. Only committed samples enter.
+  void motifSpectrum(AC& ac,int x,int y,int bw,int bh,const int* qs) const {
+    int patch[1024],co[1024];
+    ac.guide.assign(bw*bh,0);
+    for (int axis=0;axis<(lumaQ3 ? 1 : 2);++axis) {
+      const int left=x-(axis ? bw : 0),top=y-(axis ? 0 : bh);
+      if (!lumaQ3 && (left<0 || top<0)) continue;
+      for (int j=0;j<bh;++j) for (int i=0;i<bw;++i)
+        patch[j*bw+i]=(lumaQ3 ? (int((*lumaQ3)[size_t(y+j)*w+x+i])+4)>>3 : ref(left+i,top+j))-512;
+      fwdTx(bw,bh,0,patch,co,qs);
+      for (int k=1;k<bw*bh;++k) ac.guide[k]=max(ac.guide[k],abs(co[k]));
+    }
+  }
+
+  int codeCoeffs(int bw,int bh,int g,int* co,const int* qs,const uint16_t* zz,bool dq=false,int x=-1,int y=-1,int w=0,int h=0,
+                 const int* pred=nullptr,bool large=false) {
+    // Cascade variants have independent EOB and sign traversals. Decode
+    // the source levels first, then replay them without touching prediction
+    // or the reconstruction. Both passes see the same top and left history.
+    if (io.stepSyntax==3 && io.mirror && io.mirror->motif) {
+      ck(!enc && !dq);
+      AC* dest=io.mirror;
+      io.mirror=nullptr;
+      const int any=codeCoeffs(bw,bh,g,co,qs,zz,dq,x,y,w,h,pred,large);
+      int levels[1024];
+      for (int k=0;k<bw*bh;++k) {
+        ck(qs[k]>0 && co[k]%qs[k]==0);
+        levels[k]=co[k]/qs[k];
+      }
+      swap(io,*dest); enc=true;
+      ck(any==codeCoeffs(bw,bh,g,levels,qs,zz,dq,x,y,w,h,pred,large));
+      swap(io,*dest); enc=false;
+      io.mirror=dest;
+      return any;
+    }
     if (max(bw,bh)>=8 && io.richMode==3) {
       ck(!dq && !io.mirror);
       return groupedCoeffs(io,bw,bh,g,co,qs);
@@ -1228,9 +1323,47 @@ struct Pic {
       return any;
     }
     const bool spatial=io.spectral==3 || (io.mirror && io.mirror->spectral==3);
-    if (spatial) startTxbContext(x,y,w?w:bw,h?h:bh);
+    AC* signCoder=io.projected ? &io : io.mirror;
+    const bool boundary=signCoder && signCoder->boundary;
+    if (spatial || boundary) startTxbContext(x,y,w?w:bw,h?h:bh);
+    if (boundary) {
+      const int cols=w?w:bw,rows=h?h:bh;
+      I err=0;
+      if (pred && x>0) for (int j=0;j<rows;++j) err+=abs(ref(x-1,y+j)-pred[j*cols]);
+      if (pred && y>0) for (int i=0;i<cols;++i) err+=abs(ref(x+i,y-1)-pred[i]);
+      const I area=I(q)*((x>0?rows:0)+(y>0?cols:0));
+      const int gap=!pred ? 7 : int(err>0)+int(16*err>area)+int(8*err>area)+
+          int(4*err>area)+int(2*err>area)+int(err>area);
+      if (signCoder->motif) {
+        signCoder->guided=pred && !large && !groupMacro && x>=0 && y>=0 && x+bw<=this->w && y+bh<=this->h;
+        if (signCoder->guided) motifSpectrum(*signCoder,x,y,bw,bh,qs);
+        signCoder->extent=-1;
+        if (signCoder->sparse && signCoder->guided && lumaQ3) {
+          const auto& plane=chromaUQ3?*chromaUQ3:*lumaQ3;
+          int samples[1024],step[1024];
+          for (int j=0;j<bh;++j) for (int i=0;i<bw;++i) {
+            const int k=(y+j)*this->w+x+i,l=j*bw+i;
+            samples[l]=((int(plane[k])+4)>>3)-512;
+            step[l]=max(1,qs[l]/8);
+          }
+          signCoder->aux.resize(bw*bh);
+          fwdTx(bw,bh,0,samples,signCoder->aux.data(),step);
+          int peak=0;
+          for (int k=1;k<bw*bh;++k) if (abs(signCoder->aux[zz[k]])>3) peak=k;
+          int exp=0;
+          while (peak>0) {++exp;peak>>=1;}
+          signCoder->extent=exp;
+          signCoder->depth=0;
+        }
+      }
+      signCoder->edgeClass=gap+8*(txbActivity+4*int(groupMacro));
+    }
     const int any=normalCoeffs(bw,bh,g,co,qs,zz,dq);
-    if (spatial) {
+    if (any && signCoder && signCoder->projected) {
+      ck(!dq && (flags & F_REVERSE_COEFF));
+      projectSigns(*signCoder,bw,bh,co,qs,zz,x,y,pred,large);
+    }
+    if (spatial || boundary) {
       int n=0;
       for (int i=0;i<bw*bh;++i) n+=co[i]!=0;
       const int activity=n==0?0:n<=max(bw,bh)/2?1:n<=max(bw,bh)?2:3;
@@ -1244,8 +1377,14 @@ struct Pic {
     if (enc) for (int k = count - 1; k >= 0; --k) if (co[zz[k]]) { last = k; break; }
     io.bucket = B_CBP;
     const bool spatial=io.spectral==3 || (io.mirror && io.mirror->spectral==3);
-    const int any = spatial ? io.richBit(cxCbp(g,s),last>=0,1+txbActivity+4*int(groupMacro)+8*txbHave)
-                            : io.bit(cxCbp(g, s), last >= 0);
+    const int c=cxCbp(g,s);
+    int any;
+    if (io.boundary) any=io.endBit(c,last>=0);
+    else if (io.mirror && io.mirror->boundary) {
+      any=io.bitCore(c,last>=0);
+      io.mirror->bucket=B_CBP; io.mirror->endBit(c,any);
+    } else any=spatial ? io.richBit(c,last>=0,1+txbActivity+4*int(groupMacro)+8*txbHave)
+                       : io.bit(c,last>=0);
     if (!enc) fill_n(co, count, 0);
     if (any && (flags & F_REVERSE_COEFF)) {
       codeReverseCoeff(bw, bh, s, g, zz, last, co, qs,dq);
@@ -1422,7 +1561,7 @@ struct Pic {
     const int any = [&] {
       const int visible = io.ntTrace ? max(0, min(bw, w - x)) * max(0, min(bh, h - y)) : 0;
       NtCoeffScope scope(io.ntTrace, bw, bh, type, visible);
-      const int result = codeCoeffs(bw, bh, g, co, qs, zz,dq,x,y);
+      const int result = codeCoeffs(bw, bh, g, co, qs, zz,dq,x,y,0,0,type || residualMap ? nullptr : pr);
       scope.nonempty(result);
       return result;
     }();
@@ -2546,11 +2685,12 @@ struct Pic {
   }
 
 #include "aq.inc"
+#include "region_lambda.inc"
 #include "long64.inc"
 #include "macro_residual.inc"
   void run() {
     const bool deltaQ=lumaExperiment && (experiment & X_AQ);
-    const int baseQ=q;
+    const int baseQ=q,defaultLambda=rdLambdaQ8;
     if (deltaQ) aqMap.assign(size_t(W/64)*(H/64),0);
     buildModeList();
     int nstripe = (W + 63) / 64;
@@ -2559,6 +2699,7 @@ struct Pic {
       for (int x = 0; x < W; x += 64) lineHeader(x);
     for (int y = 0; y < H; y += 64)
       for (int x = 0; x < W; x += 64) {
+        if (regional) rdLambdaQ8=regionLambda(x,y,defaultLambda);
         if (deltaQ) setAq(x,y,baseQ);
         if (macroEnabled(x,y)) macroTrial(x,y);
         else if (flags & F_LOCAL_LINE) localTile(x, y);
@@ -2568,6 +2709,7 @@ struct Pic {
         }
       }
     q=baseQ;
+    rdLambdaQ8=defaultLambda;
     loopFilter();
     if (enc) io.flushEnc();
   }

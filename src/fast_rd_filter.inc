@@ -128,23 +128,40 @@ static V applyFilter(const V& raw, int w, int h, const FilterTable& table,int wo
   return out;
 }
 
-static V filterStream(const V& inner, const FilterTable& table) {
-  V out{'I','C','R','1'};
-  putLE(out,uint32_t(inner.size()+filterBytes),4);
+#include "patch_filter.inc"
+
+static_assert(2*ChromaFilter::classes*ChromaFilter::K==2*filterBytes/3);
+static V filterStream(const V& inner,const FilterTable& table,const PatchFilter* patch=nullptr) {
+  V out{'I','C','R',uint8_t(patch?(patch->cross?'4':'3'):'1')};
+  const int bytes=patch ? PatchFilter::classes*PatchFilter::K+2*filterBytes/3 : filterBytes;
+  putLE(out,uint32_t(inner.size()+bytes),4);
   putLE(out,0,4);
-  for (const auto& plane:table) for (const auto& row:plane)
+  if (patch) for (const auto& row:patch->coeff)
+    for (int v:row) out.push_back(uint8_t(v));
+  if (patch && patch->cross) {
+    for (const auto& f:patch->cc) for (const auto& row:f.coeff)
+      for (int v:row) out.push_back(uint8_t(v));
+  } else for (int c=patch?1:0;c<3;++c) for (const auto& row:table[c])
     for (int value:row) putLE(out,uint16_t(value),2);
   append(out,inner);
   const uint32_t crc=crc32(out,12);
-  for (int i=0; i<4; ++i) out[8+i]=uint8_t(crc>>(8*i));
+  for (int i=0;i<4;++i) out[8+i]=uint8_t(crc>>(8*i));
   return out;
 }
 
-static V readFiltered(const V& stream, FilterTable& table) {
-  ck(stream.size()>=12+filterBytes+envelope && getLE(stream,4,4)==stream.size()-12 &&
+static V readFiltered(const V& stream,FilterTable& table,PatchFilter* patch) {
+  const int bytes=patch ? PatchFilter::classes*PatchFilter::K+2*filterBytes/3 : filterBytes;
+  ck(stream.size()>=12+bytes+envelope && getLE(stream,4,4)==stream.size()-12 &&
      getLE(stream,8,4)==crc32(stream,12));
   size_t pos=12;
-  for (auto& plane:table) for (auto& row:plane) for (int& value:row) {
+  if (patch) for (auto& row:patch->coeff) for (int& v:row) {
+    const int a=stream[pos++]; v=a<128 ? a : a-256;
+  }
+  if (patch && patch->cross) {
+    for (auto& f:patch->cc) for (auto& row:f.coeff) for (int& v:row) {
+      const int a=stream[pos++]; v=a<128 ? a : a-256;
+    }
+  } else for (int c=patch?1:0;c<3;++c) for (auto& row:table[c]) for (int& value:row) {
     int u=int(getLE(stream,pos,2)); pos+=2;
     value=u>=32768 ? u-65536 : u;
     ck(abs(value)<=255);

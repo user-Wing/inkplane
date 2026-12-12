@@ -59,12 +59,14 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   const int experiment=lineOption("INK_X_MASK",0,0,2147483647) |
                      (lineOption("INK_X_WIDE_RECT",0,0,1) ? X_RECT_WIDE : 0);
   ck(validNext(experiment));
+  const bool lift=lineOption("INK_X_STEP_LIFT",0,0,1)!=0;
   const int kernelSearch=lineOption("INK_X_WIDE_KERNEL",0,0,3);
   ck(!kernelSearch || (experiment & (X_MACRO|X_LONG64|X_RECT_WIDE))==(X_MACRO|X_LONG64|X_RECT_WIDE));
   const int detail=lineOption("INK_X_MACRO_DETAIL",0,0,1);
   ck(!detail || (experiment & X_MACRO));
   ck(!(experiment & X_EXPLICIT) || (experiment & X_BLOCK));
   const int cfl=lineOption("INK_LINE_CFL",0,0,32);
+  ck(!lift || (experiment && !cfl));
   const int wavelet=lineOption("INK_X_LIFT53",0,0,2);
   const int linked=lineOption("INK_X_LINK_TILES",0,0,1);
   ck(!linked || (!wavelet && !cfl && (experiment & X_BLOCK) && !(flags & 64)));
@@ -164,6 +166,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
         p.fineFrame = activity.get(); p.finePlane = job.component; p.gpuX = r.x; p.gpuY = r.y;
       }
     }
+    p.stepLift=luma && lift;
     p.lineBonus=bonus[job.component];
     p.deadZone=lineOption("INK_LINE_DZ",75,50,150);
     p.setExperiment(experiment);
@@ -204,7 +207,8 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     if (luma) p.gridRd=lineOption("INK_X_GRID_RD",0,0,96);
     if (luma) p.msRd=lineOption("INK_X_MS_RD",0,0,224);
     if (luma) p.aqMode=lineOption("INK_X_AQ",1,1,5);
-    if (p.aqMode==5) {
+    p.regional=luma && lineOption("INK_X_REGIONAL",0,0,1);
+    if (p.aqMode==5 || p.regional) {
       p.aqChromaStride=(w+1)/2;
       const size_t pos=2*(size_t(r.y/2)*p.aqChromaStride+r.x/2);
       p.aqChroma[0]=src+sourcePos(w,h,jobs[nx*ny],0)+pos;
@@ -300,7 +304,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   sampler.finish();
 #endif
   auto t = FrameClock::now();
-  V stream=packFrame(w,h,nx,ny,jobs,0,detail,int(kernelSearch!=0),cross,linked,0,profileMode,qweight,0,0,sampled,lowWide,0,0,int(warpLuma!=0),jointCfL,uvGrid);
+  V stream=packFrame(w,h,nx,ny,jobs,0,detail,int(kernelSearch!=0),cross,linked,0,profileMode,qweight,0,0,sampled,lowWide,0,0,int(warpLuma!=0),jointCfL,uvGrid,lift);
   if (cfl && std::any_of(gains.begin(),gains.end(),[](uint8_t x){return x!=0;}))
     stream=packCfl(stream,gains,cfl);
   if (coarseCell) { append(coarseWrap,stream); stream=std::move(coarseWrap); }
