@@ -1,0 +1,124 @@
+{
+  "measured": [
+    {
+      "model": "teacher-10",
+      "res": 256,
+      "batch": 1,
+      "baseline_rss_mb": 997.91015625,
+      "peak_rss_mb": 2012.75390625,
+      "activation_delta_mb": 1014.84375,
+      "param_count": 89709203,
+      "weights_mb": 342.21345138549805,
+      "grads_mb": 342.21345138549805,
+      "adam_state_mb": 684.4269027709961
+    },
+    {
+      "model": "teacher-10",
+      "res": 512,
+      "batch": 1,
+      "baseline_rss_mb": 998.3125,
+      "peak_rss_mb": 4327.98828125,
+      "activation_delta_mb": 3329.67578125,
+      "param_count": 89709203,
+      "weights_mb": 342.21345138549805,
+      "grads_mb": 342.21345138549805,
+      "adam_state_mb": 684.4269027709961
+    },
+    {
+      "model": "A-4",
+      "res": 256,
+      "batch": 1,
+      "baseline_rss_mb": 1003.26953125,
+      "peak_rss_mb": 1879.44921875,
+      "activation_delta_mb": 876.1796875,
+      "param_count": 84183443,
+      "weights_mb": 321.13434982299805,
+      "grads_mb": 321.13434982299805,
+      "adam_state_mb": 642.2686996459961
+    },
+    {
+      "model": "A-4",
+      "res": 512,
+      "batch": 1,
+      "baseline_rss_mb": 1003.69921875,
+      "peak_rss_mb": 3211.4453125,
+      "activation_delta_mb": 2207.74609375,
+      "param_count": 84183443,
+      "weights_mb": 321.13434982299805,
+      "grads_mb": 321.13434982299805,
+      "adam_state_mb": 642.2686996459961
+    },
+    {
+      "model": "B-3",
+      "res": 256,
+      "batch": 1,
+      "baseline_rss_mb": 1003.46484375,
+      "peak_rss_mb": 1791.375,
+      "activation_delta_mb": 787.91015625,
+      "param_count": 83260883,
+      "weights_mb": 317.61506271362305,
+      "grads_mb": 317.61506271362305,
+      "adam_state_mb": 635.2301254272461
+    },
+    {
+      "model": "B-3",
+      "res": 512,
+      "batch": 1,
+      "baseline_rss_mb": 1003.38671875,
+      "peak_rss_mb": 3064.96875,
+      "activation_delta_mb": 2061.58203125,
+      "param_count": 83260883,
+      "weights_mb": 317.61506271362305,
+      "grads_mb": 317.61506271362305,
+      "adam_state_mb": 635.2301254272461
+    },
+    {
+      "model": "C-4",
+      "res": 256,
+      "batch": 1,
+      "baseline_rss_mb": 1007.25,
+      "peak_rss_mb": 1823.84375,
+      "activation_delta_mb": 816.59375,
+      "param_count": 84183443,
+      "weights_mb": 321.13434982299805,
+      "grads_mb": 321.13434982299805,
+      "adam_state_mb": 642.2686996459961
+    },
+    {
+      "model": "C-4",
+      "res": 512,
+      "batch": 1,
+      "baseline_rss_mb": 1007.5703125,
+      "peak_rss_mb": 3112.14453125,
+      "activation_delta_mb": 2104.57421875,
+      "param_count": 84183443,
+      "weights_mb": 321.13434982299805,
+      "grads_mb": 321.13434982299805,
+      "adam_state_mb": 642.2686996459961
+    },
+    {
+      "model": "D-2",
+      "res": 256,
+      "batch": 1,
+      "baseline_rss_mb": 1003.30859375,
+      "peak_rss_mb": 1458.74609375,
+      "activation_delta_mb": 455.4375,
+      "param_count": 82338323,
+      "weights_mb": 314.09577560424805,
+      "grads_mb": 314.09577560424805,
+      "adam_state_mb": 628.1915512084961
+    },
+    {
+      "model": "D-2",
+      "res": 512,
+      "batch": 1,
+      "baseline_rss_mb": 1003.6875,
+      "peak_rss_mb": 2844.609375,
+      "activation_delta_mb": 1840.921875,
+      "param_count": 82338323,
+      "weights_mb": 314.09577560424805,
+      "grads_mb": 314.09577560424805,
+      "adam_state_mb": 628.1915512084961
+    }
+  ]
+}

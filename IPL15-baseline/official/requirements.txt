@@ -1,0 +1,12 @@
+torch==2.7.1
+torchvision==0.22.1
+numpy==2.4.6
+scipy==1.17.1
+einops==0.8.2
+pybind11==3.1.0
+safetensors==0.8.0
+livecodec==0.0.1
+timm==1.0.31
+imagecodecs==2026.3.6
+zstandard==0.26.0
+requests==2.34.2

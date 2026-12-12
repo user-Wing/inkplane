@@ -1,0 +1,77 @@
+{
+  "measured": {
+    "entropy_estimation_ms": {
+      "z": 2.0763003267347813,
+      "y": 17.803600057959557
+    },
+    "rans": {
+      "ctx_s": 3.3109328001737595,
+      "y_enc_s": 0.009396799840033054,
+      "z_enc_s": 0.0004112003371119499,
+      "y_dec_s": 0.009187200106680393,
+      "z_dec_s": 0.0003610001876950264,
+      "enc_rans_share_pct": 0.2953557885670748,
+      "dec_rans_share_pct": 0.2875547335771316,
+      "n_groups": 11
+    },
+    "peak_rss_teacher_256": {
+      "baseline_mb": 980.23828125,
+      "peak_mb": 2614.203125,
+      "delta_mb": 1633.96484375
+    },
+    "peak_rss_A-4_256": {
+      "peak_mb": 3405.30078125,
+      "delta_mb": 2425.0625
+    },
+    "peak_rss_B-3_256": {
+      "peak_mb": 3422.078125,
+      "delta_mb": 2441.83984375
+    },
+    "peak_rss_C-4_256": {
+      "peak_mb": 3406.96484375,
+      "delta_mb": 2426.7265625
+    },
+    "peak_rss_D-2_256": {
+      "peak_mb": 3410.3125,
+      "delta_mb": 2430.07421875
+    }
+  },
+  "analytic": {
+    "256x256": {
+      "latent_hw": [
+        16,
+        16
+      ],
+      "per_stage_elems": {
+        "s1 context live elems": 122880,
+        "s2 context live elems": 491520,
+        "s3 context live elems": 1966080
+      },
+      "rough_total_mb_fp32": 9.84375
+    },
+    "1920x1080": {
+      "latent_hw": [
+        67,
+        120
+      ],
+      "per_stage_elems": {
+        "s1 context live elems": 3686400,
+        "s2 context live elems": 15206400,
+        "s3 context live elems": 61747200
+      },
+      "rough_total_mb_fp32": 307.6171875
+    },
+    "3840x2160": {
+      "latent_hw": [
+        135,
+        240
+      ],
+      "per_stage_elems": {
+        "s1 context live elems": 15206400,
+        "s2 context live elems": 61747200,
+        "s3 context live elems": 248832000
+      },
+      "rough_total_mb_fp32": 1242.7734375
+    }
+  }
+}

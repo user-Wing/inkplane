@@ -1,0 +1,508 @@
+{
+  "environment": {
+    "torch": "2.7.1+cpu",
+    "numpy": "2.4.6",
+    "python": "3.11.0 (main, Oct 24 2022, 18:26:48) [MSC v.1933 64 bit (AMD64)]",
+    "threads_at_start": 8,
+    "cpu_count": 16,
+    "image": "D:\\Animation-Frame\\Frames\\20X-3840-2160\\083de90a97cd18c79b4f5811.png",
+    "image_size_used": [
+      1024,
+      1024
+    ],
+    "latent_resolution": [
+      64,
+      64
+    ],
+    "checkpoint": "hpcm-large-0.013.pth",
+    "encode_seconds": 8.341,
+    "y_stream_bytes": 17276,
+    "z_stream_bytes": 1456,
+    "z_shape": [
+      16,
+      16
+    ],
+    "y_stream_sha256": "41df7eacddb50eece87c4fac28fdefdd0c9502716dc6f3f1fd2ee2f113aa45c4",
+    "z_stream_sha256": "016b83f964ece35597eba953fd6a647b4a69bd99903adec975be891b1f7292e2",
+    "scale_table_sha256": "499ebbc676a35fafc7d3c7b40af65d224ec406de651c8af13895accb0c0f2721",
+    "quantized_cdf_y_sha256": "7d2e82657aabdc9a0fbbd959fe57f8e056f3108418c7aad33661da8ee6f10cb2",
+    "quantized_cdf_z_sha256": "81fb2a4d07c1f5778d133522155bd0c38f0d5e3eba5f1f9353efaefa3c3952d8"
+  },
+  "E1_rans_determinism": {
+    "z_identical_two_runs": true,
+    "z_sha_run1": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+    "z_sha_run2": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+    "z_num_symbols": 65536,
+    "y_prefix_identical_two_runs": true,
+    "y_prefix_sha_run1": "b034544175b474ad110f34a5e9c301773306a3b9db2bd2d72acf9f9152a2c352",
+    "y_prefix_sha_run2": "b034544175b474ad110f34a5e9c301773306a3b9db2bd2d72acf9f9152a2c352",
+    "z_reencode_matches_original_stream": true,
+    "z_reencode_sha": "016b83f964ece35597eba953fd6a647b4a69bd99903adec975be891b1f7292e2",
+    "z_stream_sha": "016b83f964ece35597eba953fd6a647b4a69bd99903adec975be891b1f7292e2",
+    "y_reencode_matches_original_stream": true,
+    "y_reencode_sha": "41df7eacddb50eece87c4fac28fdefdd0c9502716dc6f3f1fd2ee2f113aa45c4",
+    "y_stream_sha": "41df7eacddb50eece87c4fac28fdefdd0c9502716dc6f3f1fd2ee2f113aa45c4",
+    "n_symbol_calls_captured": 12,
+    "note": "rANS decode is a pure 64-bit integer state machine (rans64.h:118 Rans64DecGet, rans64.h:126 Rans64DecAdvance); no floating point appears anywhere in the coder. The encoder is deterministic too: re-encoding the captured (symbols, indexes) reproduces the byte streams exactly."
+  },
+  "E2_quant_flip": {
+    "n_coding_steps_captured": 11,
+    "n_latent_values_total": 9011200,
+    "n_values_exactly_on_half_boundary": 0,
+    "min_distance_to_half_boundary": 8.344650268554688e-07,
+    "latent_abs_mean": 0.009279794059693813,
+    "latent_abs_max": 26.678306579589844,
+    "relative_eps_sweep": [
+      {
+        "eps": 1e-07,
+        "n_changed": 0,
+        "n_total": 9011200,
+        "frac_changed": 0.0,
+        "expected_worst_case_analytic": 1.8022395372390747
+      },
+      {
+        "eps": 1e-06,
+        "n_changed": 1,
+        "n_total": 9011200,
+        "frac_changed": 1.1097301136363636e-07,
+        "expected_worst_case_analytic": 18.022401809692383
+      },
+      {
+        "eps": 1e-05,
+        "n_changed": 1,
+        "n_total": 9011200,
+        "frac_changed": 1.1097301136363636e-07,
+        "expected_worst_case_analytic": 180.22401428222656
+      },
+      {
+        "eps": 0.0001,
+        "n_changed": 7,
+        "n_total": 9011200,
+        "frac_changed": 7.768110795454546e-07,
+        "expected_worst_case_analytic": 1802.2391357421875
+      }
+    ],
+    "absolute_delta_sweep": [
+      {
+        "abs_delta": 1e-07,
+        "n_changed": 0,
+        "n_total": 9011200,
+        "frac_changed": 0.0,
+        "expected_worst_case_analytic": 1.8022395372390747
+      },
+      {
+        "abs_delta": 1e-06,
+        "n_changed": 1,
+        "n_total": 9011200,
+        "frac_changed": 1.1097301136363636e-07,
+        "expected_worst_case_analytic": 18.022401809692383
+      },
+      {
+        "abs_delta": 1e-05,
+        "n_changed": 1,
+        "n_total": 9011200,
+        "frac_changed": 1.1097301136363636e-07,
+        "expected_worst_case_analytic": 180.22401428222656
+      },
+      {
+        "abs_delta": 0.0001,
+        "n_changed": 12,
+        "n_total": 9011200,
+        "frac_changed": 1.3316761363636365e-06,
+        "expected_worst_case_analytic": 1802.2391357421875
+      }
+    ],
+    "one_ulp": {
+      "n_up_changed": 0,
+      "n_down_changed": 0,
+      "n_total": 9011200,
+      "frac_up": 0.0,
+      "frac_down": 0.0,
+      "max_abs_ulp_delta": 1.9073486328125e-06
+    },
+    "n_latent_values_within_tol_of_half_boundary": {
+      "1e-07": 0,
+      "1e-06": 1,
+      "1e-05": 1,
+      "0.0001": 12
+    },
+    "note": "torch.round() is round-half-to-even; a flip needs the residual to be within the perturbation of a .5 boundary. 'expected_worst_case_analytic' = sum(2*delta_i) over elements with delta_i < 0.5, i.e. the probability that an UNBIASED perturbation of that magnitude flips the symbol."
+  },
+  "E3_index_flip": {
+    "n_index_calls_captured": 11,
+    "n_scales_total": 1310720,
+    "n_index_changed_1ulp_up": 15,
+    "n_index_changed_1ulp_down": 25,
+    "frac_index_changed_1ulp_up": 1.1444091796875e-05,
+    "frac_index_changed_1ulp_down": 1.9073486328125e-05,
+    "max_index_delta": 1,
+    "min_relative_gap_to_scale_table_entry": 0.0,
+    "n_scales_within_1ulp_of_a_table_entry": 68,
+    "frac_scales_within_1ulp_of_a_table_entry": 5.18798828125e-05,
+    "per_call": [
+      {
+        "n_scales": 40960,
+        "n_index_changed_1ulp_up": 0,
+        "n_index_changed_1ulp_down": 0,
+        "frac_changed_1ulp_up": 0.0,
+        "n_scales_within_1ulp_of_table": 0
+      },
+      {
+        "n_scales": 40960,
+        "n_index_changed_1ulp_up": 1,
+        "n_index_changed_1ulp_down": 2,
+        "frac_changed_1ulp_up": 2.44140625e-05,
+        "n_scales_within_1ulp_of_table": 3
+      },
+      {
+        "n_scales": 81920,
+        "n_index_changed_1ulp_up": 1,
+        "n_index_changed_1ulp_down": 1,
+        "frac_changed_1ulp_up": 1.220703125e-05,
+        "n_scales_within_1ulp_of_table": 3
+      },
+      {
+        "n_scales": 81920,
+        "n_index_changed_1ulp_up": 1,
+        "n_index_changed_1ulp_down": 1,
+        "frac_changed_1ulp_up": 1.220703125e-05,
+        "n_scales_within_1ulp_of_table": 4
+      },
+      {
+        "n_scales": 81920,
+        "n_index_changed_1ulp_up": 1,
+        "n_index_changed_1ulp_down": 3,
+        "frac_changed_1ulp_up": 1.220703125e-05,
+        "n_scales_within_1ulp_of_table": 7
+      },
+      {
+        "n_scales": 163840,
+        "n_index_changed_1ulp_up": 0,
+        "n_index_changed_1ulp_down": 5,
+        "frac_changed_1ulp_up": 0.0,
+        "n_scales_within_1ulp_of_table": 8
+      },
+      {
+        "n_scales": 163840,
+        "n_index_changed_1ulp_up": 3,
+        "n_index_changed_1ulp_down": 0,
+        "frac_changed_1ulp_up": 1.8310546875e-05,
+        "n_scales_within_1ulp_of_table": 8
+      },
+      {
+        "n_scales": 163840,
+        "n_index_changed_1ulp_up": 4,
+        "n_index_changed_1ulp_down": 2,
+        "frac_changed_1ulp_up": 2.44140625e-05,
+        "n_scales_within_1ulp_of_table": 8
+      },
+      {
+        "n_scales": 163840,
+        "n_index_changed_1ulp_up": 3,
+        "n_index_changed_1ulp_down": 6,
+        "frac_changed_1ulp_up": 1.8310546875e-05,
+        "n_scales_within_1ulp_of_table": 15
+      },
+      {
+        "n_scales": 163840,
+        "n_index_changed_1ulp_up": 1,
+        "n_index_changed_1ulp_down": 2,
+        "frac_changed_1ulp_up": 6.103515625e-06,
+        "n_scales_within_1ulp_of_table": 8
+      },
+      {
+        "n_scales": 163840,
+        "n_index_changed_1ulp_up": 0,
+        "n_index_changed_1ulp_down": 3,
+        "frac_changed_1ulp_up": 0.0,
+        "n_scales_within_1ulp_of_table": 4
+      }
+    ],
+    "note": "index = #{k : scale_table[k] < scale}. The comparison is an exact float '>' so the index is a step function of the float scale; the scale_table has 59 entries spanning 0.12..64 (geometric)."
+  },
+  "E4_ggm": {
+    "cdf_reproducible_same_machine": true,
+    "cdf_sha": "7d2e82657aabdc9a0fbbd959fe57f8e056f3108418c7aad33661da8ee6f10cb2",
+    "cdf_numel": 41940,
+    "cdf_length_sha": "6c6306c1bc0d7eb2ffbaef40695682dcbc0bcf9c08b287d82a40375cb82cdea6",
+    "offset_sha": "9a24b1f7a614a0f3e1dc011d93359f9a74d521f55f58a2fb7ac3299ad0411833",
+    "scale_table_matches_recipe_exactly": true,
+    "scale_table_sha": "499ebbc676a35fafc7d3c7b40af65d224ec406de651c8af13895accb0c0f2721",
+    "cdf_entries_changed_by_1ulp_scale_table_up": 1266,
+    "cdf_entries_changed_by_1ulp_scale_table_down": 887,
+    "cdf_entries_changed_float32_vs_float64_table": 0
+  },
+  "E6_summation_order": {
+    "g_a_conv4x4_max_abs_diff_threads8_vs_1": 0.0,
+    "g_a_conv4x4_identical_threads8_vs_1": true,
+    "attn_conv1x1_640_hashes": {
+      "1": "51bff294a67042913ff835fc0ce6c5b4188d86d56b647bded0e4928e3aea0e8c",
+      "2": "165736881c5d3fca7c377edc6427ad893038f7c1556d5c0bf7164f92f057a54e",
+      "4": "165736881c5d3fca7c377edc6427ad893038f7c1556d5c0bf7164f92f057a54e",
+      "8": "165736881c5d3fca7c377edc6427ad893038f7c1556d5c0bf7164f92f057a54e",
+      "16": "165736881c5d3fca7c377edc6427ad893038f7c1556d5c0bf7164f92f057a54e"
+    },
+    "attn_conv1x1_max_abs_diff_1t_vs_8t": 1.2516975402832031e-06,
+    "attn_conv1x1_n_differing_1t_vs_8t": 2201283,
+    "attn_conv1x1_numel": 2621440,
+    "attn_conv1x1_frac_differing_1t_vs_8t": 0.8397228121757507,
+    "attn_conv1x1_max_abs_err_1t_vs_float64": 1.20359643540624e-06,
+    "attn_conv1x1_max_abs_err_8t_vs_float64": 7.620482644909998e-07,
+    "g_a_conv4x4_max_abs_diff_torch_vs_numpy_order": 1.0740296840667725,
+    "g_a_conv4x4_mean_abs_diff_torch_vs_numpy_order": 0.030332839116454124,
+    "g_a_latent_max_abs_diff_threads8_vs_1": 1.52587890625e-05,
+    "g_a_latent_mean_abs_diff_threads8_vs_1": 7.73948301002747e-08,
+    "g_a_latent_identical_threads8_vs_1": false,
+    "g_a_latent_absmean": 0.20239563286304474,
+    "g_a_latent_absmax": 61.62724304199219,
+    "g_a_latent_min_dist_to_half": 4.76837158203125e-07,
+    "g_a_latent_frac_within_1e-6_of_half": 7.629394644936838e-07,
+    "g_a_latent_frac_within_1e-5_of_half": 2.28881845032447e-06,
+    "g_a_latent_frac_within_1e-4_of_half": 1.831054760259576e-05,
+    "note": "oneDNN/MKL conv (blocked, thread-parallel) vs a sequential numpy float32 accumulation over the same 4x4xC window: the same class of difference a different CPU library, a different thread count, or a D3D12/CUDA kernel produces."
+  },
+  "E5_thread_determinism": {
+    "note": "each (threads, reps) combination runs in a FRESH subprocess; the exit code tells whether the decoder crashed (Windows access violation = -1073741819)",
+    "runs": [
+      {
+        "threads": 1,
+        "exit_code": 3221225477,
+        "crashed": true,
+        "reps": [],
+        "distinct_x_hashes": 0,
+        "all_reps_identical": false
+      },
+      {
+        "threads": 2,
+        "exit_code": 0,
+        "crashed": false,
+        "reps": [
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          },
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          },
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          },
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          }
+        ],
+        "distinct_x_hashes": 1,
+        "all_reps_identical": true
+      },
+      {
+        "threads": 4,
+        "exit_code": 0,
+        "crashed": false,
+        "reps": [
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          },
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          },
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          },
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          }
+        ],
+        "distinct_x_hashes": 1,
+        "all_reps_identical": true
+      },
+      {
+        "threads": 8,
+        "exit_code": 0,
+        "crashed": false,
+        "reps": [
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          },
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          },
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          },
+          {
+            "status": "ok",
+            "z": "be178b299ae74d606d4e2f4a8e2fec2fa18cd9bad6b15faee48f2d8389887014",
+            "y": "52e0c4109ae5222d1e95b7793a76620458eafbedaed039eb1431d79e4f36ceea",
+            "x": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d"
+          }
+        ],
+        "distinct_x_hashes": 1,
+        "all_reps_identical": true
+      }
+    ]
+  },
+  "E7_single_flip": {
+    "single_flip_cases": [
+      {
+        "case": "first channel, top-left delta=+1",
+        "channel": 0,
+        "h": 0,
+        "w": 0,
+        "delta": 1,
+        "pixel_max_abs_diff": 0.003666520118713379,
+        "pixel_max_abs_diff_8bit": 0.9349626302719116,
+        "pixel_max_abs_diff_16bit": 240.285400390625,
+        "pixel_mean_abs_diff": 6.437440447371046e-07,
+        "n_pixels_changed": 22766,
+        "n_pixels_total": 3145728,
+        "n_pixels_changed_gt_0_5_8bit": 104,
+        "max_abs_diff_after_round_to_uint8": 1.0,
+        "n_uint8_values_changed": 523
+      },
+      {
+        "case": "first channel, top-left delta=-1",
+        "channel": 0,
+        "h": 0,
+        "w": 0,
+        "delta": -1,
+        "pixel_max_abs_diff": 0.00373685359954834,
+        "pixel_max_abs_diff_8bit": 0.9528976678848267,
+        "pixel_max_abs_diff_16bit": 244.8946990966797,
+        "pixel_mean_abs_diff": 5.752997935815074e-07,
+        "n_pixels_changed": 22714,
+        "n_pixels_total": 3145728,
+        "n_pixels_changed_gt_0_5_8bit": 124,
+        "max_abs_diff_after_round_to_uint8": 1.0,
+        "n_uint8_values_changed": 476
+      },
+      {
+        "case": "middle channel, centre delta=+1",
+        "channel": 160,
+        "h": 32,
+        "w": 32,
+        "delta": 1,
+        "pixel_max_abs_diff": 0.06662485003471375,
+        "pixel_max_abs_diff_8bit": 16.989336013793945,
+        "pixel_max_abs_diff_16bit": 4366.259765625,
+        "pixel_mean_abs_diff": 1.9233455077483086e-06,
+        "n_pixels_changed": 68675,
+        "n_pixels_total": 3145728,
+        "n_pixels_changed_gt_0_5_8bit": 412,
+        "max_abs_diff_after_round_to_uint8": 17.0,
+        "n_uint8_values_changed": 1038
+      },
+      {
+        "case": "middle channel, centre delta=-1",
+        "channel": 160,
+        "h": 32,
+        "w": 32,
+        "delta": -1,
+        "pixel_max_abs_diff": 0.04483097791671753,
+        "pixel_max_abs_diff_8bit": 11.431899070739746,
+        "pixel_max_abs_diff_16bit": 2937.998046875,
+        "pixel_mean_abs_diff": 1.8208312440037844e-06,
+        "n_pixels_changed": 68660,
+        "n_pixels_total": 3145728,
+        "n_pixels_changed_gt_0_5_8bit": 423,
+        "max_abs_diff_after_round_to_uint8": 12.0,
+        "n_uint8_values_changed": 999
+      },
+      {
+        "case": "last channel, bottom-right delta=+1",
+        "channel": 319,
+        "h": 63,
+        "w": 63,
+        "delta": 1,
+        "pixel_max_abs_diff": 0.012440025806427002,
+        "pixel_max_abs_diff_8bit": 3.1722066402435303,
+        "pixel_max_abs_diff_16bit": 815.257080078125,
+        "pixel_mean_abs_diff": 2.048006990662543e-06,
+        "n_pixels_changed": 23224,
+        "n_pixels_total": 3145728,
+        "n_pixels_changed_gt_0_5_8bit": 956,
+        "max_abs_diff_after_round_to_uint8": 4.0,
+        "n_uint8_values_changed": 1336
+      },
+      {
+        "case": "last channel, bottom-right delta=-1",
+        "channel": 319,
+        "h": 63,
+        "w": 63,
+        "delta": -1,
+        "pixel_max_abs_diff": 0.014782845973968506,
+        "pixel_max_abs_diff_8bit": 3.769625663757324,
+        "pixel_max_abs_diff_16bit": 968.7938232421875,
+        "pixel_mean_abs_diff": 2.402318386884872e-06,
+        "n_pixels_changed": 23131,
+        "n_pixels_total": 3145728,
+        "n_pixels_changed_gt_0_5_8bit": 1014,
+        "max_abs_diff_after_round_to_uint8": 4.0,
+        "n_uint8_values_changed": 1287
+      }
+    ],
+    "y_hat_shape": [
+      1,
+      320,
+      64,
+      64
+    ],
+    "y_hat_abs_mean": 0.19280454516410828,
+    "y_hat_absmax": 61.81502914428711,
+    "note": "a latent symbol flip of +-1 changes y_hat by exactly 1.0 in latent units; g_s maps that through the synthesis network (4 deconv stride-2 stages, so one latent element spreads over a ~16x16 pixel region)"
+  },
+  "E8_index_flip_blast_radius": {
+    "reference_pixel_sha": "232e36352dbd623626d2f06f86307b0ab37555b0f7251e36a95ad6843193a01d",
+    "finding": {
+      "index_call_index": 1,
+      "direction": "up",
+      "n_indices_flipped_by_1ulp": 1,
+      "n_scales_in_that_call": 40960,
+      "index_delta_max": 1
+    },
+    "latent_max_abs_diff": 1452721920.0,
+    "latent_n_differing": 1230325,
+    "latent_numel": 1310720,
+    "latent_frac_differing": 0.9386634826660156,
+    "pixel_max_abs_diff": 0.9583562612533569,
+    "pixel_max_abs_diff_8bit": 244.38084411621094,
+    "pixel_mean_abs_diff": 0.5294464230537415,
+    "pixel_n_differing": 3145728,
+    "pixel_numel": 3145728,
+    "pixel_frac_differing": 1.0,
+    "pixel_max_abs_diff_after_round_to_uint8": 244.0,
+    "pixel_psnr_vs_reference_db": 4.936833337778573,
+    "note": "the whole y stream is desynchronised: the rANS state machine consumes a different number of bits once the CDF row changes, so every subsequent symbol differs. This is the true blast radius of ONE index flip."
+  }
+}
