@@ -59,6 +59,43 @@ class NativeImages(unittest.TestCase):
     def test_lossless(self):
         self.check_mode("lossless")
 
+    def test_odd_420(self):
+        for w, h in [(67, 39), (66, 39), (67, 38), (1, 1)]:
+            rgb = np.random.default_rng(7).integers(0, 65536, (h, w, 3), dtype="<u2")
+            padded = np.pad(rgb, ((0, h % 2), (0, w % 2), (0, 0)), mode="edge")
+            for space in ("ipt", "yuv"):
+                for depth in DEPTHS:
+                    original = from_rgb(rgb, "yuv420", depth, space)
+                    even = from_rgb(padded, "yuv420", depth, space)
+                    for a, b in zip(original, even):
+                        np.testing.assert_array_equal(a, b[:a.shape[0], :a.shape[1]])
+                    np.testing.assert_array_equal(to_rgb(original, "yuv420", depth, space),
+                                                  to_rgb(even, "yuv420", depth, space)[:h, :w])
+
+    def test_odd_yuv_fusion(self):
+        w, h = 67, 39
+        rgba = np.random.default_rng(9).integers(0, 65536, (h, w, 4), dtype="<u2")
+        session = fusion.Session("d3d12-linalg")
+        session.devices = set()
+        self.addCleanup(session.close)
+        opt = SimpleNamespace(mode="fusion", preset="p1", crf=36, pix_fmt="yuv420",
+                              depth=10, colorspace="yuv", progressive=False)
+        with TemporaryDirectory() as folder:
+            src, out, dst = [Path(folder)/n for n in ("src", "out.ipl", "dst")]
+
+            def roundtrip(frame):
+                height, width = frame.shape[:2]
+                frame.tofile(src)
+                ipl_frame.encode(src, out, width, height, opt, False, session)
+                info = ipl_frame.decode(out, dst, False, False, session)
+                self.assertEqual((info["width"], info["height"]), (width, height))
+                return np.fromfile(dst, "<u2").reshape(frame.shape)
+
+            rec = roundtrip(rgba)
+            even = roundtrip(np.pad(rgba, ((0, 1), (0, 1), (0, 0)), mode="edge"))
+            np.testing.assert_array_equal(rec, even[:h, :w])
+            np.testing.assert_array_equal(rec[..., 3], rgba[..., 3])
+
     def test_traditional(self):
         self.check_mode("traditional")
 

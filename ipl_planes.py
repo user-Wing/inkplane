@@ -21,10 +21,13 @@ def core(session, *args):
     return inkplane.main(list(map(str, args)))
 
 
-def check_size(packet, w, h, kind):
+def check_size(packet, w, h, kind, allow_even=False):
     info = inspect(packet)
-    if (info["width"], info["height"], info["kind"], info["alpha"]) != (w, h, kind, False):
+    size = info["width"], info["height"]
+    matches = size == (w, h) or (allow_even and size == (w + w % 2, h + h % 2))
+    if not matches or info["kind"] != kind or info["alpha"]:
         raise ValueError("Embedded IPL tile dimensions or layout differ")
+    return size
 
 
 def ipc(session, work, preset, dims, bits, plane=None, q=None, packet=None):
@@ -117,6 +120,12 @@ def encode_tile(session, work, planes, opts):
     tuned = opts.pix_fmt == "yuv420" and bits == 10
     q = quantizer(preset, opts.crf, opts.colorspace if tuned else "yuv")
     if tuned and opts.mode != "neural":
+        # FFmpeg would resample chroma across the whole odd raster. Chroma
+        # already spans the even extent, so only repeat the exposed luma edge.
+        if opts.mode == "fusion" and opts.colorspace == "yuv" and (w % 2 or h % 2):
+            y = np.pad(planes[0], ((0, h % 2), (0, w % 2)), mode="edge")
+            planes = [y, *planes[1:]]
+            h, w = y.shape
         with raw.open("wb") as f:
             write_planes(f, planes)
         if opts.mode == "traditional":
@@ -158,14 +167,17 @@ def decode_tile(session, work, w, h, opts, packets):
         return [tensor[:rows, :cols, i].astype(dtype(bits)) for i,(rows,cols) in enumerate(layout)]
     if opts.pix_fmt == "yuv420" and bits == 10 and opts.mode != "neural":
         stream.write_bytes(next(packets))
-        check_size(stream, w, h, opts.mode)
+        # Older IPJ payloads used the visible dimensions even on odd edges.
+        pw, ph = check_size(stream, w, h, opts.mode, allow_even=opts.mode == "fusion" and opts.colorspace == "yuv")
         if opts.mode == "fusion":
             session.convert = ipt420 if opts.colorspace == "ipt" else fusion.convert
             fusion.decode(session, stream, raw, work, 16)
         else:
             core(session, "dec", stream, raw)
         with raw.open("rb") as f:
-            return read_planes(f, w, h, opts.pix_fmt, bits)
+            planes = read_planes(f, pw, ph, opts.pix_fmt, bits)
+        planes[0] = planes[0][:h, :w]
+        return planes
     if opts.mode == "traditional":
         return [ipc(session, work, opts.preset, size, bits, packet=next(packets)) for size in layout]
     planes = neural_decode(session, work, layout, bits, packets)

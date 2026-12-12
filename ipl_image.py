@@ -13,6 +13,7 @@ from time import perf_counter
 import numpy as np
 
 import fusion
+from ffmpeg_path import find_ffmpeg
 from image_io import FFMPEG, read_image, write_image
 import ipl_frame
 from ipl_color import DEPTHS
@@ -34,7 +35,10 @@ def options(argv):
     p.add_argument("-depth", type=int, choices=DEPTHS)
     p.add_argument("-colorspace", type=str.lower, choices=("ipt", "yuv"))
     p.add_argument("-device", choices=("auto", *fusion.WORKERS), default="auto")
-    p.add_argument("-devices", action="store_true")
+    probe = p.add_mutually_exclusive_group()
+    probe.add_argument("-devices", action="store_true")
+    probe.add_argument("-find-ffmpeg", nargs="?", const="", metavar="PATH",
+                       help="find or verify external ffmpeg.exe and ffprobe.exe")
     p.add_argument("-progressive", action="store_true")
     p.add_argument("-preview", action="store_true")
     p.add_argument("-f", choices=["rawvideo"], help="native planar input or output")
@@ -43,7 +47,7 @@ def options(argv):
     replace.add_argument("-y", action="store_true", help="overwrite an existing destination")
     replace.add_argument("-n", action="store_true", help="refuse to overwrite (default)")
     opt = p.parse_args(argv)
-    if opt.devices:
+    if opt.devices or opt.find_ffmpeg is not None:
         return opt
     if not opt.source or not opt.output or not opt.source.is_file():
         p.error("expected -i INPUT and OUTPUT")
@@ -200,6 +204,8 @@ def process(opt, session, work):
 
 def main(argv=None):
     opt = options(argv)
+    if opt.find_ffmpeg is not None:
+        return find_ffmpeg(opt.find_ffmpeg or None)
     start = perf_counter()
     session = fusion.Session(None if opt.device == "auto" else opt.device)
     session.devices = set()
@@ -221,6 +227,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    sys.stderr.reconfigure(encoding="utf-8")
     try:
         print(json.dumps(main()))
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:

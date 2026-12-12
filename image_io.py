@@ -7,15 +7,13 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
+from ffmpeg_path import FFmpeg
 
-FFMPEG = Path(os.environ.get("IPL_FFMPEG") or
-              Path.home() / "Documents/Open Source Projects/VS-Renderer-GUI/.deps/ffmpeg-enhanced"
-              / "10-full-shared-svt420fix-20261115-release/ffmpeg.exe")
-if FFMPEG.is_dir():
-    FFMPEG /= "ffmpeg.exe"
+FFMPEG = FFmpeg()
 
 
 def _run(tool, *args):
+    tool = Path(tool)
     if not tool.is_file():
         raise FileNotFoundError(f"Missing {tool}. Set IPL_FFMPEG to ffmpeg.exe with ffprobe.exe alongside it")
     proc = subprocess.run([tool, "-v", "error", *args], capture_output=True,
@@ -26,7 +24,7 @@ def _run(tool, *args):
 
 
 def read_image(source: Path, out: Path) -> tuple[int, int]:
-    probe = _run(FFMPEG.with_name("ffprobe.exe"), "-select_streams", "v", "-show_entries",
+    probe = _run(Path(FFMPEG).with_name("ffprobe.exe"), "-select_streams", "v", "-show_entries",
                  "stream=width,height,pix_fmt,alpha_mode", "-of", "json", source)
     streams = json.loads(probe).get("streams", [])
     if not streams:

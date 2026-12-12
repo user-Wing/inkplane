@@ -41,15 +41,9 @@ fn encoder_and_decoder_pages() {
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
         window.dispatch_event(WindowEvent::PointerReleased { position, button });
     };
-    let options = || {
-        let mut cmd = Command::new("ipl-image.exe");
-        encoder_options(&ui, &mut cmd);
-        cmd.get_args()
-            .map(|s| s.to_str().unwrap())
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
+    let options = || encoder_options(&ui).join(" ");
 
+    ui.set_ffmpeg("ffmpeg.exe".into());
     render("encode");
     assert_eq!(
         options(),
@@ -81,8 +75,8 @@ fn encoder_and_decoder_pages() {
         options(),
         "-mode lossless -preset l2 -device cpu -pix_fmt yuv400 -depth 16 -colorspace yuv"
     );
-    click(760., 35.);
-    assert!(ui.get_decoding());
+    click(670., 35.);
+    assert_eq!(ui.get_page(), 1);
     render("decode");
     let pixels = preview(Path::new("../build/gui-encode.png")).unwrap();
     assert_eq!(pixels.width(), 840);
@@ -92,4 +86,33 @@ fn encoder_and_decoder_pages() {
     let error_path = PathBuf::from("invalid.png");
     file_event(&ui, &super::WindowEvent::DroppedFile(error_path), fake);
     assert!(ui.get_failed());
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("测试 图片");
+    std::fs::create_dir(&folder).unwrap();
+    file_event(&ui, &super::WindowEvent::DroppedFile(folder.clone()), fake);
+    assert_eq!(ui.get_page(), 0);
+    assert!(ui.get_folder());
+    assert_eq!(
+        ui.get_output_path(),
+        batch::default_output(&folder).to_str().unwrap()
+    );
+    ui.set_input_path(r"D:\图片\原图".into());
+    ui.set_output_path(r"D:\图片\原图_IPL".into());
+    ui.set_mode(0);
+    ui.set_preset(0);
+    ui.set_device(0);
+    ui.set_crf(36);
+    ui.set_subsampling(2);
+    ui.set_depth(1);
+    render("folder");
+    click(765., 35.);
+    assert_eq!(ui.get_page(), 2);
+    ui.set_ffmpeg("".into());
+    ui.set_checking(true);
+    ui.set_ffmpeg_note("正在检测 FFmpeg 和 FFprobe…".into());
+    render("settings");
+    ui.set_checking(false);
+    file_event(&ui, &super::WindowEvent::DroppedFile(folder.clone()), fake);
+    assert_eq!(ui.get_ffmpeg_input(), folder.to_str().unwrap());
+    assert!(ui.get_ffmpeg().is_empty());
 }

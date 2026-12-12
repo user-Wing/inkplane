@@ -65,6 +65,7 @@ component Heading inherits Text {
 
 component DropPanel inherits Rectangle {
     in property <bool> is-decode;
+    in property <bool> folder;
     in property <bool> hovering;
     in property <bool> enabled;
     callback browse;
@@ -85,11 +86,11 @@ component DropPanel inherits Rectangle {
             color: #1c477a;
             font-weight: 600;
             font-size: root.is-decode ? 18px : 15px;
-            text: root.is-decode ? "拖入 IPL 文件解码" : "拖入图片或点击选择";
+            text: root.is-decode ? "拖入 IPL 文件解码" : "拖入图片或文件夹";
             horizontal-alignment: center;
         }
         Caption {
-            text: root.is-decode ? "也可以点击这里打开文件" : "选择一张静态图片";
+            text: root.is-decode ? "也可以点击这里打开文件" : root.folder ? "保留子目录结构" : "点击选择图片，批量请选文件夹";
             horizontal-alignment: center;
         }
     }
@@ -112,7 +113,17 @@ export component InkPlane inherits Window {
     default-font-size: 14px;
     init => { Palette.color-scheme = ColorScheme.light; }
 
-    in-out property <bool> decoding;
+    in-out property <int> page;
+    private property <bool> decoding: page == 1;
+    private property <bool> settings: page == 2;
+    in property <bool> folder;
+    in property <bool> stopping;
+    in property <bool> checking;
+    in property <string> ffmpeg;
+    in property <string> ffmpeg-version;
+    in property <string> ffmpeg-note;
+    in property <bool> ffmpeg-error;
+    in-out property <string> ffmpeg-input;
     in property <bool> hovering;
     in property <bool> busy;
     in-out property <bool> failed;
@@ -135,8 +146,14 @@ export component InkPlane inherits Window {
     private property <bool> lossless: mode == 3;
     private property <bool> cpu-only: lossless && (preset == 1 || preset == 2);
     callback browse-input;
+    callback browse-folder;
+    callback input-edited(string);
     callback browse-output;
     callback encode;
+    callback stop-batch;
+    callback browse-ffmpeg;
+    callback find-ffmpeg;
+    callback save-ffmpeg;
     callback browse-ipl;
     callback save-png;
 
@@ -161,19 +178,15 @@ export component InkPlane inherits Window {
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Rectangle {
-                    width: 210px;
+                    width: 296px;
                     border-radius: 9px;
                     background: #eff3f8;
                     HorizontalLayout {
                         padding: 4px;
                         spacing: 2px;
-                        Action {
-                            label: "图像编码"; active: !root.decoding; flat: true; enabled: !root.busy;
-                            clicked => { if root.decoding { root.decoding = false; root.status = ""; root.failed = false; } }
-                        }
-                        Action {
-                            label: "解码预览"; active: root.decoding; flat: true; enabled: !root.busy;
-                            clicked => { if !root.decoding { root.decoding = true; root.status = ""; root.failed = false; } }
+                        for item[index] in ["图像编码", "解码预览", "设置"]: Action {
+                            label: item; active: root.page == index; flat: true; enabled: !root.busy;
+                            clicked => { if root.page != index { root.page = index; root.status = ""; root.failed = false; } }
                         }
                     }
                 }
@@ -182,7 +195,7 @@ export component InkPlane inherits Window {
         }
         body := Rectangle {
             vertical-stretch: 1;
-            if !root.decoding: HorizontalLayout {
+            if root.page == 0: HorizontalLayout {
                 padding: 20px;
                 spacing: 16px;
                 Card {
@@ -190,37 +203,48 @@ export component InkPlane inherits Window {
                     VerticalLayout {
                         padding: 20px;
                         spacing: 14px;
-                        Heading { text: "图片文件"; }
+                        HorizontalLayout {
+                            height: 34px;
+                            Heading { text: root.folder ? "批量编码" : "图片文件"; }
+                            Rectangle { horizontal-stretch: 1; }
+                            Action {
+                                label: root.folder ? "选择图片" : "选择文件夹";
+                                width: 100px; enabled: !root.busy;
+                                clicked => { if root.folder { root.browse-input(); } else { root.browse-folder(); } }
+                            }
+                        }
                         DropPanel {
+                            folder: root.folder;
                             vertical-stretch: 1;
                             hovering: root.hovering;
                             enabled: !root.busy;
-                            browse => { root.browse-input(); }
+                            browse => { if root.folder { root.browse-folder(); } else { root.browse-input(); } }
                         }
                         VerticalLayout {
                             spacing: 6px;
-                            Caption { text: "输入图片"; }
+                            Caption { text: root.folder ? "输入文件夹 · 包含子目录" : "输入图片或文件夹"; }
                             HorizontalLayout {
                                 spacing: 8px;
                                 height: 35px;
                                 LineEdit {
                                     text <=> root.input-path;
                                     enabled: !root.busy;
-                                    placeholder-text: "选择或输入图片路径";
+                                    placeholder-text: "选择或粘贴输入路径";
+                                    edited(text) => { root.input-edited(text); }
                                 }
-                                Action { label: "浏览"; width: 60px; enabled: !root.busy; clicked => { root.browse-input(); } }
+                                Action { label: "浏览"; width: 60px; enabled: !root.busy; clicked => { if root.folder { root.browse-folder(); } else { root.browse-input(); } } }
                             }
                         }
                         VerticalLayout {
                             spacing: 6px;
-                            Caption { text: "输出 IPL"; }
+                            Caption { text: root.folder ? "输出文件夹 · 跳过已有文件" : "输出 IPL"; }
                             HorizontalLayout {
                                 spacing: 8px;
                                 height: 35px;
                                 LineEdit {
                                     text <=> root.output-path;
                                     enabled: !root.busy;
-                                    placeholder-text: "默认保存到原图目录";
+                                    placeholder-text: root.folder ? "默认使用同级目录" : "默认保存到原图目录";
                                 }
                                 Action { label: "浏览"; width: 60px; enabled: !root.busy; clicked => { root.browse-output(); } }
                             }
@@ -232,7 +256,14 @@ export component InkPlane inherits Window {
                     VerticalLayout {
                         padding: 20px;
                         alignment: space-between;
-                        Heading { text: "编码参数"; }
+                        HorizontalLayout {
+                            height: 26px;
+                            Heading { text: "编码参数"; }
+                            if !root.rgb && root.subsampling == 2: Caption {
+                                text: "奇数边自动补齐，解码保留原尺寸";
+                                horizontal-alignment: right;
+                            }
+                        }
                         Rectangle {
                             height: 42px;
                             background: #eff3f8;
@@ -392,10 +423,73 @@ export component InkPlane inherits Window {
                     }
                 }
             }
+            if root.settings: VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+                Card {
+                    VerticalLayout {
+                        padding: 22px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            height: 34px;
+                            Heading { text: "FFmpeg 路径"; }
+                            Rectangle { horizontal-stretch: 1; }
+                            Action {
+                                label: root.checking ? "正在检测…" : "自动搜索";
+                                enabled: !root.checking; width: 112px;
+                                clicked => { root.find-ffmpeg(); }
+                            }
+                        }
+                        Caption { text: "选择 ffmpeg.exe 或粘贴安装目录。请将 ffprobe.exe 和所需的动态库保留在同一目录。"; }
+                        HorizontalLayout {
+                            height: 36px; spacing: 10px;
+                            LineEdit {
+                                text <=> root.ffmpeg-input;
+                                enabled: !root.checking;
+                                placeholder-text: "输入 ffmpeg.exe 的完整路径或所在文件夹";
+                                accepted => { if root.ffmpeg-input != "" { root.save-ffmpeg(); } }
+                            }
+                            Action {
+                                label: "浏览"; width: 76px; enabled: !root.checking;
+                                clicked => { root.browse-ffmpeg(); }
+                            }
+                        }
+                        Caption { text: "自动搜索会检查环境变量和常见安装目录。找到可用版本后，后续启动将继续自动选择。"; }
+                    }
+                }
+                Card {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 22px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            height: 26px; spacing: 12px;
+                            Heading { text: "当前使用"; }
+                            Text {
+                                text: root.ffmpeg != "" ? "FFmpeg  " + root.ffmpeg-version + "  ·  FFprobe 可用"
+                                    : root.checking ? "正在检测…" : "尚未连接";
+                                color: root.ffmpeg != "" ? #087764 : #53687f;
+                                font-size: 14px; vertical-alignment: center;
+                                horizontal-stretch: 1; overflow: elide;
+                            }
+                        }
+                        Text {
+                            color: #234970; font-size: 14px;
+                            text: root.ffmpeg != "" ? root.ffmpeg : "InkPlane 使用外部 FFmpeg 读取图片和导出 PNG，不内置 FFmpeg。";
+                            wrap: char-wrap; overflow: elide;
+                            vertical-stretch: 1; vertical-alignment: center;
+                        }
+                        Caption { text: "路径只用于 InkPlane 的编解码进程，不更改系统 PATH。"; }
+                    }
+                }
+            }
         }
-        Rectangle {
+        footer := Rectangle {
             height: 72px;
             background: #ffffff;
+            private property <bool> pending: root.settings ? root.checking : root.busy;
+            private property <bool> warn: root.settings ? root.ffmpeg-error
+                : root.failed || (!root.checking && root.ffmpeg == "" && root.status == "");
             Rectangle { y: 0px; height: 1px; background: #e1e8f0; }
             HorizontalLayout {
                 padding-left: 24px;
@@ -405,27 +499,39 @@ export component InkPlane inherits Window {
                 spacing: 14px;
                 Rectangle {
                     width: 18px;
-                    if root.busy: Spinner { width: 18px; height: 18px; y: (parent.height - self.height)/2; }
-                    if !root.busy: Rectangle {
+                    if footer.pending: Spinner { width: 18px; height: 18px; y: (parent.height - self.height)/2; }
+                    if !footer.pending: Rectangle {
                         x: 3px; y: (parent.height - self.height)/2;
                         width: 10px; height: 10px; border-radius: 5px;
-                        background: root.failed ? #d74442 : #10a18c;
+                        background: footer.warn ? #d74442 : #10a18c;
                     }
                 }
                 Text {
                     horizontal-stretch: 1;
                     vertical-alignment: center;
-                    text: root.status == "" ? (root.decoding ? "等待打开 IPL 文件" : root.availability) : root.status;
-                    color: root.failed ? #b23c37 : #425d77;
+                    text: root.settings ? root.ffmpeg-note : root.status != "" ? root.status
+                        : root.checking ? "正在检测外部 FFmpeg…" : root.ffmpeg == "" ? "未找到可用的 FFmpeg 和 FFprobe，请前往设置"
+                        : root.decoding ? "等待打开 IPL 文件" : root.availability;
+                    color: footer.warn ? #b23c37 : #425d77;
                     wrap: word-wrap;
                     overflow: elide;
                     font-size: 13px;
                 }
-                Action {
+                if root.settings: Action {
+                    width: 150px; primary: true; label: "验证并保存";
+                    enabled: !root.checking && root.ffmpeg-input != "";
+                    clicked => { root.save-ffmpeg(); }
+                }
+                if root.page == 0 && root.folder && root.busy: Action {
+                    width: 150px; label: root.stopping ? "本张完成后停止" : "停止批量";
+                    enabled: !root.stopping;
+                    clicked => { root.stop-batch(); }
+                }
+                if !root.settings && !(root.page == 0 && root.folder && root.busy): Action {
                     width: 150px;
                     primary: true;
-                    label: root.busy ? "处理中…" : root.decoding ? "另存为 PNG" : "开始编码";
-                    enabled: !root.busy && (!root.decoding || root.ready);
+                    label: root.busy ? "处理中…" : root.decoding ? "另存为 PNG" : root.folder ? "开始批量编码" : "开始编码";
+                    enabled: !root.busy && (root.decoding ? root.ready : !root.checking && root.ffmpeg != "");
                     clicked => { if root.decoding { root.save-png(); } else { root.encode(); } }
                 }
             }
