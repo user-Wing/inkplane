@@ -4,7 +4,7 @@
 
 让传统有损、RGB 无损和 IPL17 神经编码在同一工作区持续合并、构建和互操作。
 用同一批原生 4K 图按等质量比较完整包长与耗时，保留三条路径单独验证的能力。
-单图编解码是边界，训练、视频、外部评分器和测试图集不进入代码仓。
+编解码器逐张处理静态图，界面负责编排文件夹任务。训练、视频、外部评分器和测试图集不进入代码仓。
 
 ## 2. 快速开始
 
@@ -14,6 +14,7 @@
 - `python tools/check_devices.py` 使用模拟工作进程检查设备顺序、错误回退及码流匹配。
 - `python tools/check_merge.py -v` 运行合并入口端到端自测，要求完整的 LinAlg 构建、模型和 FFmpeg。还会强制普通 D3D12 复核非 4 倍数尺寸。
 - `build\image-env\Scripts\python.exe tools\check_image.py -v` 在 LinAlg 上检查四种模式、采样、位深、色度边界与 CRF 端点。
+- `python tools/check_ffmpeg.py -v` 检查自动搜索和显式路径。`cargo test --manifest-path gui/Cargo.toml --locked --release` 检查界面、递归扫描与同名输出。
 - 遇到构建目录缺模型、裸帧布局错误或编译时 EXE 被占用，先查第 11 节。
 
 ## 3. 关键决策
@@ -31,7 +32,9 @@
 
 | 位置 | 职责 |
 |---|---|
-| `gui/src/main.slint`、`gui/src/main.rs` | 两页布局、拖放、后台执行、预览和文件选择 |
+| `gui/src/main.slint`、`gui/src/main.rs` | 三页布局、拖放、后台编解码、批量进度与停止、预览和文件选择 |
+| `gui/src/batch.rs`、`gui/src/settings.rs` | 子目录枚举与同名处理、外部程序验证与路径偏好 |
+| `ffmpeg_path.py` | 枚举本地安装目录，验证 FFmpeg 与 FFprobe，按需为图片 CLI 提供路径 |
 | `ipl_image.py`、`image_io.py`、`ipl_info.py` | 图片 CLI、外部 FFmpeg 进程、旧包探测 |
 | `ipl_color.py`、`crf.py` | D65 IPT 与 BT.709 变换、居中采样、预设量化步长 |
 | `ipl_frame.py`、`ipl_planes.py`、`src/ipl_plane.cpp` | IPF1 容器与大图、分量编解码、IPC1 原生位深和设备调度 |
@@ -48,7 +51,7 @@
 
 ## 5. 入口与操作流
 
-图形入口 `gui/src/main.slint` 的“图像编码”页配置图片与输出，顶部导航切换到“解码预览”页，拖入 IPL 也可切换。Rust 在后台执行同目录的 `ipl-image.exe`，缩放预览不影响另存的 PNG。图片 CLI 参数见[使用说明](docs/image.zh.md)。
+图形入口 `gui/src/main.slint` 通过顶部导航切换三页。图像编码页接收图片或文件夹，Rust 后台枚举子目录，每张图启动同目录的 `ipl-image.exe`，停止在两张图之间生效。解码预览页支持拖入 IPL，缩放预览不影响另存的 PNG。设置页通过 `-find-ffmpeg [PATH]` 调用同一 CLI，校验成功后把路径传给各子进程。图片 CLI 参数见[使用说明](docs/image.zh.md)。
 
 裸帧入口 `inkplane.py enc` 逐块调原生编码器，`dec` 根据包头分发。独立无损拖放入口见 `src/ipl_cli.cpp`。原有入口不解析 IPF1。
 
@@ -61,11 +64,15 @@
 | Vulkan、glslc | Vulkan SDK，设置 `VULKAN_SDK`，可用 `GLSLC`、`VULKAN_LIB` 覆盖 | 传统和无损构建不带 Vulkan 时改用其他可用路径 |
 | libjxl 0.13.0 静态 SDK | [无损构建说明](docs/lossless.zh.md)，设置 `JXL_DIR` | 跳过便携版 |
 | HPCM-Large q1 | [依赖和许可](THIRD-PARTY-NOTICES.md)，按 `export.py` 校验原权重，PyTorch/NumPy 仅导出时使用 | 缺模型时对应的神经工作进程无法启动 |
-| FFmpeg 与 FFprobe | 图片入口用 `IPL_FFMPEG` 指定，默认目录为用户文档下 `Open Source Projects/VS-Renderer-GUI/.deps/ffmpeg-enhanced/10-full-shared-svt420fix-20261115-release`。原裸帧入口用 PATH | 普通图片读写或 P1 对应步骤失败，进程报告缺少的程序 |
+| 外部 FFmpeg 与 FFprobe | `-find-ffmpeg` 按 `IPL_FFMPEG`、文档目录下的 VS-Renderer-GUI 10-full 依赖、PATH、常见安装目录依次尝试两个程序的 `-version`。独立裸帧入口仍用 PATH | 自动查找跳过不可用版本，手选失败不替换当前路径。缺少可用程序时请到设置页指定 |
 | NumPy 2.5.5、PyInstaller 6.22.3 | `build-image.cmd` 在本地 Python 虚拟环境安装，生成 EXE 与 `image-runtime` | 无法构建图片 CLI。首次构建建议用 Python 3.12 x64 |
 | Rust stable MSVC、Slint 1.19.1 | rustup 提供 Cargo，GUI 依赖固定在 `gui/Cargo.lock`，使用 Winit 软件渲染 | 可单独使用图片命令行 |
 
 ## 7. 核心数据
+
+GUI 仅保存经过验证的 UTF-8 绝对路径至 `%LOCALAPPDATA%\InkPlane\ffmpeg.txt`。启动时优先验证该路径，失效则尝试自动搜索。用户重新选择自动搜索且成功后清除手选记录。外部 CLI 单独使用时可设置 `IPL_FFMPEG`，不读取 GUI 偏好。
+
+4:2:0 的色度面向上取整，`ipl_color.py` 在采样前复制奇数边。YUV 420p10 融合 P1 另在 `ipl_planes.py` 将亮度面补至偶数传给 FFmpeg，内层 IPJ 使用补齐尺寸。外层 IPF1 与透明度始终为可见尺寸，读取时兼容旧版未补齐的 IPJ。
 
 模型来源是 `IPL_NEURAL_MODELS` 或 `IPL17-d3d12/native/build/`，由 `tools/build_neural.py` 放入 `build/neural/`。保留 `teacher.pack`、`fast.pack`、`matrix.pack`、`tables.bin` 及相应运行库。码流不重复存储共享模型。
 
@@ -107,7 +114,8 @@ python tools/integrate.py merge --build
 |---|---|
 | No compatible N17 worker | 检查模型、工作进程、设备和码流类型。N17L 要求可用的 LinAlg |
 | 输入大小错误 | 核对宽高、位深和布局。融合 RGB 输入加 `--rgb`，裸 YUV 色度尺寸向上取整 |
-| 旧工具无法打开新图片 | IPF1 使用 `ipl-image.exe` 或两页图形界面解码 |
+| 旧工具无法打开新图片 | IPF1 使用 `ipl-image.exe` 或图形界面的解码预览页 |
+| 批量任务重复运行没有生成新文件 | 已存在的输出会跳过，更改质量或采样后改选新的输出目录 |
 | 图片入口找不到 FFprobe | 检查指定 FFmpeg 目录，同时保留其共享 DLL 和 ffprobe.exe |
 | 无法读预览 | 确认编码时使用 `--progressive`，且已取得完整预览前缀 |
 | .part 已存在 | 确认原任务是否仍在运行，另选输出名可保留旧前缀 |

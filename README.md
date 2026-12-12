@@ -6,7 +6,11 @@
 
 ## 开始使用
 
-运行 `build\InkPlane.exe`，在“图像编码”页拖入一张图片，选择模式和输出位置，点击“开始编码”。将 `.ipl` 拖入“解码预览”页后可另存完整分辨率的 PNG。默认使用融合 P1、IPT、4:2:0、10 位和 CRF 36。首次构建请看[项目地图](project.md)。
+运行 `build\InkPlane.exe`，在“图像编码”页拖入图片或文件夹，选择模式和输出位置后开始编码。将 `.ipl` 拖入“解码预览”页后可另存完整分辨率的 PNG。默认使用融合 P1、IPT、4:2:0、10 位和 CRF 36。首次构建请看[项目地图](project.md)。
+
+**批量编码**　选择文件夹后自动包含子目录，默认在旁边创建以 `_IPL` 结尾的目录，保留层级并跳过已有文件。支持停止后从同一输出目录继续。4:2:0 自动补齐奇数边，解码恢复原始尺寸。
+
+**设置**　启动时自动查找外部 FFmpeg 和 FFprobe。也可以在“设置”页选择 `ffmpeg.exe`，点击“验证并保存”。程序不内置 FFmpeg，无需修改系统 PATH。
 
 ```powershell
 .\build\ipl-image.exe -i input.png -c:v ipl -mode fusion -crf 36 output.ipl
