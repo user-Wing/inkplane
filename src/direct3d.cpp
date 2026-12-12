@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include "activity.hpp"
@@ -34,6 +35,12 @@ struct DeviceSession {
   ComPtr<ID3D12Resource> colored, horizontal, resized;
   UINT64 serial = 0, frequency = 0;
   void* mappedUpload = nullptr;
+  struct {
+    ComPtr<ID3D12PipelineState> lift, classify, gather, reweight, gram, reduce, emit, avg, activity, tokens;
+    struct {
+      ComPtr<ID3D12Resource> upload, staging, planes, result, partial, models, moments, weights, samples[4];
+    } buffers;
+  } lossless;
 };
 
 static void check(HRESULT hr, const char* where) {
@@ -139,7 +146,8 @@ static void run11(DeviceSession& session, const uint8_t* src, size_t bytes,
   ctx->ClearState();
 }
 
-static void prepare12(DeviceSession& session) {
+static void prepareQueue12(DeviceSession& session) {
+  if (session.fence) return;
   auto* d = session.d12.Get();
   D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
   check(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&session.queue)), "CreateCommandQueue");
@@ -156,6 +164,15 @@ static void prepare12(DeviceSession& session) {
   ComPtr<ID3DBlob> blob;
   check(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr), "SerializeRootSignature");
   check(d->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&session.root)), "CreateRootSignature");
+  check(d->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&session.allocator)), "CreateCommandAllocator");
+  check(d->CreateCommandList(0, qd.Type, session.allocator.Get(), nullptr, IID_PPV_ARGS(&session.list)), "CreateCommandList");
+  check(session.list->Close(), "Close new command list");
+  check(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&session.fence)), "CreateFence");
+}
+
+static void prepare12(DeviceSession& session) {
+  prepareQueue12(session);
+  auto* d = session.d12.Get();
   D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
   pd.pRootSignature = session.root.Get(); pd.CS = {activityShader, sizeof(activityShader)};
   check(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&session.pipeline)), "CreateComputePipelineState");
@@ -163,12 +180,8 @@ static void prepare12(DeviceSession& session) {
   check(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&session.finePipeline)), "Create fine pipeline");
   pd.CS = {viewportShader, sizeof(viewportShader)};
   check(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&session.viewportPipeline)), "Create viewport pipeline");
-  check(d->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&session.allocator)), "CreateCommandAllocator");
-  check(d->CreateCommandList(0, qd.Type, session.allocator.Get(), nullptr, IID_PPV_ARGS(&session.list)), "CreateCommandList");
-  check(session.list->Close(), "Close new command list");
   D3D12_QUERY_HEAP_DESC hd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,8,0};
   check(d->CreateQueryHeap(&hd, IID_PPV_ARGS(&session.ticks)), "CreateQueryHeap");
-  check(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&session.fence)), "CreateFence");
   check(session.queue->GetTimestampFrequency(&session.frequency), "GetTimestampFrequency");
 }
 
@@ -417,3 +430,6 @@ FrontTimes analyzeD3d(const std::string& backend, const uint8_t* source, size_t 
   }
   return times;
 }
+
+#include "lossless_d3d12.inc"
+#include "lossless_d3d11.inc"

@@ -1,4 +1,4 @@
-"""Encode or decode a single native 10-bit YUV420 frame."""
+"""Encode or decode a single InkPlane image."""
 
 import argparse
 import hashlib
@@ -11,6 +11,7 @@ from time import perf_counter
 
 
 ENCODER = Path(__file__).resolve().parent / "build" / "ink-d3d.exe"
+VULKAN = ENCODER.with_name("ink-vk.exe" if os.name == "nt" else "ink-vk")
 COMMON = {
     "INK_LINE_Y": "-16", "INK_LINE_U": "-16", "INK_LINE_V": "-16",
     "INK_LINE_DZ": "90", "INK_LINE_CFL": "0", "INK_LINE_UV_Q": "100",
@@ -24,11 +25,16 @@ P2 = {
     "INKPLANE_SPEED_UV_GRID": "3",
     "INKPLANE_SPEED_UMA": "1",
 }
+LOSSLESS_PRESETS = {
+    "l1": "l1", "l1-cpu": "l1-cpu", "l1-d3d11": "l1-d3d11",
+    "l1-d3d12": "l1-d3d12", "l1-vulkan": "l1-vulkan",
+    "l2": "l2", "l3": "l3", "lossless": "l1",
+}
 
 
-def run(env, *arguments):
+def run(env, *arguments, exe=ENCODER):
     subprocess.run(
-        [str(ENCODER), *map(str, arguments)], env=env, check=True,
+        [str(exe), *map(str, arguments)], env=env, check=True,
         stdout=subprocess.DEVNULL,
     )
 
@@ -37,10 +43,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     enc = commands.add_parser("enc")
-    enc.add_argument("preset", choices=("p1", "p2"))
+    enc.add_argument("preset", choices=("p1", "p2", *LOSSLESS_PRESETS))
     enc.add_argument("input", type=Path)
     enc.add_argument("output", type=Path)
-    enc.add_argument("--q", type=int, required=True, metavar="1..512")
+    enc.add_argument("--q", type=int, metavar="1..512")
+    enc.add_argument("--bits", type=int, choices=(10, 16), help="RGB sample depth for lossless")
     enc.add_argument("--width", type=int, default=3840)
     enc.add_argument("--height", type=int, default=2160)
     dec = commands.add_parser("dec")
@@ -48,20 +55,28 @@ def main():
     dec.add_argument("output", type=Path)
     dec.add_argument("--workers", type=int, default=16)
     args = parser.parse_args()
-    if not ENCODER.is_file():
+    vulkan = args.preset == "l1-vulkan" if args.command == "enc" else (os.name != "nt" or not ENCODER.is_file())
+    if vulkan and not VULKAN.is_file():
+        parser.error("Vulkan encoder missing; run python tools/build_vulkan.py first")
+    if not vulkan and not ENCODER.is_file():
         parser.error("build/ink-d3d.exe is missing; run build.cmd first")
     source, output = args.input.resolve(), args.output.resolve()
     if source == output or (output.exists() and source.exists() and source.samefile(output)):
         parser.error("input and output must differ")
     if args.command == "enc":
-        if not 1 <= args.q <= 512:
-            parser.error("--q must be in 1..512")
+        lossless = args.preset in LOSSLESS_PRESETS
+        if lossless:
+            if args.bits is None or args.q is not None:
+                parser.error("lossless requires --bits and does not take --q")
+        elif args.bits is not None or args.q is None or not 1 <= args.q <= 512:
+            parser.error("p1 and p2 require --q in 1..512")
         w, h = args.width, args.height
         if not (1 <= w <= 65535 and 1 <= h <= 65535 and w * h <= 50_000_000):
             parser.error("unsupported frame dimensions")
-        frame_bytes = 2 * (w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2))
+        frame_bytes = 6 * w * h if lossless else 2 * (w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2))
         if not source.is_file() or source.stat().st_size != frame_bytes:
-            parser.error("input must contain one yuv420p10le frame of the specified size")
+            layout = "interleaved little-endian RGB uint16" if lossless else "yuv420p10le"
+            parser.error(f"input must contain one {layout} frame of the specified size")
     elif not 1 <= args.workers <= 32:
         parser.error("--workers must be in 1..32")
 
@@ -74,7 +89,10 @@ def main():
         result = work / "output"
         started = perf_counter()
         if args.command == "dec":
-            run(clean, "dec", args.workers, source, result)
+            run(clean, "dec", args.workers, source, result, exe=VULKAN if vulkan else ENCODER)
+        elif args.preset in LOSSLESS_PRESETS:
+            run(clean, "enc-lossless", w, h, args.bits, LOSSLESS_PRESETS[args.preset], source, result,
+                exe=VULKAN if vulkan else ENCODER)
         else:
             p1 = args.preset == "p1"
             workers, grid = (1, 1) if p1 else (16, 4)

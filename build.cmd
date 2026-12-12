@@ -42,6 +42,14 @@ fxc /nologo /O3 /Ges /T cs_5_0 /E main /Fh viewport_shader.h /Vn viewportShader 
 fxc /nologo /O3 /Ges /T cs_5_0 /E main /Fh activity_shader.h /Vn activityShader activity.hlsl || exit /b 1
 fxc /nologo /O3 /Ges /T cs_5_0 /E main /Fh fine_shader.h /Vn fineShader fine.hlsl || exit /b 1
 
+for %%i in (lift classify gather reweight gram reduceGram emit waveAvg activityMap tokens) do (
+  fxc /nologo /O3 /T cs_5_0 /E %%i /D %%i_ENTRY /Fh %%i_shader.h /Vn %%iShader lossless.hlsl || exit /b 1
+)
+
+for %%i in (lift gather) do (
+  fxc /nologo /O3 /T cs_5_0 /E %%i /D %%i_ENTRY /D DIRECT_UPLOAD_11 /Fh %%i11_shader.h /Vn %%i11Shader lossless.hlsl || exit /b 1
+)
+
 echo [build] SIMD kernels
 cl /nologo /O2 /Ob3 /fp:precise /EHsc /std:c++17 /MT /utf-8 /I"%Z%" /arch:AVX512 /c inverse_avx512.cpp quant512.cpp || exit /b 1
 cl /nologo /O2 /Ob3 /fp:precise /EHsc /std:c++17 /MT /utf-8 /I"%Z%" /arch:AVX2 /c activity.cpp direct3d.cpp || exit /b 1
