@@ -51,6 +51,8 @@ python inkplane.py alpha-pack color.n17 wrapped.ipl --alpha input.a16
 python inkplane.py alpha-split wrapped.ipl extracted.n17 --alpha extracted.a16
 ~~~
 
+L1 和 mmax 的 GPU 拟合支持 1×1 至 3840×2160 的原始分块。宽高无需为 4 的倍数。GPU 上传时按分区处理末行末列，码流头和校验始终使用真实尺寸。早期补边的 IPG2 包仍可由合并版解码。
+
 已有颜色包可用 alpha-pack 和 alpha-split 原样封装和拆分，无需加载模型。C 接口见 [image_front.h](../src/image_front.h) 的 `ink_alpha_pack`、`ink_alpha_split` 和 `ink_decode`。旧 `ink_rgb` 入口的 alpha 参数开启时会合成白底，保留透明度请传 0，再将与输出尺寸对应的 A16LE 附到颜色包。
 
 ## 单帧格式 ILA1

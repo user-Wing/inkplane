@@ -1,10 +1,30 @@
 # InkPlane · IPL 三分支合并版
 
-在 Windows x64 上压缩静态图片，支持传统有损、神经有损、融合 P1 和 RGB 无损。完整入口由 Python 3.11+ 调用本地 C++ 编解码器。需要大图、渐进预览或单独保留透明度时使用 `inkplane.py`。
+在 Windows x64 上用 Slint 图形界面或命令行压缩静态图片，支持传统有损、神经有损、融合 P1 和无损。使用外部 FFmpeg 读写常见图片格式。
+
+![InkPlane 图像编码页](docs/inkplane-gui.png)
 
 ## 开始使用
 
-已配置开发环境和模型时，在仓库根目录运行 `build-all.cmd`。首次构建请看[项目地图](project.md)。融合 P1 还需 PATH 中的 FFmpeg。
+运行 `build\InkPlane.exe`，在“图像编码”页拖入一张图片，选择模式和输出位置，点击“开始编码”。将 `.ipl` 拖入“解码预览”页后可另存完整分辨率的 PNG。默认使用融合 P1、IPT、4:2:0、10 位和 CRF 36。首次构建请看[项目地图](project.md)。
+
+```powershell
+.\build\ipl-image.exe -i input.png -c:v ipl -mode fusion -crf 36 output.ipl
+.\build\ipl-image.exe -i input.jxl -mode traditional -preset p2 -pix_fmt yuv444p12le -colorspace yuv photo.ipl
+.\build\ipl-image.exe -i input.png -mode lossless exact.ipl
+.\build\ipl-image.exe -i output.ipl restored.png
+.\build\ipl-image.exe -devices
+```
+
+- 有损 CRF 范围为 1–63，越小质量越高。36 以原生 4K 动画在 4:2:0 10 位下的 VMAF v1 中位数约 95 为目标，单张得分会波动。
+- 支持 4:4:4、4:2:2、4:2:0 和 4:0:0，以及 8、10、12、14、16 位。IPT 使用 Ebner–Fairchild 的 SDR 变换。无损默认原样保存解码后的 RGB 和透明度。“分量无损”只保证转换后的各分量逐值一致。
+- 保留同目录的编解码器、模型和运行库。外部 FFmpeg 与 FFprobe 可通过 `IPL_FFMPEG` 指定。处理静态首帧，不迁移 EXIF、ICC 等元数据。
+
+[图片命令行与兼容性](docs/image.zh.md) · [构建和依赖](project.md)
+
+## 原有裸帧接口
+
+`inkplane.py` 仍使用原有的裸帧参数和量化步长。新图片封装请用 `ipl-image.exe` 或图形界面解码。
 
 ```powershell
 python inkplane.py enc p1 input.rgb16 output.ipl --rgb --q 100
@@ -42,7 +62,7 @@ python inkplane.py dec image.ipl full.yuv --alpha full.a16
 - 编码省略 `--device` 时，依次尝试 `d3d12-linalg`、`vulkan`、`d3d12`、`d3d11`、`cpu`。显式选择时不可用会报错。兼容旧参数 `--backend linalg`。
 - LinAlg 用于 N17L 和无损线性拟合。纯传统有损在该设备上复用 D3D12 分析着色器。L2、L3 与 10 位无损只走 CPU。神经 CPU 使用 Windows WARP。
 - N17L 需要匹配的 LinAlg 环境和模型。跨后端使用 N17B。N17F 快速包可由兼容神经后端解码。新量化步长、渐进大图和融合包需要新版解码器。
-- 仅需拖放 PNG 或 JXL 做无损压缩时可用[独立便携版](docs/ipl.zh.txt)。它保留自身的图像输入限制。完整大图与融合功能使用上面的裸帧入口。
+- 仅需拖放 PNG 或 JXL 做无损压缩时可用[独立便携版](docs/ipl.zh.txt)。它保留自身的图像输入限制和独立格式支持范围。
 
 ## 分支更新
 

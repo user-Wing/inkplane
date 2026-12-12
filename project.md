@@ -8,17 +8,20 @@
 
 ## 2. 快速开始
 
-在 Windows x64 下运行 `build-all.cmd`。已配置机器会读取不入库的 `build/env.cmd`、`build/neural-env.cmd`。新机器依照第 6 节设置依赖后运行，首次导出模型可用 `python IPL17-d3d12/native/export.py hpcm-large-0.013.pth`。
+在 Windows x64 下运行 `build-all.cmd`，启动 `build\InkPlane.exe`。已配置机器会读取不入库的 `build/env.cmd`、`build/neural-env.cmd`。新机器依照第 6 节设置依赖后运行，首次导出模型可用 `python IPL17-d3d12/native/export.py hpcm-large-0.013.pth`。
 
 - `python tools/check_progressive.py` 只测容器，无需设备。
 - `python tools/check_devices.py` 使用模拟工作进程检查设备顺序、错误回退及码流匹配。
-- `python tools/check_merge.py -v` 运行合并入口端到端自测，要求完整的 LinAlg 构建、模型和 FFmpeg。
+- `python tools/check_merge.py -v` 运行合并入口端到端自测，要求完整的 LinAlg 构建、模型和 FFmpeg。还会强制普通 D3D12 复核非 4 倍数尺寸。
+- `build\image-env\Scripts\python.exe tools\check_image.py -v` 在 LinAlg 上检查四种模式、采样、位深、色度边界与 CRF 端点。
 - 遇到构建目录缺模型、裸帧布局错误或编译时 EXE 被占用，先查第 11 节。
 
 ## 3. 关键决策
 
 | 选择 | 原因及未选方案 | 重估条件 |
 |---|---|---|
+| Slint 界面调用独立图片 CLI | 图像输入和输出使用外部 FFmpeg 进程，不改动其二进制或 ABI | 需要注册 FFmpeg 内部编解码器时 |
+| IPF1 保存原生分量布局 | 固定 420p10 的联合恢复器不能表达全部采样和位深。通用路径按实际平面尺寸及位深编码 | 统一原生多平面滤波器可用时 |
 | 独立仓库和本地 integration 分支 | 保留三个上游提交为祖先，避免每次复制覆盖或污染原工作树 | 上游分支改名或重写历史 |
 | IPG2 外层分块 | 原包尺寸字段多为 16 位，N17 图固定为 4K。直接扩大字段会破坏旧包兼容 | 新模型原生支持动态图尺寸 |
 | IPJ1 联合恢复、IPJ2 另存真实传统残差 | 单纯调小神经量化步长会遇到质量上限。恢复参数只有 468 字节，高质量时才付出完整传统编码开销 | 更换模型、步长或恢复器 |
@@ -28,6 +31,10 @@
 
 | 位置 | 职责 |
 |---|---|
+| `gui/src/main.slint`、`gui/src/main.rs` | 两页布局、拖放、后台执行、预览和文件选择 |
+| `ipl_image.py`、`image_io.py`、`ipl_info.py` | 图片 CLI、外部 FFmpeg 进程、旧包探测 |
+| `ipl_color.py`、`crf.py` | D65 IPT 与 BT.709 变换、居中采样、预设量化步长 |
+| `ipl_frame.py`、`ipl_planes.py`、`src/ipl_plane.cpp` | IPF1 容器与大图、分量编解码、IPC1 原生位深和设备调度 |
 | `inkplane.py` | 裸帧命令、设备调度、传统配方、透明度和多块读写 |
 | `fusion.py` | IPL17 常驻会话、色彩转换、补边裁切、联合层封装 |
 | `progressive.py` | 大图按行寻址、预览和逐块 CRC |
@@ -41,7 +48,9 @@
 
 ## 5. 入口与操作流
 
-无独立图形界面。主入口 `inkplane.py enc` 逐块调原生编码器，`dec` 根据包头分发。独立无损拖放入口见 `src/ipl_cli.cpp`，只处理标准小图和单帧无损包。原生 CLI 与 C 接口不自行解释 IPG2、IPJ1 或 IPJ2。
+图形入口 `gui/src/main.slint` 的“图像编码”页配置图片与输出，顶部导航切换到“解码预览”页，拖入 IPL 也可切换。Rust 在后台执行同目录的 `ipl-image.exe`，缩放预览不影响另存的 PNG。图片 CLI 参数见[使用说明](docs/image.zh.md)。
+
+裸帧入口 `inkplane.py enc` 逐块调原生编码器，`dec` 根据包头分发。独立无损拖放入口见 `src/ipl_cli.cpp`。原有入口不解析 IPF1。
 
 ## 6. 外部依赖
 
@@ -52,7 +61,9 @@
 | Vulkan、glslc | Vulkan SDK，设置 `VULKAN_SDK`，可用 `GLSLC`、`VULKAN_LIB` 覆盖 | 传统和无损构建不带 Vulkan 时改用其他可用路径 |
 | libjxl 0.13.0 静态 SDK | [无损构建说明](docs/lossless.zh.md)，设置 `JXL_DIR` | 跳过便携版 |
 | HPCM-Large q1 | [依赖和许可](THIRD-PARTY-NOTICES.md)，按 `export.py` 校验原权重，PyTorch/NumPy 仅导出时使用 | 缺模型时对应的神经工作进程无法启动 |
-| FFmpeg | PATH 下可用的 ffmpeg，需 rawvideo、scale、blend。通过本机进程传递单帧文件 | P1 色彩转换或残差处理不可用，原始 N17 不依赖它 |
+| FFmpeg 与 FFprobe | 图片入口用 `IPL_FFMPEG` 指定，默认目录为用户文档下 `Open Source Projects/VS-Renderer-GUI/.deps/ffmpeg-enhanced/10-full-shared-svt420fix-20261115-release`。原裸帧入口用 PATH | 普通图片读写或 P1 对应步骤失败，进程报告缺少的程序 |
+| NumPy 2.5.5、PyInstaller 6.22.3 | `build-image.cmd` 在本地 Python 虚拟环境安装，生成 EXE 与 `image-runtime` | 无法构建图片 CLI。首次构建建议用 Python 3.12 x64 |
+| Rust stable MSVC、Slint 1.19.1 | rustup 提供 Cargo，GUI 依赖固定在 `gui/Cargo.lock`，使用 Winit 软件渲染 | 可单独使用图片命令行 |
 
 ## 7. 核心数据
 
@@ -62,9 +73,15 @@
 
 IPG2 写入 32 位宽高和标志，随后为可选预览及逐行排列的全尺寸块。每块写长度及带序号和头部的 CRC。带透明度时每块继续使用 [ILA1](docs/lossless.zh.md)。整图输出和独立 Alpha 均可能很大，解码前核对磁盘空间。
 
+L1 和 mmax 在 `src/lossless_blocks.inc` 内部处理 GPU 样本配对。分区可等分时按分区扩展奇数末边，不改码流尺寸。无法等分时内核拟合参数，由 CPU 按原网格生成符号。原有 `legacy_aligned` 仅用于兼容旧 IPG2。
+
+IPF1 记录尺寸、档位、采样、位深、色彩、透明、预览与 CRF。按行写入分块，先写可选预览，再写全图。每条记录保存长度、CRC32 和负载，透明度另存压缩 A16。分量无损复用 16 位整数预测器。RGB 原样无损直接写原有 IL、ILA1 或 IPG2。
+
+传统通用档对各面单独调用 IPC1，神经档按各面范围归一化后送入固定画布，能同排放下的两个色度面并排编码。融合通用档以独立解码后的神经底图为参考，对每面再编码传统残差。仅 420p10 的传统及融合档使用完整三面联合优化。其他位深和采样复用质量曲线，尚未单独调优。
+
 ## 8. 代码边界
 
-`src/ipc1.cpp` 超过千行，`src/ink_speed.cpp` 接近千行。先定位相应的 .inc、编解码协议与调用方，避免直接重排既有熵模型。新的容器逻辑和工作进程管理各自独立。若原生调度继续增长，先拆命令解析与图像处理。
+`src/ipc1.cpp` 超过千行，`src/ink_speed.cpp` 接近千行。先定位相应的 .inc、编解码协议与调用方，避免直接重排既有熵模型。新的容器逻辑和工作进程管理各自独立。若原生调度继续增长，先拆命令解析与图像处理。修改 IPC1 也要重建 `ipl-plane.exe`。
 
 ## 9. 更新和发布
 
@@ -75,6 +92,8 @@ python tools/integrate.py merge --build
 ```
 
 远端是 origin，顺序为 main、lossless、neural-intra-codec-ipl17。检查用支持 `merge-tree --write-tree` 的 Git 和本地 Git 身份，临时提交对象只用于累计模拟，不移动分支。遇到冲突会显示路径并终止。需要人工处理时先在干净的 integration 分支按顺序合并相应远端，解决冲突后重建并复测。
+
+仅改桥接可运行 `build-image.cmd`，仅改界面可运行 `gui\build.cmd`。原生分量工具通过 `tools\build_plane.cmd` 复用主构建产物。完整运行目录应同时保留 `InkPlane.exe`、`ipl-image.exe`、`ipl-plane.exe`、`ink-d3d.exe`、`ink-vk.exe`、`agility/`、`neural/` 和 `image-runtime/`。FFmpeg 存放在外部。
 
 合并和构建仅在本地执行，构建失败保留已合并的历史。发布前另外核对权重授权、二进制依赖及设备覆盖。结构或重要决策改变时同步本文件。测试图片、测量报告和开发记录留在仓库外。
 
@@ -88,6 +107,8 @@ python tools/integrate.py merge --build
 |---|---|
 | No compatible N17 worker | 检查模型、工作进程、设备和码流类型。N17L 要求可用的 LinAlg |
 | 输入大小错误 | 核对宽高、位深和布局。融合 RGB 输入加 `--rgb`，裸 YUV 色度尺寸向上取整 |
+| 旧工具无法打开新图片 | IPF1 使用 `ipl-image.exe` 或两页图形界面解码 |
+| 图片入口找不到 FFprobe | 检查指定 FFmpeg 目录，同时保留其共享 DLL 和 ffprobe.exe |
 | 无法读预览 | 确认编码时使用 `--progressive`，且已取得完整预览前缀 |
 | .part 已存在 | 确认原任务是否仍在运行，另选输出名可保留旧前缀 |
 | 链接器无法写 EXE | 结束占用该文件的本地编解码任务后重建 |

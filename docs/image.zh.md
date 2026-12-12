@@ -1,0 +1,69 @@
+# InkPlane 图片编码器
+
+在 Windows 上运行 `build\InkPlane.exe` 或 `build\ipl-image.exe`。FFmpeg 和 FFprobe 作为外部程序运行，指定目录下的动态库保留在原处。若安装在其他位置，可设置环境变量后从同一终端启动。
+
+```powershell
+$env:IPL_FFMPEG = "D:\Tools\FFmpeg\ffmpeg.exe"
+.\build\ipl-image.exe -devices
+.\build\InkPlane.exe
+```
+
+## 输入与输出
+
+`-i` 接一张本地图片，最后一个参数是输出路径。输出以 `.ipl` 结尾时编码，否则按 IPL 解码。路径含空格时请加引号。默认拒绝覆盖，`-y` 允许替换目标，`-n` 明确禁止覆盖。
+
+```powershell
+.\build\ipl-image.exe -i "原图 01.jxl" -mode fusion -crf 36 -device auto a.ipl
+.\build\ipl-image.exe -i a.ipl a.png
+.\build\ipl-image.exe -i a.ipl a.jxl
+```
+
+- 输入由本机 FFmpeg 解出第一帧。常用 PNG、JXL、JPEG、WebP、AVIF、TIFF 和 BMP 可通过同一入口读取。动画只取第一帧，不自动旋转。
+- PNG、JXL、TIFF 可导出 16 位像素。JPEG 丢弃透明度，WebP 限 8 位且可能清除完全透明像素下的颜色，AVIF 输出 10 位。图形界面另存为完整分辨率的 PNG。
+- 解码可读取新分量包 IPF1 和原有主要的 IPL 裸帧包。IPF1 需使用新版图片入口，旧的 `ipl.exe` 是独立无损工具。
+- 处理 SDR 图像，不迁移 EXIF、ICC、HDR 元数据。默认 RGB 无损保证 FFmpeg 解出的整数像素和透明度，原文件结构、元数据、调色板不随包保存。
+
+## 选择模式
+
+| `-mode` | `-preset`（首项为默认） | 用途 |
+|---|---|---|
+| `fusion` | `p1` | 默认。融合神经底图与传统恢复或残差 |
+| `traditional` | `p1-gs`、`p2` | 偏向压缩率或偏向速度 |
+| `neural` | `n17` | 单独使用神经编码，需本机模型 |
+| `lossless` | `l1`、`l2`、`l3`、`mmax` | 默认原样保留 RGB，也可选择分量无损 |
+
+有损 `-crf` 为 1 至 63，默认 36。标定采用原生 3840×2160 动画、4:2:0 10 位和 VMAF v1。不同图片、采样和位深不保证同分。神经量化与 CRF 的步进不同，相邻两个数可能对应同一步长。融合 P1 在高质量区域会改变编码策略，用时和体积可能跳变。
+
+## 采样、位深和色彩
+
+`-pix_fmt` 可选 `yuv444`、`yuv422`、`yuv420`、`yuv400`。`-depth` 可选 8、10、12、14、16。也可合并写成 `yuv422p14le`、`yuv444p`、`gray16le`。无位深后缀的 `yuv420` 默认 10 位，FFmpeg 的 `yuv420p` 表示 8 位。
+
+`-colorspace ipt` 为默认值，使用 sRGB D65 与 [Ebner–Fairchild IPT](https://colour.readthedocs.io/en/develop/_modules/colour/models/ipt.html)，LMS 响应使用 0.43 次幂。I 取 0 到 1，P、T 以零为中心映射正负 1。`-colorspace yuv` 使用 BT.709 系数和全范围。两者均为居中采样。4:0:0 只存亮度或 I，解码输出中性灰。独立透明度为直通 16 位。
+
+```powershell
+.\build\ipl-image.exe -i illustration.png -mode neural -pix_fmt yuv444 -depth 16 -colorspace ipt n.ipl
+.\build\ipl-image.exe -i page.png -preset p2 -pix_fmt gray12le -crf 30 g.ipl
+.\build\ipl-image.exe -i sprite.png -mode lossless rgb.ipl
+.\build\ipl-image.exe -i sprite.png -mode lossless -pix_fmt yuv422p14le -colorspace yuv planes.ipl
+```
+
+最后一条指令无损保留转换后的分量，采样和量化本身会改变 RGB。需要逐值还原原图时使用上一条指令。无损模式不接受 `-crf`。
+
+## 裸分量与大图
+
+```powershell
+.\build\ipl-image.exe -f rawvideo -s 3840x2160 -pix_fmt yuv444p12le -colorspace yuv -i input.yuv -mode lossless planes.ipl
+.\build\ipl-image.exe -i planes.ipl -f rawvideo restored.yuv
+.\build\ipl-image.exe -i poster.png -progressive poster.ipl
+.\build\ipl-image.exe -i poster.ipl -preview preview.png
+```
+
+裸分量逐面存放 Y、U、V 或 I、P、T。灰度只有第一面。奇数尺寸的色度宽高向上取整。8 位各占一字节，其他位深使用小端 16 位无符号整数低位对齐。裸分量输出不附带透明度。编码器按原尺寸切块，单边上限 262144。FFmpeg 的输入和导出上限、可用磁盘和图像格式仍可能限制整图大小。预览只从带预览的码流提取。
+
+## 设备
+
+`-device auto` 依次尝试 `d3d12-linalg`、`vulkan`、`d3d12`、`d3d11`、`cpu`。指定具体设备时失败会报错。GUI 启动时检查本机 LinAlg 工作进程。`-devices` 报告检测结果和已知设备参数，实际任务还会检查首次计算是否成功。
+
+传统档的 GPU 前端分析图像活动度，变换和熵编码使用 CPU。L2/L3 仅支持 CPU。神经 CPU 路径使用 Windows WARP。N17L 解码需要匹配的 LinAlg 环境和权重，不能直接换用另一种熵模型。
+
+D3D12 和 LinAlg 可直接编码 66×38、1922×1082 等宽高不能被 4 整除的图片。采样使用实际尺寸，4:2:0 和 4:2:2 的奇数边也可保留。GPU 内部补边不改变文件中记录的图像尺寸。
