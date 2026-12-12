@@ -94,6 +94,33 @@ Requirements / notes:
 - Output (`vulkan/build/spv/*.spv`, `build/obj/`, `build/*.exe`, `build/shared_kernels.h`, `build/_g_*.h`)
   is git-ignored; only `build/build.py` and `build/shader_manifest.json` are shipped.
 
+## E. 原生 4K 编解码器（`IPL17-d3d12/native`）
+
+Windows x64 需要 MSVC、Windows SDK 的 `fxc` 和支持 SPIR-V 的 DXC 1.8.2505.1。
+把 `DXC` 设为该版本的 `dxc.exe` 完整路径。离线导出需要 Python 3.11+、PyTorch、NumPy、
+SciPy、einops 和 §C 的两个扩展。按 [环境说明](ENVIRONMENT.md) 第 3 节单独下载
+HPCM-Large λ=0.013 检查点，导出脚本会核对 SHA-256。运行编解码器无需 Python 或 CUDA。
+
+```bat
+cd IPL17-d3d12\native
+python build.py
+python export.py path\to\hpcm-large-0.013.pth
+build\ipl17.exe encode input.rgb16 frame.n17
+build\ipl17.exe decode frame.n17 restored.rgb16
+```
+
+输入为 3840×2160 交错 RGB48 小端原始文件（`.rgb16`）或 16 位 RGB PNG，解码输出为
+`.rgb16`。使用新的输出文件名。保留 `build` 中的 `tables.bin` 和对应模型包。
+`ipl17.exe` 优先使用 D3D12，缺少运行库或设备不可用时尝试 D3D11。也可直接调用
+`ipl17-d12.exe`、`ipl17-d11.exe` 或 `ipl17-vk.exe`。默认编码 N17B（`teacher.pack`），
+`encode-fast` 编码 N17F（`fast.pack`），解码按码流标识选择模型。
+
+**可选的 D3D12 LinAlg 路径**需要支持 Shader Model 6.10 和矩阵指令的驱动与 GPU。
+将 `IPL_LINALG_DXC` 设为 Microsoft.Direct3D.DXC 1.10.2611.19 的 x64 `dxc.exe` 完整路径，
+`IPL_AGILITY_SDK` 设为 Microsoft.Direct3D.D3D12 1.621.0 解包根目录。运行
+`python build.py linalg` 会生成 `build\linalg_codec.exe` 并复制 `D3D12\D3D12Core.dll`。
+该程序只读写 N17L（`matrix.pack`）。跨设备交换优先用 N17B，N17L 的矩阵累加结果可能随驱动或设备变化。
+
 ---
 
 ## What is intentionally NOT in the repo
