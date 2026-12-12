@@ -97,6 +97,16 @@ struct Header {
     Digest payload{}, indexes[11]{}, latent{};
 };
 static_assert(sizeof(Header)==428);
+// 552960 z symbols fit in 22 bits of byte count. Zero high bits mean legacy q=1.
+constexpr UINT ZBits=22;
+static UINT encodeStep(std::string& action) {
+    if (action.compare(0,7,"encode:")!=0) return 100;
+    auto value=action.substr(7);
+    require(!value.empty() && value.size()<=3 && value.find_first_not_of("0123456789")==std::string::npos,
+            "expected encode:25 through encode:800");
+    action="encode";
+    return std::stoul(value);
+}
 
 struct Result {
     double analysis=0,context=0,synthesis=0,transfer=0,cpu=0,wall=0;
@@ -159,7 +169,11 @@ public:
         require(start>quant && selects.size()==11 && ops.back().kernel==8,"wrong graph");
         synthesis=selects.back()+2;
         auto& d=engine.info;
-#if defined(IPL_D3D11)
+#if defined(IPL_LINALG)
+        constexpr auto backend="d3d12-linalg";
+#elif defined(IPL_WARP)
+        constexpr auto backend="cpu";
+#elif defined(IPL_D3D11)
         constexpr auto backend="d3d11";
 #elif defined(IPL_VULKAN)
         constexpr auto backend="vulkan";
@@ -172,7 +186,7 @@ public:
                  <<",\"resident_bytes\":"<<d.residentBytes<<",\"budget_bytes\":"<<d.localBudget<<"}"<<std::endl;
     }
 
-    Bytes run(bool encode,const Bytes& input,Result& stats) {
+    Bytes run(bool encode,const Bytes& input,Result& stats,UINT step=100) {
         double begin=now_ms();
         engine.encoding=encode;
         auto& ops=engine.passes;
@@ -181,9 +195,19 @@ public:
         if(!encode) {
             require(input.size()>=sizeof(hdr),"short stream");
             std::memcpy(&hdr,input.data(),sizeof(hdr));
+            step=hdr.zBytes>>ZBits;
+            if(!step) step=100;
+            hdr.zBytes&=(1u<<ZBits)-1;
             require(!std::memcmp(hdr.magic,fast?"N17F":FullProfile,4) && sizeof(hdr)+size_t(hdr.zBytes)+hdr.yBytes==input.size(),
                     "expected matching native profile, not legacy IPB");
             require(digest(input.data()+sizeof(hdr),hdr.zBytes+hdr.yBytes)==hdr.payload,"payload mismatch");
+        }
+        require(step>=25 && step<=800,"expected quantization step 25 through 800");
+        const float gain=100.f/step, interval=step/100.f;
+        for(UINT i:selects) {
+            require(ops[i+1].kernel==4,"expected restore_y after quant_y");
+            std::memcpy(&ops[i].args[12],&gain,4);
+            std::memcpy(&ops[i+1].args[13],&interval,4);
         }
         auto gpu=[&](UINT from,UINT to,UINT slot,const void* data,UINT size,void* dst,UINT bytes) {
             UINT out=to==start?ops[quant].out:ops[to-1].out;
@@ -268,6 +292,8 @@ public:
             hdr.latent=digest(latent.data(),YN*4);
             pending.get();
             hdr.payload=digest(output.data()+sizeof(hdr),hdr.zBytes+hdr.yBytes);
+            require(hdr.zBytes<(1u<<ZBits),"z stream too large");
+            if(step!=100) hdr.zBytes|=step<<ZBits;
             std::memcpy(output.data(),&hdr,sizeof(hdr));
         }
         stats.wall=now_ms()-begin;
@@ -305,13 +331,14 @@ int main(int argc,char** argv) try {
             double begin=now_ms();
             auto a=line.find('\t'),b=line.find('\t',a+1);
             auto job=line.substr(0,a);
+            auto step=encodeStep(job);
             bool encode=job=="encode";
             require((encode || job=="decode") && a<b && b!=std::string::npos,"expected action TAB input TAB output");
             auto src=fs::u8path(line.substr(a+1,b-a-1)),dst=fs::u8path(line.substr(b+1));
             require(!fs::exists(dst),"output already exists");
             Result stats;
             auto input=encode?pixels(src):readFile(src);
-            auto output=codec.run(encode,input,stats);
+            auto output=codec.run(encode,input,stats,step);
             save(dst,output);
             std::cout<<"{\"file_ms\":"<<now_ms()-begin<<",\"bytes\":"<<(encode?output.size():input.size());
             stats.print(job.c_str());
@@ -320,6 +347,9 @@ int main(int argc,char** argv) try {
         return 0;
     }
     require(argc>=4,"expected input and output");
+    auto job=fs::path(action).string();
+    auto step=encodeStep(job);
+    action=fs::path(job).wstring();
     benchmarking=action==L"bench";
     require(benchmarking || action==L"encode" || action==L"decode","unknown operation");
     int repeats=argc>4?std::stoi(argv[4]):3;
@@ -354,7 +384,7 @@ int main(int argc,char** argv) try {
     for(int i=0;i<=(benchmarking?repeats:0);++i) {
         Result enc,dec;
         Bytes code,rgb;
-        if(action!=L"decode") code=codec.run(true,input,enc);
+        if(action!=L"decode") code=codec.run(true,input,enc,step);
         if(benchmarking || action==L"decode") rgb=codec.run(false,benchmarking?code:input,dec);
         double end=now_ms();
         if(i==0) {

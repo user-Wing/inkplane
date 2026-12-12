@@ -29,6 +29,12 @@ public:
     std::string adapter_name;
     UINT64 dedicated_vram=0;
     void create(bool high,UINT) {
+#ifdef IPL_WARP
+        D3D_FEATURE_LEVEL level=D3D_FEATURE_LEVEL_11_0;
+        require(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                &level,1,D3D11_SDK_VERSION,&dev,nullptr,&ctx)),"CPU requires Windows WARP feature level 11.0");
+        adapter_name="Microsoft WARP";
+#else
         ComPtr<IDXGIFactory1> factory;
         require(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))),"DXGI factory");
         ComPtr<IDXGIAdapter1> chosen;
@@ -47,6 +53,7 @@ public:
         D3D_FEATURE_LEVEL level=D3D_FEATURE_LEVEL_11_0;
         require(chosen && SUCCEEDED(D3D11CreateDevice(chosen.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,0,
                 &level,1,D3D11_SDK_VERSION,&dev,nullptr,&ctx)),"D3D11 feature level 11.0 required");
+#endif
     }
     void pipelines() {
         for(UINT k=0;k<std::size(kernels);++k) if(kernels[k].size)

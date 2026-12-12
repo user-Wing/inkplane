@@ -175,7 +175,7 @@ void entropy_state(uint3 t : SV_DispatchThreadID) {
     if (p >= pixels) return;
     uint slot = constants.Load(base + 4 * ((c/40)*pixels+p));
     uint src = (slot * cin + c)*pixels+p;
-    float scale = asfloat(input.Load(src*4));
+    float scale = asfloat(input.Load(src*4)) * (p2 ? asfloat(p2) : 1.0);
     uint lo = 0, hi = 59;
     while (lo < hi) {
         uint mid = (lo+hi)/2;
@@ -194,8 +194,8 @@ void restore_y(uint3 t : SV_DispatchThreadID) {
     uint folded = 320/p0, plane = c%folded;
     uint selected = constants.Load(base+4*((plane/40)*pixels+p));
     uint addr = c*pixels+p;
-    precise float value = float(asint(aux.Load(4*(plane*pixels+p)))) +
-                          asfloat(input.Load(4*(320*pixels+addr)));
+    precise float residual = float(asint(aux.Load(4*(plane*pixels+p)))) * (p3 ? asfloat(p3) : 1.0);
+    precise float value = residual + asfloat(input.Load(4*(320*pixels+addr)));
     if (selected != c/folded) value = asfloat(asuint(value)&0x80000000);
     if (flags & 1) {
         precise float restored = asfloat(prior.Load(4*addr)) + value;

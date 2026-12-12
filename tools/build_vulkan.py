@@ -14,10 +14,12 @@ glslc = os.environ.get("GLSLC", str(sdk / "Bin/glslc.exe") if windows else "glsl
 names = "lift classify gather reweight gram reduceGram emit waveAvg activityMap tokens"
 training = "mmForward mmLoss mmBackward mmAdam".split()
 header = ["#define SPV(name) {#name, name##Code, sizeof(name##Code)}"]
-for name in names.split() + training:
-    shader = "mmax.hlsl" if name in training else "lossless.hlsl"
+for name in names.split() + training + ["activity", "fine"]:
+    traditional = name in ("activity", "fine")
+    shader = f"{name}.hlsl" if traditional else "mmax.hlsl" if name in training else "lossless.hlsl"
+    entry = "main" if traditional else name
     code = subprocess.check_output([
-        glslc, "-x", "hlsl", "-fshader-stage=compute", f"-fentry-point={name}", f"-D{name}_ENTRY",
+        glslc, "-x", "hlsl", "-fshader-stage=compute", f"-fentry-point={entry}", f"-D{name}_ENTRY", "-DIPL_VK_BACKEND",
         "-fresource-set-binding", "t0", "0", "0", "t1", "0", "1", "u0", "0", "2", "b0", "0", "3",
         "-O", "-mfmt=c", src / shader, "-o", "-",
     ], text=True)

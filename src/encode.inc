@@ -33,7 +33,6 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   const int workers = stoi(arg[3]), grid = stoi(arg[4]), speed = preset ? 8 : stoi(mode);
   ck(workers >= 1 && workers <= 32 && grid >= 1 && grid <= 4 && speed >= 0 && speed <= 8 && q >= 1 && q <= 512);
   if ((rgbInput || backend != "cpu") && speed < 7) throw runtime_error("RGBX or Direct3D source analysis requires speed 7 or 8");
-  if (speed == 8 && backend == "cpu" && crf!=0) throw runtime_error("Speed 8 requires Direct3D fine line analysis");
   const size_t size = crf==0 ? pictureSize(w,h,1u<<29) : pictureSize(w,h);
   const size_t inputBytes = viewport ? size_t(viewport->w)*viewport->h*4 : rgbInput ? size_t(w)*h*4 : size;
   if (crf==0) ck(inputBytes<=992u*1024*1024);
@@ -122,6 +121,12 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
       front.kernel = msSince(t);
     } else {
       activity->prepareFine({q,planeQ(1),planeQ(2)}, speed==8 && preset!=1 && preset!=2);
+#ifdef IPL_VK_BACKEND
+      if (backend == "vulkan") {
+        ck(!rgbInput && !viewport && !cfl);
+        front = analyzeVk(pixels, inputBytes, *activity);
+      } else
+#endif
       front = analyzeD3d(backend, pixels, inputBytes, *activity, rgbInput ? converted.data() : nullptr, viewport);
     }
   }
@@ -161,6 +166,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
         p.proposeRect = preset==2;
         if (!luma) p.quantSearch = 2;
       }
+      if (backend == "cpu" && speed == 8) p.stepMode = 2;
       if (!activity->fine.empty()) {
         p.stepMode = 2;
         p.fineFrame = activity.get(); p.finePlane = job.component; p.gpuX = r.x; p.gpuY = r.y;

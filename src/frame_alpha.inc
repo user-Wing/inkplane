@@ -4,21 +4,47 @@ namespace frameAlpha {
 constexpr size_t header = 14;
 bool is(const V& p, const char* tag) { return p.size() >= 4 && !memcmp(p.data(), tag, 4); }
 
+bool neural(const V& p) {
+  return is(p, "N17L") || is(p, "N17B") || is(p, "N17F") ||
+         is(p, "IPN1") || is(p, "IPJ1") || is(p, "IPJ2");
+}
+
 void validate(const V& color, int w, int h) {
   lossless::checkFrame(w, h, 16, 0);
   if (lossless::blockMagic(color) || is(color, "ILL1")) {
     ck(color.size() >= 12 && getLE(color, 4, 2) == unsigned(w) && getLE(color, 6, 2) == unsigned(h));
-  } else if (is(color, "N17L") || is(color, "N17B")) {
-    ck(w == 3840 && h == 2160 && color.size() >= 428 && color.size() <= (128u << 20));
-    ck(color.size() == 428ull + getLE(color, 4, 4) + getLE(color, 8, 4));
+  } else if (neural(color)) {
+    size_t pos = 0, bytes = color.size();
+    if (is(color, "IPN1") || is(color, "IPJ1") || is(color, "IPJ2")) {
+      ck(w <= 3840 && h <= 2160 && color.size() >= 16 &&
+         getLE(color, 4, 2) == unsigned(w) && getLE(color, 6, 2) == unsigned(h));
+      pos = 12;
+      bytes = getLE(color, 8, 4);
+      const size_t end = pos + bytes + (is(color, "IPN1") ? 0 : 468);
+      if (is(color, "IPJ2")) {
+        ck(color.size() > end + 4);
+        V residual(color.begin() + end, color.end() - 4);
+        ck(is(residual, "ICR3") || is(residual, "ICR4"));
+        validate(residual, w, h);
+      } else ck(color.size() == end + 4);
+      ck(::crc32(0, color.data() + 4, uInt(color.size() - 8)) == getLE(color, color.size() - 4, 4));
+    } else ck(w == 3840 && h == 2160);
+    ck(bytes >= 428 && bytes <= (128u << 20) &&
+       (!memcmp(color.data() + pos, "N17L", 4) || !memcmp(color.data() + pos, "N17B", 4) ||
+        !memcmp(color.data() + pos, "N17F", 4)));
+    const uint32_t z = getLE(color, pos + 4, 4), step = z >> 22;
+    ck(!step || (step >= 25 && step <= 800));
+    ck(bytes == 428ull + (z & ((1u << 22) - 1)) + getLE(color, pos + 8, 4));
   } else {
     // Follow the optional lossy side data to the IC3S dimensions, even on split-only paths.
     size_t pos = 0;
     auto at = [&](const char* tag, int n = 4) {
       return pos + 4 <= color.size() && !memcmp(color.data() + pos, tag, n);
     };
-    if (is(color, "ICR1")) {
-      pos = 12 + 3 * 4 * 8 * 2;  // FilterTable
+    const bool patch = is(color, "ICR3") || is(color, "ICR4");
+    if (is(color, "ICR1") || patch) {
+      // ICR3/4 use 16 classes of 20 signed luma taps. Chroma stays 128 bytes.
+      pos = 12 + (patch ? 16 * 20 : 4 * 8 * 2) + 2 * 4 * 8 * 2;
       ck(color.size() >= pos && getLE(color, 4, 4) == color.size() - 12);
       if (at("IXR1")) pos += 8;
       if (at("IRU1")) pos += 8ull + getLE(color, pos + 4, 4);
@@ -26,7 +52,7 @@ void validate(const V& color, int w, int h) {
       if (at("IPG1")) pos += 8ull + getLE(color, pos + 4, 4);
       if (at("ICF1")) pos += 16ull + getLE(color, pos + 8, 4);
     }
-    ck(at("IC3S") && color.size() >= pos + 28 &&
+    ck((at("IC3S") || at("IC3L")) && color.size() >= pos + 28 &&
        getLE(color, pos + 8, 2) == unsigned(w) && getLE(color, pos + 10, 2) == unsigned(h));
   }
 }

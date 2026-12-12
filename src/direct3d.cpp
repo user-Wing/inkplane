@@ -372,7 +372,7 @@ static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Acti
 
 static DeviceSession openDevice(const std::string& backend, bool lossless = false) {
   wchar_t filter[128]{};
-  const DWORD length = lossless ? GetEnvironmentVariableW(L"INK_GPU_ADAPTER", filter, 128) : 0;
+  const DWORD length = GetEnvironmentVariableW(L"INK_GPU_ADAPTER", filter, 128);
   if (length >= 128) throw std::invalid_argument("INK_GPU_ADAPTER name too long");
   bool matched = false;
   ComPtr<IDXGIFactory1> factory;
@@ -399,6 +399,18 @@ static DeviceSession openDevice(const std::string& backend, bool lossless = fals
                                    D3D11_SDK_VERSION, &s.d11, nullptr, &s.ctx))) continue;
     } else {
       if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&s.d12)))) continue;
+      // The traditional front end shares D3D12 shaders across both modes.
+      // An explicit LinAlg device must still meet the neural path's tier.
+      char mode[2]{};
+      if (!lossless && GetEnvironmentVariableA("INK_D3D12_LINALG", mode, sizeof(mode)) == 1 && mode[0] == '1') {
+#ifdef INK_LINALG
+        D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT caps{};
+        if (FAILED(s.d12->CheckFeatureSupport(D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, &caps, sizeof(caps))) ||
+            caps.LinearAlgebraTier < D3D12_LINEAR_ALGEBRA_TIER_1_0) continue;
+#else
+        throw std::runtime_error("D3D12 LinAlg unavailable in this build");
+#endif
+      }
     }
     return s;
   }

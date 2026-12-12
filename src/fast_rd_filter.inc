@@ -149,9 +149,9 @@ static V filterStream(const V& inner,const FilterTable& table,const PatchFilter*
   return out;
 }
 
-static V readFiltered(const V& stream,FilterTable& table,PatchFilter* patch) {
+static V readFiltered(const V& stream,FilterTable& table,PatchFilter* patch,size_t minPayload=envelope) {
   const int bytes=patch ? PatchFilter::classes*PatchFilter::K+2*filterBytes/3 : filterBytes;
-  ck(stream.size()>=12+bytes+envelope && getLE(stream,4,4)==stream.size()-12 &&
+  ck(stream.size()>=12+bytes+minPayload && getLE(stream,4,4)==stream.size()-12 &&
      getLE(stream,8,4)==crc32(stream,12));
   size_t pos=12;
   if (patch) for (auto& row:patch->coeff) for (int& v:row) {

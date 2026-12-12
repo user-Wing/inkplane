@@ -126,6 +126,9 @@ struct RgbViewport {
   const uint32_t* correction;
 };
 void analyzeCpu(const uint8_t* source, Activity& out);
+#ifdef IPL_VK_BACKEND
+FrontTimes analyzeVk(const uint8_t* source, size_t bytes, Activity& out);
+#endif
 void splitRgb(const uint8_t* rgba, int w, int h, uint8_t* native);
 FrontTimes analyzeD3d(const std::string& backend, const uint8_t* source, size_t bytes, Activity& out, uint8_t* native = nullptr,
                       const RgbViewport* viewport = nullptr);

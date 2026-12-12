@@ -62,19 +62,20 @@
     if (relaxPartition || !fastPartition || n != 8) return false;
     const auto s = activity.block(x,y,n,n);
     return !residualSearch || s.high-s.low <= 2*q ||
-        (s.noise <= q/4 && stepExtent(x,y,n,n) && fineFrame->lineAt(finePlane,gpuX+x,gpuY+y,n,n).levels);
+        (fineFrame && s.noise <= q/4 && stepExtent(x,y,n,n) && fineFrame->lineAt(finePlane,gpuX+x,gpuY+y,n,n).levels);
   }
 
   bool forceFastQuad(int x, int y, int n) const {
     if (!fastPartition || n < 16 || preset==2) return false;
     const auto s = activity.block(x,y,n,n);
-    return s.high-s.low > 4*q && (n==32 || !stepExtent(x,y,n,n) ||
+    return s.high-s.low > 4*q && (n==32 || !fineFrame || !stepExtent(x,y,n,n) ||
         !fineFrame->lineAt(finePlane,gpuX+x,gpuY+y,n,n).levels);
   }
 
   bool tryLineSplit(int x, int y, int n, int split) const {
     if (preset!=1 && preset!=2) return true;
     if (n!=8 && n!=16) return false;
+    if (!fineFrame) return true; // CPU evaluates line proposals during the split trial.
     const int bw=split==SPLIT_V ? n/2 : n, bh=split==SPLIT_H ? n/2 : n;
     const auto fitted = [&](int tx,int ty) {
       return stepExtent(tx,ty,bw,bh) && fineFrame->lineAt(finePlane,gpuX+tx,gpuY+ty,bw,bh).levels;

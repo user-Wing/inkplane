@@ -1,0 +1,219 @@
+"""IPL17 workers and the P1 neural base + traditional joint restoration layer."""
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import zlib
+
+WORKERS = {
+    "d3d12-linalg": "linalg_codec.exe", "vulkan": "ipl17-vk.exe",
+    "d3d12": "ipl17-d12.exe", "d3d11": "ipl17-d11.exe", "cpu": "ipl17-cpu.exe",
+}
+BUILD = Path(__file__).resolve().parent / "build"
+PROFILES = (b"N17L", b"N17B", b"N17F")
+MAGICS = (*PROFILES, b"IPJ1", b"IPJ2", b"IPN1")
+W, H = 3840, 2160
+
+
+class Session:
+    def __init__(self, device=None, external=None):
+        self.requested = device
+        self.external = external
+        self.process = self.backend = self.profile = None
+        self.unavailable = set()
+
+    def close(self):
+        if self.process:
+            try:
+                self.process.stdin.close()
+            except BrokenPipeError:
+                pass
+            self.process.wait()
+            self.process.stdout.close()
+            self.process = None
+
+    def start(self, profile):
+        # N17L and N17B do not share entropy contexts.
+        if self.process and (not profile or self.profile == profile):
+            return
+        choices = [self.requested] if self.requested else WORKERS
+        errors = []
+        for device in choices:
+            if device in self.unavailable:
+                continue
+            if profile and (device == "d3d12-linalg") != (profile == b"N17L"):
+                continue
+            self.close()
+            try:
+                self.process = subprocess.Popen(
+                    [BUILD / "neural" / WORKERS[device], "session-fast" if profile == b"N17F" else "session"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+                line = self.process.stdout.readline()
+                if line and json.loads(line)["backend"] == device:
+                    self.backend = device
+                    self.profile = profile or (b"N17L" if device == "d3d12-linalg" else b"N17B")
+                    return
+                errors.append(f"{device} failed to initialize")
+            except (OSError, ValueError) as error:
+                errors.append(f"{device}: {error}")
+            self.close()
+        raise RuntimeError("No compatible N17 worker: " + (", ".join(errors) or "device/profile mismatch"))
+
+    def run(self, job, src, dst):
+        if self.external:
+            subprocess.run([self.external, job, src, dst], check=True, stdout=subprocess.DEVNULL)
+            self.backend = "external"
+            return
+        profile = None
+        if job == "decode":
+            with src.open("rb") as f:
+                profile = f.read(4)
+        while True:
+            self.start(profile)
+            try:
+                self.process.stdin.write(f"{job}\t{src}\t{dst}\n")
+                self.process.stdin.flush()
+                line = self.process.stdout.readline()
+            except BrokenPipeError:
+                line = ""
+            if line and job.split(":")[0] in json.loads(line):
+                return
+            # Some drivers fail at first dispatch, after worker initialization.
+            if profile or self.requested or dst.exists() or self.backend == "cpu":
+                raise RuntimeError(f"N17 {self.backend} failed during {job}")
+            self.unavailable.add(self.backend)
+            self.close()
+
+
+def convert(src, dst, w, h, to_rgb=False):
+    if to_rgb:
+        fmt, out = "yuv420p10le", "rgb48le"
+        spec = "in_color_matrix=bt709:in_h_chr_pos=128:in_v_chr_pos=128"
+    else:
+        fmt, out = "rgb48le", "yuv420p10le"
+        spec = "out_color_matrix=bt709:out_h_chr_pos=128:out_v_chr_pos=128"
+    vf = f"scale={spec}:in_range=full:out_range=full:flags=bicubic+accurate_rnd+full_chroma_int,format={out}"
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-xerror", "-y", "-f", "rawvideo",
+                    "-video_size", f"{w}x{h}", "-pixel_format", fmt, "-color_range", "pc", "-i", src,
+                    "-vf", vf, "-frames:v", "1", "-threads:v", "1", "-pix_fmt", "+" + out,
+                    "-f", "rawvideo", dst], check=True)
+
+
+def raster(src, dst, w, h, pad):
+    # The trained graph has a fixed canvas. Repeat the border, never rescale.
+    if (w, h) == (W, H):
+        try:
+            dst.hardlink_to(src)
+        except OSError:
+            shutil.copyfile(src, dst)
+        return
+    with src.open("rb") as f, dst.open("wb") as out:
+        for _ in range(h):
+            row = f.read(6 * (w if pad else W))
+            row = row + row[-6:] * (W - w) if pad else row[:6*w]
+            out.write(row)
+        if pad:
+            for _ in range(H - h):
+                out.write(row)
+
+
+def blend(a, b, dst, w, h, add):
+    raw = ["-f", "rawvideo", "-video_size", f"{w}x{h}", "-pixel_format", "yuv420p10le", "-i"]
+    expr = "A+B-512" if add else "A-B+512"
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", *raw, a, *raw, b, "-filter_complex",
+                    f"blend=all_expr='clip({expr},0,1023)'", "-frames:v", "1", "-pix_fmt",
+                    "+yuv420p10le", "-f", "rawvideo", dst], check=True)
+
+
+def pack(dst, w, h, base, side=b"", residual=b""):
+    body = struct.pack("<HHI", w, h, len(base)) + base + side + residual
+    tag = b"IPJ2" if residual else b"IPJ1" if side else b"IPN1"
+    dst.write_bytes(tag + body + struct.pack("<I", zlib.crc32(body)))
+
+
+def unpack(packet):
+    if packet.stat().st_size > 256 << 20:
+        raise ValueError("Oversized neural tile")
+    buf = packet.read_bytes()
+    if buf[:4] in PROFILES:
+        return W, H, buf, b"", b""
+    if len(buf) < 16 or buf[:4] not in (b"IPJ1", b"IPJ2", b"IPN1"):
+        raise ValueError("Invalid neural envelope")
+    w, h, n = struct.unpack_from("<HHI", buf, 4)
+    end = 12 + n + (0 if buf[:4] == b"IPN1" else 468)
+    residual = buf[end:-4]
+    if not (1 <= w <= W and 1 <= h <= H and 428 <= n <= 128 << 20 and buf[12:16] in PROFILES
+            and len(buf) >= end + 4 and bool(residual) == (buf[:4] == b"IPJ2")
+            and (not residual or residual[:4] in (b"ICR3", b"ICR4"))
+            and zlib.crc32(buf[4:-4]) == int.from_bytes(buf[-4:], "little")):
+        raise ValueError("Invalid neural tile dimensions, length or CRC")
+    return w, h, buf[12:12+n], buf[12+n:end], residual
+
+
+def reconstruct(session, base, work, w, h):
+    full = work / "full.rgb16"
+    session.run("decode", base, full)
+    if full.stat().st_size != W * H * 6:
+        raise ValueError("Invalid N17 reconstruction")
+    if (w, h) == (W, H):
+        return full
+    rgb = work / "cropped.rgb16"
+    raster(full, rgb, w, h, False)
+    return rgb
+
+
+def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual):
+    ref, packed = source, work / "input.rgb16"
+    if not rgb:
+        source = work / "source.rgb16"
+        convert(ref, source, w, h, True)
+    if (w, h) == (W, H) and source.suffix == ".rgb16":
+        packed = source
+    else:
+        raster(source, packed, w, h, True)
+    base = work / "base.n17"
+    session.run("encode" if q == 100 or q < 25 else f"encode:{q}", packed, base)
+    if not joint:
+        if (w, h) == (W, H):
+            base.replace(output)
+        else:
+            pack(output, w, h, base.read_bytes())
+        return
+    rec = reconstruct(session, base, work, w, h)
+    if rgb:
+        ref = work / "source.yuv"
+        convert(source, ref, w, h)
+    yuv, side = work / "neural.yuv", work / "joint.bin"
+    convert(rec, yuv, w, h)
+    subprocess.run([BUILD / "ink-d3d.exe", "fit-joint", str(w), str(h), ref, yuv, side], check=True)
+    residual = b""
+    if q < 25:
+        filtered, diff = work / "filtered.yuv", work / "diff.yuv"
+        subprocess.run([BUILD / "ink-d3d.exe", "apply-joint", str(w), str(h), yuv, side, filtered], check=True)
+        blend(ref, filtered, diff, w, h, False)
+        residual = encode_residual(diff)
+    pack(output, w, h, base.read_bytes(), side.read_bytes(), residual)
+
+
+def decode(session, packet, output, work, workers):
+    w, h, data, side, residual = unpack(packet)
+    base = work / "base.n17"
+    base.write_bytes(data)
+    rec = reconstruct(session, base, work, w, h)
+    if not side:
+        rec.replace(output)
+        return True
+    yuv, params = work / "neural.yuv", work / "joint.bin"
+    convert(rec, yuv, w, h)
+    params.write_bytes(side)
+    filtered = work / "filtered.yuv" if residual else output
+    subprocess.run([BUILD / "ink-d3d.exe", "apply-joint", str(w), str(h), yuv, params, filtered], check=True)
+    if residual:
+        stream, diff = work / "residual.ink", work / "diff.yuv"
+        stream.write_bytes(residual)
+        subprocess.run([BUILD / "ink-d3d.exe", "dec", str(workers), stream, diff], check=True)
+        if diff.stat().st_size != yuv.stat().st_size:
+            raise ValueError("Residual frame size mismatch")
+        blend(filtered, diff, output, w, h, True)
+    return False

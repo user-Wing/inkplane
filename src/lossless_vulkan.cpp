@@ -1,6 +1,11 @@
 // Vulkan compute backend for L1 streams and single-image mmax training.
 #include "lossless_gpu.hpp"
 #include "mmax_gpu.hpp"
+#if defined(IPL_VK_BACKEND) && !defined(IPL_MINI)
+#define NOMINMAX
+#include <windows.h>
+#include "activity.hpp"
+#endif
 #include <vulkan/vulkan_core.h>
 #include <cctype>
 #include <cstdlib>
@@ -52,14 +57,14 @@ struct Vulkan {
          reduce = SPV(reduceGram), emit = SPV(emit), avg = SPV(waveAvg), activity = SPV(activityMap),
          tokens = SPV(tokens);
   Kernel neural[4] = {SPV(mmForward), SPV(mmLoss), SPV(mmBackward), SPV(mmAdam)};
-  vector<Kernel*> kernels{&lift, &classify, &gather, &reweight, &gram, &reduce};
+  vector<Kernel*> kernels;
   struct {
     Buffer upload, staging, planes, result, partial, models, moments, weights, samples[4];
   } buffers;
   vector<Buffer> owned;
   Buffer params;
   uint32_t slot = 0, sampleLimit = 0;
-  void init(const string& adapter, bool training) {
+  string init(const string& adapter, bool training, size_t frameBytes = 0) {
     VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ok(vkCreateInstance(&ic, nullptr, &instance));
     uint32_t n = 0;
@@ -86,8 +91,10 @@ struct Vulkan {
     cerr << info.deviceName << endl;
     // Some Vulkan implementations expose a 128 MiB storage range.
     sampleLimit = min(ilb::maxSamples, info.limits.maxStorageBufferRange / (32 * 192 * 2) / 128 * 128);
-    if (info.limits.maxStorageBufferRange < 3840 * 2160 * 12 || info.limits.maxComputeWorkGroupInvocations < 288 ||
-        info.limits.maxComputeWorkGroupSize[0] < 288 || info.limits.minUniformBufferOffsetAlignment > 256)
+    const UINT lanes = frameBytes ? 64 : 288;
+    if (info.limits.maxStorageBufferRange < (frameBytes ? frameBytes : 3840 * 2160 * 12) ||
+        info.limits.maxComputeWorkGroupInvocations < lanes || info.limits.maxComputeWorkGroupSize[0] < lanes ||
+        info.limits.minUniformBufferOffsetAlignment > 256)
       throw runtime_error("Unsupported compute limits");
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, nullptr);
     vector<VkQueueFamilyProperties> qp(n);
@@ -132,12 +139,13 @@ struct Vulkan {
     ds.pPoolSizes = sizes;
     ok(vkCreateDescriptorPool(device, &ds, nullptr, &descriptors));
     params = alloc(256 * (training ? 256 : 32), 1);
-    kernels.insert(kernels.end(), {&emit, &avg, &activity, &tokens});
+    if (!frameBytes) kernels = {&lift, &classify, &gather, &reweight, &gram, &reduce, &emit, &avg, &activity, &tokens};
     if (training)
       for (auto& k : neural) kernels.push_back(&k);
     vector<future<void>> tasks;
     for (auto k : kernels) tasks.push_back(async(launch::async, [this, k] { create(*k); }));
     for (auto& task : tasks) task.get();
+    return info.deviceName;
   }
   ~Vulkan() {
     if (!device) {
@@ -246,7 +254,7 @@ struct Vulkan {
     VkDescriptorSet set;
     ok(vkAllocateDescriptorSets(device, &da, &set));
     VkDescriptorBufferInfo info[] = {
-        {a.buf, 0, a.size}, {b.buf, 0, b.size}, {out.buf, offset, out.size - offset}, {params.buf, 0, 32}};
+        {a.buf, 0, a.size}, {b.buf, 0, b.size}, {out.buf, offset, out.size - offset}, {params.buf, 0, 48}};
     VkWriteDescriptorSet write[4]{};
     for (UINT i = 0; i < 4; i++) {
       write[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -259,15 +267,52 @@ struct Vulkan {
     vkUpdateDescriptorSets(device, 4, write, 0, nullptr);
     return set;
   }
-  void run(const UINT* words, VkPipeline p, VkDescriptorSet set, UINT x, UINT y, UINT z) {
+  void run(const UINT* words, VkPipeline p, VkDescriptorSet set, UINT x, UINT y, UINT z, const UINT* shape = nullptr) {
     if (slot >= params.size / 256) throw runtime_error("Too many dispatches per Vulkan submission");
     const UINT offset = 256 * slot++;
     memcpy(static_cast<char*>(params.ptr) + offset, words, 32);
+    if (shape) memcpy(static_cast<char*>(params.ptr) + offset + 32, shape, 16);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 1, &offset);
     vkCmdDispatch(cmd, x, y, z);
   }
 };
+
+#if defined(IPL_VK_BACKEND) && !defined(IPL_MINI)
+FrontTimes analyzeVk(const uint8_t* source, size_t bytes, Activity& out) {
+  static HMODULE loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!loader) throw runtime_error("Vulkan runtime unavailable");
+  Vulkan::Kernel cells{"main", activityCode, sizeof(activityCode)}, lines{"main", fineCode, sizeof(fineCode)};
+  Vulkan v;
+  v.kernels = {&cells, &lines};
+  const auto start = FrameClock::now();
+  const size_t padded = (bytes + 3) & ~size_t(3), size = out.readBytes(false);
+  const char* adapter = getenv("INK_GPU_ADAPTER");
+  FrontTimes times;
+  times.device = v.init(adapter ? adapter : "", false, max(padded, size));
+  auto upload = v.alloc(padded, 1), result = v.alloc(size), staging = v.alloc(size, 2);
+  times.init = msSince(start);
+  memcpy(upload.ptr, source, bytes);
+  v.begin();
+  auto set = v.bind(upload, upload, result, 0);
+  for (int i = 0; i < 3; ++i) {
+    const auto& p = out.planes[i];
+    v.run(out.constants(i, false).data(), cells.pipeline, set, p.cols(), p.rows(), 1);
+  }
+  v.barrier();
+  for (int i = 0; i < 3; ++i) {
+    auto plane = out.constants(i, false);
+    for (const auto& g : out.grids[i])
+      if (g.cols && g.rows)
+        v.run(plane.data(), lines.pipeline, set, g.cols, g.rows, 1, out.fitConstants(i, g, false).data());
+  }
+  v.barrier();
+  v.copy(result, staging, 0, size);
+  v.submit();
+  out.unpack(staging.ptr, nullptr);
+  return times;
+}
+#endif
 
 static unique_ptr<Vulkan> context;
 void losslessVk(const uint8_t* src, int width, int height, int nx, int ny, const SolveLossless& solve,
@@ -367,15 +412,15 @@ int main(int argc, char** argv) {
     }
     const bool batch = argc >= 2 && string(argv[1]) == "batch-lossless-vulkan";
     const string mode = !batch && argc >= 6 ? argv[5] : "l1-vulkan";
-    const bool neural = mode == "mmax", gpu = neural || mode == "l1-vulkan";
+    const bool neural = mode == "mmax" || mode == "mmax-cpu", gpu = mode == "mmax" || mode == "l1-vulkan";
     const int preset = neural ? 4 : mode == "l3" ? 3 : mode == "l2" ? 2 : 1;
     if (!(batch ? (argc == 4 || argc == 5)
                 : ((argc == 8 || (gpu && argc == 9)) && string(argv[1]) == "enc-lossless" &&
                    (string(argv[4]) == "16" || (!gpu && string(argv[4]) == "10")) &&
-                   (gpu || mode == "l1-cpu" || mode == "l2" || mode == "l3"))))
+                   (gpu || mode == "mmax-cpu" || mode == "l1-cpu" || mode == "l2" || mode == "l3"))))
       throw runtime_error(
           "enc-lossless W H 16 l1-vulkan|mmax input.rgb output.ipl [name] | "
-          "enc-lossless W H 10|16 l1-cpu|l2|l3 input.rgb output.ipl | "
+          "enc-lossless W H 10|16 l1-cpu|mmax-cpu|l2|l3 input.rgb output.ipl | "
           "batch-lossless-vulkan W H [name] | dec workers input.ipl output.rgb");
     int w = stoi(argv[2]), h = stoi(argv[3]);
     const int bits = batch ? 16 : stoi(argv[4]);
@@ -397,7 +442,7 @@ int main(int argc, char** argv) {
       if (gpu && !batch) release = []() { context.reset(); };
       const auto backend = gpu ? lossless::Backend::GPU : lossless::Backend::CPU;
       auto packet = lossless::packBlocks(move(raw), w, h, bits, preset, backend, release, losslessVk,
-                                         neural ? trainMmaxVk : nullptr);
+                                         neural && gpu ? trainMmaxVk : nullptr);
       save(out, packet);
       cout << packet.size() << " " << chrono::duration<double, milli>(chrono::steady_clock::now() - start).count()
            << endl;

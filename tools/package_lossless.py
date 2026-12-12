@@ -8,7 +8,7 @@ root = Path(__file__).resolve().parents[1]
 build = root / "build"
 exe = build / "ipl.exe"
 jxl = Path(os.environ["JXL_DIR"]) / "licenses"
-linalg = b"|linalg" in subprocess.check_output([exe, "--help"])
+linalg = b"|d3d12-linalg" in subprocess.check_output([exe, "--help"])
 licenses = [root / "LICENSE", root / "zlib/LICENSE", *sorted(jxl.glob("LICENSE*"))]
 if not (jxl / "LICENSE.libjxl").is_file():
     raise SystemExit("Expected libjxl notices in JXL_DIR/licenses")

@@ -5,8 +5,10 @@ RWByteAddressBuffer output : register(u0);
 cbuffer Plane : register(b0) {
     uint width, height, firstSample, firstCell;
     uint frameWidth, frameHeight, rasterWord, rgbInput;
+#ifndef IPL_VK_BACKEND
 };
 cbuffer Shape : register(b1) {
+#endif
     uint bw, bh, firstByte, q;
 };
 
@@ -47,7 +49,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     if (skipBlock) {
-        if (!lane) { output.Store2(address,0); output.Store2(second,0); }
+        if (!lane) { output.Store2(address,uint2(0,0)); output.Store2(second,uint2(0,0)); }
         return;
     }
     uint n=bw*bh;

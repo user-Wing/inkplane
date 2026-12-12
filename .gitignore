@@ -38,21 +38,11 @@ runs/
 tests/output/
 
 # ---- Build outputs (never commit) ----
-build/
 */build/temp*/
-*.obj
-*.exe
-*.dll
-*.lib
-*.pdb
-*.ilk
-*.exp
 *.pyd
 *.so
 *.o
 *.spv
-*.pyc
-__pycache__/
 src/shaders/kernels.h
 vulkan/build/_g_*.h
 vulkan/build/shared_kernels.h
@@ -68,22 +58,15 @@ weights/
 
 # ---- Run / experiment outputs ----
 work/
-runs/
-results/
 *.log
 *.err
 
 # ---- Media / corpus ----
-*.yuv
-*.y4m
 *.ivf
 *.obu
 *.mkv
 *.mp4
 *.webm
-*.bin
-*.raw
-*.gray
 
 # ---- Third-party toolchain not shipped ----
 vulkan/tools/dxc/

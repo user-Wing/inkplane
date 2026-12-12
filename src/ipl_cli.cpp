@@ -25,12 +25,12 @@ namespace fs = std::filesystem;
 
 void usage() {
   cout << "IPL  |  RGB / RGBA 16-bit lossless\n"
-       << "  ipl [-p l1|l2|l3|mmax] [--backend auto|cpu|d3d12|d3d11"
+       << "  ipl [-p l1|l2|l3|mmax] [--device auto|cpu|d3d12|d3d11"
 #ifdef IPL_VK_BACKEND
        << "|vulkan"
 #endif
 #ifdef INK_LINALG
-       << "|linalg"
+       << "|d3d12-linalg"
 #endif
        << "] [--adapter name] input.png [output.ipl]\n"
        << "  ipl image.png image.jxl ...\n"
@@ -42,12 +42,32 @@ V encode(IplImage image, int preset, const wstring& api) {
   using lossless::Backend;
   const int w = image.width, h = image.height;
   const bool neural = preset == 4;
-  const auto backend = api == L"auto" ? Backend::Auto : api == L"cpu" ? Backend::CPU : Backend::GPU;
-  const bool d11 = api == L"d3d11";
-  auto gpu = d11 ? losslessD3d11 : backend == Backend::Auto ? losslessAutoD3d : losslessGpu;
-  auto train = d11 ? trainMmax11 : backend == Backend::Auto ? trainMmaxAuto : trainMmax12;
-  auto release = releaseLosslessD3d;
   const bool supported = lossless::supportsGpu(w, h, 16, preset);
+  if (api == L"auto" && supported) {
+    for (const auto* candidate : {
+#ifdef INK_LINALG
+        L"d3d12-linalg",
+#endif
+#ifdef IPL_VK_BACKEND
+        L"vulkan",
+#endif
+        L"d3d12", L"d3d11"}) {
+      try {
+        return encode(image, preset, candidate);
+      } catch (const exception& e) {
+        cerr << e.what() << ", trying next device\n";
+        releaseLosslessD3d();
+#ifdef IPL_VK_BACKEND
+        closeLosslessVk();
+#endif
+      }
+    }
+  }
+  const auto backend = api == L"auto" || api == L"cpu" ? Backend::CPU : Backend::GPU;
+  const bool d11 = api == L"d3d11";
+  auto gpu = d11 ? losslessD3d11 : losslessGpu;
+  auto train = d11 ? trainMmax11 : trainMmax12;
+  auto release = releaseLosslessD3d;
   if (backend == Backend::GPU && !supported)
     throw runtime_error("Forced GPU requires l1 or mmax and dimensions divisible by 4, 12x12 to 3840x2160");
 #ifdef IPL_VK_BACKEND
@@ -60,15 +80,10 @@ V encode(IplImage image, int preset, const wstring& api) {
     train = trainMmaxVk;
   } else
 #endif
-  if (supported && (backend == Backend::GPU || (backend == Backend::Auto && w * h >= 1000000))) {
-    try {
-      if (d11) warmLosslessD3d11();
-      else warmLosslessD3d12();
-    } catch (const runtime_error& e) {
-      if (backend == Backend::GPU) throw;
-      cerr << e.what() << ", trying D3D11\n";
-      gpu = losslessD3d11;
-    }
+  if (backend == Backend::GPU) {
+    _wputenv_s(L"INK_D3D12_LINALG", api == L"d3d12-linalg" ? L"1" : L"0");
+    if (d11) warmLosslessD3d11();
+    else warmLosslessD3d12();
   }
   auto color = lossless::packBlocks(move(image.rgb), w, h, 16, preset, backend, release, gpu,
                                     neural && backend != Backend::CPU ? train : nullptr);
@@ -159,26 +174,26 @@ int wmain(int argc, wchar_t** argv) try {
       auto p = value();
       preset = p == L"mmax" ? 4 : p == L"l1" ? 1 : p == L"l2" ? 2 : p == L"l3" ? 3 : 0;
       if (!preset) throw runtime_error("Expected l1, l2, l3 or mmax");
-    } else if (arg == L"--backend") api = value();
+    } else if (arg == L"--backend" || arg == L"--device") api = value();
     else if (arg == L"--adapter") adapter = value();
     else if (arg == L"-d" || arg == L"--decode") decode = true;
     else if (!arg.empty() && arg[0] == L'-') throw runtime_error("Unknown option");
     else files.emplace_back(arg);
   }
   if (files.empty()) throw runtime_error("Missing input image");
+  if (api == L"linalg") api = L"d3d12-linalg";
   if (api != L"auto" && api != L"cpu" && api != L"d3d12" && api != L"d3d11"
 #ifdef IPL_VK_BACKEND
       && api != L"vulkan"
 #endif
 #ifdef INK_LINALG
-      && api != L"linalg"
+      && api != L"d3d12-linalg"
 #endif
   ) throw runtime_error("Unsupported backend in this build");
   if (!adapter.empty() && (api == L"cpu" || preset == 2 || preset == 3))
     throw runtime_error("Adapter requires a GPU preset");
   if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) throw runtime_error("COM initialization failed");
   _wputenv_s(L"INK_GPU_ADAPTER", adapter.c_str());
-  _wputenv_s(L"INK_D3D12_LINALG", api == L"linalg" ? L"1" : api == L"d3d12" ? L"0" : L"auto");
   const bool explicitOutput = files.size() == 2 &&
       !_wcsicmp(files[1].extension().c_str(), decode ? L".png" : L".ipl");
   const auto output = explicitOutput ? files.back() : fs::path();

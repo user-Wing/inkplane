@@ -10,6 +10,7 @@ rem    - Visual Studio 2022/2026 Build Tools with the C++ x64 toolset
 rem      (cl.exe, lib.exe), Windows SDK (fxc.exe)
 rem    - Optional LinAlg: INK_AGILITY = Agility SDK build\native (1.621+).
 rem      Set INK_DXC to dxc.exe (SM 6.10), INK_HLSL to the include root for dx/linalg.h.
+rem    - Optional Vulkan: set VULKAN_SDK with glslc.exe and vulkan-1.lib.
 rem    - Uses .\zlib\ by default. Set ZLIB_DIR to use another zlib checkout.
 rem
 rem  Usage:  build.cmd            (expects zlib sources in .\zlib)
@@ -70,13 +71,22 @@ if defined INK_AGILITY (
   set LINALG=/DINK_LINALG /I"%INK_AGILITY%\include"
 )
 
+set "VK_SOURCE="
+set "VK_LINK="
+if not defined VULKAN_LIB if defined VULKAN_SDK set "VULKAN_LIB=%VULKAN_SDK%\Lib\vulkan-1.lib"
+if defined VULKAN_LIB (
+  python "%ROOT%tools\build_vulkan.py" --shaders-only || exit /b 1
+  set VK_SOURCE=/DIPL_VK_BACKEND /I"%OUT%" /I"%VULKAN_SDK%\Include" lossless_vulkan.cpp
+  set VK_LINK="%VULKAN_LIB%" /DELAYLOAD:vulkan-1.dll
+)
+
 if /i "%~1"=="/mini" goto mini
 echo [build] SIMD kernels
 cl /nologo /O2 /Ob3 /fp:precise /EHsc /std:c++17 /MT /utf-8 /I"%Z%" /arch:AVX512 /c inverse_avx512.cpp quant512.cpp || exit /b 1
 cl /nologo /O2 /Ob3 /fp:precise /EHsc /std:c++17 /MT /utf-8 /I"%Z%" /arch:AVX2 %LINALG% /c activity.cpp direct3d.cpp || exit /b 1
 
 echo [build] link ink-d3d.exe
-cl /nologo /O2 /Ob3 /fp:precise /EHsc /std:c++17 /MT /utf-8 /I"%Z%" /arch:AVX2 ink_speed.cpp inverse_avx512.obj quant512.obj activity.obj direct3d.obj /Fe:"%OUT%\ink-d3d.exe" /link d3d11.lib d3d12.lib dxgi.lib delayimp.lib /DELAYLOAD:d3d11.dll /DELAYLOAD:d3d12.dll /DELAYLOAD:dxgi.dll inkz.lib || exit /b 1
+cl /nologo /O2 /Ob3 /fp:precise /EHsc /std:c++17 /MT /utf-8 /I"%Z%" /arch:AVX2 %VK_SOURCE% ink_speed.cpp inverse_avx512.obj quant512.obj activity.obj direct3d.obj /Fe:"%OUT%\ink-d3d.exe" /link d3d11.lib d3d12.lib dxgi.lib delayimp.lib /DELAYLOAD:d3d11.dll /DELAYLOAD:d3d12.dll /DELAYLOAD:dxgi.dll %VK_LINK% inkz.lib || exit /b 1
 
 if /i "%~1"=="/noverify" goto done
 echo [build] verify.exe
@@ -90,14 +100,6 @@ exit /b 0
 if not exist "%JXL_DIR%\include\jxl\decode.h" (
   echo [build] Set JXL_DIR to the x64-windows-static libjxl directory.
   exit /b 1
-)
-set "VK_SOURCE="
-set "VK_LINK="
-if not defined VULKAN_LIB if defined VULKAN_SDK set "VULKAN_LIB=%VULKAN_SDK%\Lib\vulkan-1.lib"
-if defined VULKAN_LIB (
-  python "%ROOT%tools\build_vulkan.py" --shaders-only || exit /b 1
-  set VK_SOURCE=/DIPL_VK_BACKEND /I"%OUT%" /I"%VULKAN_SDK%\Include" lossless_vulkan.cpp
-  set VK_LINK="%VULKAN_LIB%" /DELAYLOAD:vulkan-1.dll
 )
 echo [build] standalone ipl.exe
 cl /nologo /O2 /Gy /Gw /fp:precise /EHsc /std:c++17 /MT /utf-8 /arch:AVX2 /DIPL_MINI %LINALG% ^

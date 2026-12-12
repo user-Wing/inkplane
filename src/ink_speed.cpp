@@ -563,6 +563,59 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
 
 #include "recode_coeffs.inc"
 
+static FilterTable fitRestoration(const V& recon,const V& src,int w,int h,int fw) {
+  auto table=fitFilter<21>(recon,src.data(),w,h,fw);
+  for (auto& plane:table) for (auto& row:plane) for (int& c:row) c=c*3/4;
+  return table;
+}
+
+static void fitChroma(PatchFilter& patch,const V& recon,const V& src,int w,int h) {
+  patch.cross=true;
+  const auto luma=ChromaFilter::down(recon,w,h);
+  const int cw=(w+1)/2,ch=(h+1)/2;
+  for (int p=0;p<2;++p) {
+    const size_t off=size_t(2)*(w*h+p*cw*ch);
+    patch.cc[p].fit(recon.data()+off,luma.data(),src.data()+off,cw,ch);
+  }
+}
+
+// The neural decoder supplies the reconstruction instead of IC3S.
+static void jointLayer(char** a,bool fit) {
+  const int w=stoi(a[0]),h=stoi(a[1]);
+  const auto bytes=pictureSize(w,h);
+  auto raster=[&](const char* path) {
+    auto data=readRaster(path,bytes);
+    for (size_t i=1;i<bytes;i+=2) ck(data[i]<=3);
+    return data;
+  };
+  V tag{'N','1','7','J'};
+  putLE(tag,w,2); putLE(tag,h,2);
+  const V recon=raster(a[fit?3:2]);
+  PatchFilter patch;
+  if (fit) {
+    const V src=raster(a[2]);
+    const auto table=fitRestoration(recon,src,w,h,24);
+    patch.fit(recon,src.data(),w,h,24,false);
+    // Limit smoothing of the neural reconstruction and retain low-contrast edges.
+    for (auto& row:patch.coeff) {
+      for (int& c:row) c=int(nearbyint(c*0.5));
+      row[10]-=15;
+      row[11]-=15;
+    }
+    fitChroma(patch,recon,src,w,h);
+    V out=patch.apply(recon,w,h,table,16);
+    patch.chooseChroma(recon,src,out,w,h,table);
+    saveFile(a[4],filterStream(tag,table,&patch));
+  } else {
+    const V side=readRaster(a[3],12+PatchFilter::classes*PatchFilter::K+2*filterBytes/3+tag.size());
+    patch.cross=!memcmp(side.data(),"ICR4",4);
+    ck(patch.cross || !memcmp(side.data(),"ICR3",4));
+    FilterTable table{};
+    ck(readFiltered(side,table,&patch,tag.size())==tag);
+    saveFile(a[4],patch.apply(recon,w,h,table,16));
+  }
+}
+
 void retunePost(char** a,const std::string& op) {
   const bool adaptive=op!="retune-post";
   const bool joint=op=="retune-joint" || op=="retune-fine";
@@ -578,22 +631,13 @@ void retunePost(char** a,const std::string& op) {
   const bool last=flag & X_SEAM_LAST;
   if (guide && !last) post.body=packSeams(post.body,guidedSeams(recon,w,h,post.jobs,q,src.data(),{}));
   reduceEdges(recon,w,h,post.jobs,q,flag & (guide?~X_TILE:~0));
-  auto table=fitFilter<21>(recon,src.data(),w,h,fw);
-  for (auto& plane:table) for (auto& row:plane) for (int& c:row) c=c*3/4;
+  auto table=fitRestoration(recon,src,w,h,fw);
   const YBank legacy=table[0];
   PatchFilter patch;
   if (adaptive) {
     ck((flag & X_WIENER) && !(flag & X_RU));
     patch.fit(recon,src.data(),w,h,fw,op=="retune-fine");
-    if (op=="retune-cc" || joint) {
-      patch.cross=true;
-      const auto luma=ChromaFilter::down(recon,w,h);
-      const int cw=(w+1)/2,ch=(h+1)/2;
-      for (int p=0;p<2;++p) {
-        const size_t off=size_t(2)*(w*h+p*cw*ch);
-        patch.cc[p].fit(recon.data()+off,luma.data(),src.data()+off,cw,ch);
-      }
-    }
+    if (op=="retune-cc" || joint) fitChroma(patch,recon,src,w,h);
   } else if (flag & X_WIENER) {
     fitOrientedY(recon,src.data(),w,h,table,fw);
     if (lineOption("INK_X_EDGE_BANK",0,0,1)) {
@@ -648,7 +692,7 @@ V decodeSingle(V stream, int workers, InkLayout& layout, V& icc) {
     strcpy_s(layout.format, "rgba64le");
     return frameAlpha::interleave(rgb, alpha);
   }
-  if (frameAlpha::is(stream, "N17L") || frameAlpha::is(stream, "N17B"))
+  if (frameAlpha::neural(stream))
     throw runtime_error("Use alpha-split and the matching N17 decoder");
   V pixels = decodeFrame(stream, workers, layout, icc);
   if (!alpha.empty()) {
@@ -704,12 +748,18 @@ int main(int argc, char** argv) {
     const string command = argc > 1 ? argv[1] : "";
     if (argc == 3 && command == "speed-microbench") speedMicrobench(argv[2]);
     else if (argc == 11 && (command == "enc" || command == "enc-fine")) encode(argv + 2, command == "enc-fine");
-    else if (argc == 11 && (command == "enc-fine-d3d11" || command == "enc-fine-d3d12"))
+    else if (argc == 11 && (command == "enc-fine-d3d11" || command == "enc-fine-d3d12"
+#ifdef IPL_VK_BACKEND
+                            || command == "enc-fine-vulkan"
+#endif
+                            ))
       encode(argv+2, true, command.substr(9));
     else if (argc == 11 && (command == "enc-rgbx" || command == "enc-rgbx-d3d11" || command == "enc-rgbx-d3d12"))
       encode(argv+2, true, command == "enc-rgbx" ? "cpu" : command.substr(9), true);
     else if (argc == 4 && (command == "batch-fine" || command == "batch-rgbx")) batchFine(argv[2],argv[3],command == "batch-rgbx");
     else if (argc == 6 && command == "split-rgbx") splitRgbFile(argv+2);
+    else if (argc == 7 && (command == "fit-joint" || command == "apply-joint"))
+      jointLayer(argv+2,command=="fit-joint");
     else if (argc == 10 && (command == "retune-post" || command == "retune-alf" ||
                            command == "retune-cc" || command == "retune-joint" ||
                            command == "retune-fine")) retunePost(argv+2,command);
@@ -736,10 +786,10 @@ int main(int argc, char** argv) {
     else if (argc == 8 && command == "enc-lossless") {
       const auto modeName = string(argv[5]);
       const auto mode = find(lossless::modes.begin(), lossless::modes.end(), modeName);
-      const bool neural = modeName == "mmax" || modeName == "mmax-d3d12" || modeName == "mmax-d3d11";
+      const bool neural = modeName == "mmax" || modeName == "mmax-cpu" || modeName == "mmax-d3d12" || modeName == "mmax-d3d11";
       const bool d11 = modeName == "l1-d3d11" || modeName == "mmax-d3d11";
       const auto backend = d11 || modeName == "l1-d3d12" || modeName == "mmax-d3d12" ? lossless::Backend::GPU :
-                           modeName == "l1-cpu" ? lossless::Backend::CPU : lossless::Backend::Auto;
+                           modeName == "l1-cpu" || modeName == "mmax-cpu" ? lossless::Backend::CPU : lossless::Backend::Auto;
       const bool blocks = neural || backend != lossless::Backend::Auto || modeName == "l1" || modeName == "l2" || modeName == "l3";
       ck(blocks || modeName == "best" || mode != lossless::modes.end());
       const int w = stoi(argv[2]), h = stoi(argv[3]), bits = stoi(argv[4]);
@@ -766,7 +816,7 @@ int main(int argc, char** argv) {
         const auto train = backend == lossless::Backend::Auto ? trainMmaxAuto :
                            d11 ? trainMmax11 : trainMmax12;
         saveFile(argv[7], lossless::packBlocks(move(raw), w, h, bits, preset, backend, releaseLosslessD3d, encodeGpu,
-                                               neural ? train : nullptr));
+                                               neural && backend != lossless::Backend::CPU ? train : nullptr));
         return 0;
       }
       const auto raw = loadFile(argv[6]);
@@ -782,7 +832,7 @@ int main(int argc, char** argv) {
       InkLayout layout{}; V icc;
       saveFile(argv[4],decodeFrame(loadFile(argv[3]),stoi(argv[2]),layout,icc,argv[5]));
     }
-    else throw runtime_error("enc|enc-fine[-d3d11|-d3d12]|enc-rgbx[-d3d11|-d3d12] W H Q workers grid speed input.yuv stream.ic3s recon.yuv | dec workers stream output | enc-lossless W H bits mmax|mmax-d3d12|mmax-d3d11|l1|l1-cpu|l1-d3d11|l1-d3d12|l2|l3|best|rgb|global|rct|tile|cfl|linear|context|directional|phase|lifting|lattice input.rgb stream.ipl | batch-lossless-d3d11|batch-lossless-d3d12 W H | batch-fine|batch-rgbx cpu|d3d11|d3d12 manifest|- | split-rgbx W H input.rgbx output.yuv");
+    else throw runtime_error("enc|enc-fine[-d3d11|-d3d12|-vulkan]|enc-rgbx[-d3d11|-d3d12] W H Q workers grid speed input.yuv stream.ic3s recon.yuv | dec workers stream output | fit-joint W H source.yuv neural.yuv side | apply-joint W H neural.yuv side output.yuv | enc-lossless W H bits mmax|mmax-cpu|mmax-d3d12|mmax-d3d11|l1|l1-cpu|l1-d3d11|l1-d3d12|l2|l3|best|rgb|global|rct|tile|cfl|linear|context|directional|phase|lifting|lattice input.rgb stream.ipl | batch-lossless-d3d11|batch-lossless-d3d12 W H | batch-fine|batch-rgbx cpu|d3d11|d3d12 manifest|- | split-rgbx W H input.rgbx output.yuv");
     return 0;
   } catch (const exception& error) {
     cerr << error.what() << '\n';

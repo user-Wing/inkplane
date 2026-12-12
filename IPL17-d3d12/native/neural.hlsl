@@ -53,7 +53,8 @@ void quant_y(uint3 t:SV_DispatchThreadID) {
     if(p>=pixels) return;
     uint slot=constants.Load(base+4*((c/40)*pixels+p));
     uint src=(slot*cin+c)*pixels+p;
-    float scale=asfloat(input.Load(src*4));
+    float gain=p2 ? asfloat(p2) : 1.0;
+    float scale=asfloat(input.Load(src*4))*gain;
     uint lo=0,hi=59;
     while(lo<hi) {
         uint mid=(lo+hi)/2;
@@ -63,7 +64,8 @@ void quant_y(uint3 t:SV_DispatchThreadID) {
     float mu=asfloat(input.Load((320*pixels+src)*4));
     uint dst=c*pixels+p;
     output.Store(dst*4,lo);
-    output.Store((count+dst)*4,asuint(int(round(asfloat(aux.Load(src*4))-mu))));
+    precise float residual=asfloat(aux.Load(src*4))-mu;
+    output.Store((count+dst)*4,asuint(int(round(residual*gain))));
 }
 
 // Reuse each group-shared operand for eight FMAs per lane.
