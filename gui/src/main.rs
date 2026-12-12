@@ -98,12 +98,11 @@ fn run_codec(mut cmd: Command) -> Result<String, String> {
         .map_err(|err| format!("无法启动同目录的 ipl-image.exe  ·  {err}"))?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
-        let reason = error
-            .lines()
-            .rev()
-            .find(|s| !s.trim().is_empty())
-            .unwrap_or("未返回错误详情");
-        return Err(format!("处理失败  ·  {reason}"));
+        return Err(if error.trim().is_empty() {
+            format!("处理失败  ·  {}  ·  未返回错误详情", output.status)
+        } else {
+            format!("处理失败  ·  {}", error.trim())
+        });
     }
     let data: Value = serde_json::from_slice(&output.stdout).map_err(|_| "无法读取编解码结果")?;
     let device = data["device"]
@@ -124,13 +123,7 @@ fn run_codec(mut cmd: Command) -> Result<String, String> {
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
 fn preview(file: &Path) -> Option<Pixels> {
-    let img = image::open(file).ok()?;
-    let img = if img.width() > 1680 || img.height() > 1080 {
-        img.thumbnail(1680, 1080)
-    } else {
-        img
-    }
-    .into_rgba8();
+    let img = image::open(file).ok()?.into_rgba8();
     Some(Pixels::clone_from_slice(
         img.as_raw(),
         img.width(),
@@ -144,7 +137,9 @@ enum Finished {
 }
 
 fn status(ui: &InkPlane, text: &str, failed: bool) {
-    ui.set_status(text.into());
+    ui.set_details_open(false);
+    ui.set_error_text(if failed { text } else { "" }.into());
+    ui.set_status(text.lines().next().unwrap_or_default().into());
     ui.set_failed(failed);
 }
 
@@ -295,10 +290,7 @@ fn encode_folder(ui: &InkPlane, input: PathBuf, output: PathBuf, ffmpeg: String)
                 Err(error) => {
                     failed += 1;
                     if failed == 1 {
-                        first_error = format!(
-                            "  ·  {}  ·  {error}",
-                            src.file_name().unwrap().to_string_lossy()
-                        );
+                        first_error = format!("\n首个失败文件  ·  {}\n{error}", src.display());
                     }
                 }
             }
@@ -346,13 +338,15 @@ fn decode(ui: &InkPlane, input: &Path, temp: PathBuf) {
             .as_ref()
             .into(),
     );
+    // The full PNG may exceed the image crate's decode limit. Load only the bounded preview.
+    let thumbnail = temp.with_file_name("preview.png");
     let mut cmd = codec(input, &ui.get_ffmpeg());
-    cmd.arg("-y").arg(&temp);
+    cmd.args(["-y", "-thumbnail"]).arg(&thumbnail).arg(&temp);
     process(ui, "正在解码…", move || {
         let stats = run_codec(cmd)?;
         Ok(Finished::Decoded(
             format!("解码完成  ·  {stats}"),
-            preview(&temp),
+            preview(&thumbnail),
         ))
     });
 }

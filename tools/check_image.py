@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -11,11 +12,42 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ipl_image
 import ipl_frame
 import fusion
+import image_io
 from ipl_color import GRIDS, DEPTHS, dtype, from_rgb, shapes, to_rgb
 from ipl_planes import PRESETS
 
 
 class NativeImages(unittest.TestCase):
+    def test_jxl_zero_probe(self):
+        # FFprobe can exit successfully after its frame allocation failed.
+        with TemporaryDirectory() as folder:
+            raw, jxl, restored = [Path(folder)/n for n in ("in.rgba", "原图.jxl", "out.rgba")]
+            np.random.default_rng(12).integers(0, 65536, (39, 67, 4), dtype="<u2").tofile(raw)
+            image_io.write_image(raw, jxl, 67, 39, True)
+            original = image_io._run
+
+            def failed_probe(tool, *args):
+                if Path(tool).name.lower() == "ffprobe.exe":
+                    return b'{"streams":[{"width":0,"height":0,"pix_fmt":"rgb24"}]}'
+                return original(tool, *args)
+
+            with patch.object(image_io, "_run", failed_probe):
+                self.assertEqual(image_io.read_image(jxl, restored), (67, 39))
+            self.assertEqual(restored.read_bytes(), raw.read_bytes())
+
+    def test_separate_thumbnail(self):
+        with TemporaryDirectory() as folder:
+            raw, src, frame, full, thumb = [Path(folder)/name for name in
+                                             ("raster", "input.png", "frame.ipl", "full.png", "preview.png")]
+            pixels = np.random.default_rng(9).integers(0, 65536, (33, 1681, 4), dtype="<u2")
+            pixels.tofile(raw)
+            image_io.write_image(raw, src, 1681, 33, True)
+            ipl_image.main(["-i", str(src), "-mode", "lossless", "-device", "cpu", str(frame)])
+            ipl_image.main(["-i", str(frame), "-thumbnail", str(thumb), str(full)])
+            self.assertEqual(image_io.read_image(thumb, raw), (1680, 33))
+            self.assertEqual(image_io.read_image(full, raw), (1681, 33))
+            self.assertEqual(raw.read_bytes(), pixels.tobytes())
+
     def test_color(self):
         rgb = np.array([[[65535, 0, 0], [65535, 65535, 65535], [0, 0, 0]]], "<u2")
         for space in ("ipt", "yuv"):

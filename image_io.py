@@ -8,6 +8,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from ffmpeg_path import FFmpeg
+from fusion import BUILD
+from large_png import write_png
 
 FFMPEG = FFmpeg()
 
@@ -23,16 +25,46 @@ def _run(tool, *args):
     return proc.stdout
 
 
+def _read_jxl(source, out):
+    helper = BUILD / "ipl-jxl.exe"
+    if not helper.is_file():
+        raise FileNotFoundError("FFmpeg cannot read this JPEG XL frame. Build ipl-jxl.exe with JXL_DIR set")
+    result = subprocess.run([helper, source, out], capture_output=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode:
+        details = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"JPEG XL decode failed ({result.returncode}): {details}")
+    w, h = map(int, result.stdout.split())
+    if out.stat().st_size != 8*w*h:
+        raise ValueError(f"Incomplete JPEG XL raster for {w}x{h}")
+    return w, h
+
+
+def _large_frame(w, h):
+    # FFmpeg checks an aligned RGBA64 frame against signed 32-bit allocation limits.
+    return (8*w + 1024) * (h + 128) >= 0x7fffffff
+
+
 def read_image(source: Path, out: Path) -> tuple[int, int]:
-    probe = _run(Path(FFMPEG).with_name("ffprobe.exe"), "-select_streams", "v", "-show_entries",
-                 "stream=width,height,pix_fmt,alpha_mode", "-of", "json", source)
+    jxl = source.suffix.lower() == ".jxl"
+    try:
+        probe = _run(Path(FFMPEG).with_name("ffprobe.exe"), "-select_streams", "v", "-show_entries",
+                     "stream=width,height,pix_fmt,alpha_mode", "-of", "json", source)
+    except RuntimeError:
+        if jxl:
+            return _read_jxl(source, out)
+        raise
     streams = json.loads(probe).get("streams", [])
-    if not streams:
-        raise ValueError("No image stream found")
+    if not streams or not streams[0].get("width") or not streams[0].get("height"):
+        if jxl:
+            return _read_jxl(source, out)
+        raise ValueError("FFprobe did not return valid image dimensions. Check the file and FFmpeg decoder")
     image = streams[0]
     w, h = image["width"], image["height"]
     if not (1 <= w <= 262144 and 1 <= h <= 262144):
-        raise ValueError("Image dimensions must be in 1..262144")
+        raise ValueError(f"Image dimensions {w}x{h} outside IPL range 1..262144")
+    if jxl and _large_frame(w, h):
+        return _read_jxl(source, out)
     high = re.search(r"(?:9|10|12|14|16|48|64|f32)(?:be|le)$", image["pix_fmt"])
     filters = ["-vf", "unpremultiply=inplace=1"] if image.get("alpha_mode") == "premultiplied" else []
     args = ["-nostdin", "-y", "-noautorotate", "-i", source]
@@ -68,6 +100,8 @@ def write_image(raw: Path, dest: Path, w: int, h: int, alpha: bool):
     if raw.stat().st_size != 8 * w * h:
         raise ValueError("Expected one RGBA64LE frame")
     ext = dest.suffix.lower()
+    if ext == ".png" and _large_frame(w, h):
+        return write_png(raw, dest, w, h, alpha)
     le = "rgba64le" if alpha else "rgb48le"
     options = ["-map", "0:v:0", "-frames:v", "1"]
     mux = ["-f", "image2", "-update", "1"]

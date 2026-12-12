@@ -41,6 +41,7 @@ def options(argv):
                        help="find or verify external ffmpeg.exe and ffprobe.exe")
     p.add_argument("-progressive", action="store_true")
     p.add_argument("-preview", action="store_true")
+    p.add_argument("-thumbnail", type=Path, metavar="FILE.png", help="write a small PNG alongside the decoded image")
     p.add_argument("-f", choices=["rawvideo"], help="native planar input or output")
     p.add_argument("-s", "-video_size", help="raw frame size, e.g. 3840x2160")
     replace = p.add_mutually_exclusive_group()
@@ -59,6 +60,14 @@ def options(argv):
     if not opt.output.parent.is_dir():
         p.error("output directory does not exist")
     opt.encode = opt.output.suffix.lower() == ".ipl"
+    if opt.thumbnail:
+        opt.thumbnail = opt.thumbnail.resolve()
+        if opt.encode or opt.f or opt.thumbnail.suffix.lower() != ".png":
+            p.error("-thumbnail requires image decoding and a PNG thumbnail path")
+        if opt.thumbnail in (opt.source, opt.output) or not opt.thumbnail.parent.is_dir():
+            p.error("thumbnail must have a separate path in an existing directory")
+        if opt.thumbnail.exists() and (not opt.y or opt.thumbnail.samefile(opt.source)):
+            p.error("cannot replace the thumbnail destination")
     if not opt.encode:
         if opt.mode or opt.preset or opt.crf is not None or opt.pix_fmt or opt.depth or opt.colorspace or opt.s or opt.progressive:
             p.error("decode uses the format stored in the IPL file")
@@ -163,6 +172,24 @@ def legacy(session, opt, dest, work):
                 colorspace="rgb" if md["rgb"] else "yuv")
 
 
+def thumbnail(rgba, target, w, h, alpha):
+    # Average one output row at a time. The GUI never has to open the huge PNG.
+    scale = min(1, 1680 / w, 1080 / h)
+    tw, th = max(1, round(w*scale)), max(1, round(h*scale))
+    pixels = np.memmap(rgba, "<u2", "r", shape=(h, w, 4))
+    small = np.empty((th, tw, 4), "<u2")
+    x = np.arange(tw+1, dtype=np.int64) * w // tw
+    for i in range(th):
+        top, bottom = i*h//th, (i+1)*h//th
+        row = pixels[top:bottom].sum(axis=0, dtype=np.uint64)
+        sums = np.add.reduceat(row, x[:-1], axis=0)
+        count = (np.diff(x) * (bottom-top)).astype(np.uint64)[:, None]
+        small[i] = (sums + count//2) // count
+    raw = rgba.with_name("thumbnail.rgba")
+    small.tofile(raw)
+    write_image(raw, target, tw, th, alpha)
+
+
 def process(opt, session, work):
     rgba = work/"frame.rgba64"
     target = work/("output" + opt.output.suffix)
@@ -188,6 +215,11 @@ def process(opt, session, work):
             info = legacy(session, opt, dst, work)
         if not opt.f:
             write_image(rgba, target, info["width"], info["height"], info["alpha"])
+            if opt.thumbnail:
+                thumb = work/"thumbnail.png"
+                thumbnail(rgba, thumb, info["width"], info["height"], info["alpha"])
+                with opt.thumbnail.open("wb" if opt.y else "xb") as out, thumb.open("rb") as src:
+                    shutil.copyfileobj(src, out)
     with TemporaryDirectory(dir=opt.output.parent) as folder:
         if target.drive != opt.output.drive:
             target = Path(shutil.copyfile(target, Path(folder)/"result"))

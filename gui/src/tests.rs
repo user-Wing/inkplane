@@ -1,21 +1,42 @@
 use super::*;
 use slint::platform::{
-    Platform, PointerEventButton, WindowAdapter, WindowEvent,
+    Clipboard, Platform, PointerEventButton, WindowAdapter, WindowEvent,
     software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
 };
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
-struct Headless(Rc<MinimalSoftwareWindow>);
+struct Headless(Rc<MinimalSoftwareWindow>, Rc<RefCell<String>>);
+
+#[test]
+fn keeps_codec_diagnostics() {
+    let mut command = Command::new("cmd.exe");
+    command
+        .args(["/D", "/C"])
+        .raw_arg("(echo header & echo detail) 1>&2 & exit /b 5");
+    let message = run_codec(command).unwrap_err();
+    assert!(
+        message.contains("header") && message.contains("detail"),
+        "{message}"
+    );
+}
+
 impl Platform for Headless {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(self.0.clone())
+    }
+
+    fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
+        if clipboard == Clipboard::DefaultClipboard {
+            self.1.replace(text.into());
+        }
     }
 }
 
 #[test]
 fn encoder_and_decoder_pages() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
+    let clipboard = Rc::new(RefCell::new(String::new()));
+    slint::platform::set_platform(Box::new(Headless(window.clone(), clipboard.clone()))).unwrap();
     let ui = InkPlane::new().unwrap();
     ui.show().unwrap();
     window.set_size(slint::PhysicalSize::new(840, 548));
@@ -86,11 +107,24 @@ fn encoder_and_decoder_pages() {
     let error_path = PathBuf::from("invalid.png");
     file_event(&ui, &super::WindowEvent::DroppedFile(error_path), fake);
     assert!(ui.get_failed());
+    let details =
+        "处理失败  ·  读取图片失败\n[libjxl] Image parameters invalid\nget_buffer() failed";
+    status(&ui, details, true);
+    assert_eq!(ui.get_status(), "处理失败  ·  读取图片失败");
+    click(600., 510.);
+    assert!(ui.get_details_open());
+    assert_eq!(ui.get_error_text(), details);
+    render("error");
+    click(751., 125.);
+    assert_eq!(*clipboard.borrow(), details);
+    click(600., 510.);
+    assert!(!ui.get_details_open());
     let root = tempfile::tempdir().unwrap();
     let folder = root.path().join("测试 图片");
     std::fs::create_dir(&folder).unwrap();
     file_event(&ui, &super::WindowEvent::DroppedFile(folder.clone()), fake);
     assert_eq!(ui.get_page(), 0);
+    assert!(ui.get_error_text().is_empty());
     assert!(ui.get_folder());
     assert_eq!(
         ui.get_output_path(),
