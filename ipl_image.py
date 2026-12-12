@@ -1,0 +1,227 @@
+"""Encode or decode a single image with external FFmpeg and InkPlane."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+import numpy as np
+
+import fusion
+from image_io import FFMPEG, read_image, write_image
+import ipl_frame
+from ipl_color import DEPTHS
+from ipl_info import inspect
+from ipl_planes import PRESETS, core
+
+fusion.FFMPEG = FFMPEG
+
+
+def options(argv):
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument("-i", type=Path, dest="source")
+    p.add_argument("output", type=Path, nargs="?")
+    p.add_argument("-c:v", "-codec:v", choices=["ipl"])
+    p.add_argument("-mode", choices=PRESETS)
+    p.add_argument("-preset", choices=sum(PRESETS.values(), ()))
+    p.add_argument("-crf", type=int, help="1..63, default 36")
+    p.add_argument("-pix_fmt", type=str.lower, help="yuv400/420/422/444 or e.g. yuv444p12le")
+    p.add_argument("-depth", type=int, choices=DEPTHS)
+    p.add_argument("-colorspace", type=str.lower, choices=("ipt", "yuv"))
+    p.add_argument("-device", choices=("auto", *fusion.WORKERS), default="auto")
+    p.add_argument("-devices", action="store_true")
+    p.add_argument("-progressive", action="store_true")
+    p.add_argument("-preview", action="store_true")
+    p.add_argument("-f", choices=["rawvideo"], help="native planar input or output")
+    p.add_argument("-s", "-video_size", help="raw frame size, e.g. 3840x2160")
+    replace = p.add_mutually_exclusive_group()
+    replace.add_argument("-y", action="store_true", help="overwrite an existing destination")
+    replace.add_argument("-n", action="store_true", help="refuse to overwrite (default)")
+    opt = p.parse_args(argv)
+    if opt.devices:
+        return opt
+    if not opt.source or not opt.output or not opt.source.is_file():
+        p.error("expected -i INPUT and OUTPUT")
+    opt.source, opt.output = opt.source.resolve(), opt.output.resolve()
+    if opt.source == opt.output or (opt.output.exists() and opt.output.samefile(opt.source)):
+        p.error("input and output must differ")
+    if opt.output.exists() and not opt.y:
+        p.error("output exists, use -y to replace")
+    if not opt.output.parent.is_dir():
+        p.error("output directory does not exist")
+    opt.encode = opt.output.suffix.lower() == ".ipl"
+    if not opt.encode:
+        if opt.mode or opt.preset or opt.crf is not None or opt.pix_fmt or opt.depth or opt.colorspace or opt.s or opt.progressive:
+            p.error("decode uses the format stored in the IPL file")
+        return opt
+    if opt.preview:
+        p.error("-preview is a decoder option")
+    if opt.s or opt.f:
+        if not (opt.f and opt.s and opt.pix_fmt and re.fullmatch(r"[0-9]+x[0-9]+", opt.s)):
+            p.error("raw input requires -f rawvideo -s WxH -pix_fmt FORMAT")
+        opt.w, opt.h = map(int, opt.s.split("x"))
+        if not 1 <= min(opt.w, opt.h) <= max(opt.w, opt.h) <= 262144:
+            p.error("invalid raw frame dimensions")
+    if opt.preset:
+        family = next(m for m, names in PRESETS.items() if opt.preset in names)
+        if opt.mode and opt.mode != family:
+            p.error("preset does not belong to this mode")
+        opt.mode = family
+    opt.mode = opt.mode or "fusion"
+    opt.preset = opt.preset or PRESETS[opt.mode][0]
+    if opt.mode == "lossless":
+        if opt.crf is not None:
+            p.error("lossless does not use CRF")
+        if not (opt.pix_fmt or opt.depth or opt.colorspace):
+            return opt
+    else:
+        opt.crf = opt.crf if opt.crf is not None else 36
+        if not 1 <= opt.crf <= 63:
+            p.error("CRF must be in 1..63")
+    fmt = opt.pix_fmt or "yuv420"
+    match = re.fullmatch(r"(yuv(?:400|420|422|444)|gray)(p?)(8|10|12|14|16)?(le)?", fmt)
+    if not match:
+        p.error("invalid pixel format")
+    grid, planar, depth, endian = match.groups()
+    depth = int(depth) if depth else 8 if planar or grid == "gray" else None
+    if (endian and not depth) or (opt.depth and depth and opt.depth != depth):
+        p.error("inconsistent pixel format and depth")
+    opt.pix_fmt = "yuv400" if grid == "gray" else grid
+    opt.depth = depth or opt.depth or 10
+    opt.colorspace = opt.colorspace or "ipt"
+    return opt
+
+
+def original_rgb(session, opt, rgba, target, w, h, work):
+    raw, alpha = work/"rgb.raw", work/"alpha.raw"
+    args = ["enc", opt.preset, raw, target, "--width", w, "--height", h, "--bits", 16]
+    with ipl_frame.mapped(rgba, w, h, opt, False, False) as (raster,):
+        raster[..., :3].tofile(raw)
+        opaque = all(np.all(raster[y:y+128, :, 3] == 65535) for y in range(0, h, 128))
+        if not opaque:
+            raster[..., 3].tofile(alpha)
+            args.extend(("--alpha", alpha))
+    if opt.progressive:
+        args.append("--progressive")
+    info = core(session, *args)
+    return dict(width=w, height=h, device=info["device"], alpha=not opaque,
+                preview_bytes=info.get("preview_bytes", 0), colorspace="rgb", depth=16)
+
+
+def native_path(path):
+    # The original C++ command-line tools still use narrow argv on Windows.
+    if os.name != "nt":
+        return True
+    return str(path).encode("mbcs", "replace").decode("mbcs") == str(path)
+
+
+def legacy(session, opt, dest, work):
+    md = inspect(opt.source)
+    prefix = "preview_" if opt.preview else ""
+    w, h = md[prefix+"width"], md[prefix+"height"]
+    if not w or not h:
+        raise ValueError("No preview in this image")
+    raw, alpha = work/"frame.raw", work/"alpha.raw"
+    source = opt.source
+    if not native_path(source):
+        source = work/"input.ipl"
+        shutil.copyfile(opt.source, source)
+    args = ["dec", source, raw]
+    if md["alpha"]:
+        args.extend(("--alpha", alpha))
+    if opt.preview:
+        args.append("--preview")
+    core(session, *args)
+    if opt.f:
+        if md["rgb"]:
+            raise ValueError("Legacy RGB stream has no native planar samples")
+        raw.replace(dest)
+    else:
+        with ipl_frame.mapped(dest, w, h, opt, False, True) as (out,):
+            if md["rgb"]:
+                rgb = np.memmap(raw, "<u2", "r", shape=(h, w, 3))
+                if md["bits"] == 16:
+                    out[..., :3] = rgb
+                else:
+                    out[..., :3] = (rgb << 6) | (rgb >> 4)
+                del rgb
+            else:
+                opt.pix_fmt, opt.depth = "yuv420", 10
+                with ipl_frame.mapped(raw, w, h, opt, True, False) as planes:
+                    ipl_frame.render(planes, out, "yuv420", 10, "yuv")
+            out[..., 3] = np.memmap(alpha, "<u2", "r", shape=(h, w)) if md["alpha"] else 65535
+    return dict(width=w, height=h, depth=md["bits"], alpha=md["alpha"],
+                colorspace="rgb" if md["rgb"] else "yuv")
+
+
+def process(opt, session, work):
+    rgba = work/"frame.rgba64"
+    target = work/("output" + opt.output.suffix)
+    if opt.encode:
+        if opt.f:
+            w, h, src = opt.w, opt.h, opt.source
+        else:
+            w, h = read_image(opt.source, rgba)
+            src = rgba
+        if opt.pix_fmt is None:
+            info = original_rgb(session, opt, src, target, w, h, work)
+        else:
+            info = ipl_frame.encode(src, target, w, h, opt, bool(opt.f), session)
+            info.update(pix_fmt=opt.pix_fmt, depth=opt.depth, colorspace=opt.colorspace)
+        info.update(mode=opt.mode, preset=opt.preset, crf=opt.crf)
+    else:
+        dst = target if opt.f else rgba
+        with opt.source.open("rb") as stream:
+            magic = stream.read(4)
+        if magic == ipl_frame.MAGIC:
+            info = ipl_frame.decode(opt.source, dst, bool(opt.f), opt.preview, session)
+        else:
+            info = legacy(session, opt, dst, work)
+        if not opt.f:
+            write_image(rgba, target, info["width"], info["height"], info["alpha"])
+    with TemporaryDirectory(dir=opt.output.parent) as folder:
+        if target.drive != opt.output.drive:
+            target = Path(shutil.copyfile(target, Path(folder)/"result"))
+        if opt.y:
+            target.replace(opt.output)
+        else:
+            target.rename(opt.output)
+    if session.backend:
+        session.devices.add(session.backend)
+    if session.devices:
+        info["device"] = ",".join(sorted(session.devices))
+    return dict(**info, bytes=opt.output.stat().st_size)
+
+
+def main(argv=None):
+    opt = options(argv)
+    start = perf_counter()
+    session = fusion.Session(None if opt.device == "auto" else opt.device)
+    session.devices = set()
+    try:
+        if opt.devices:
+            session.requested = "d3d12-linalg"
+            try:
+                session.start(None)
+                return dict(linalg=True, devices=list(fusion.WORKERS))
+            except RuntimeError as error:
+                return dict(linalg=False, reason=str(error), devices=list(fusion.WORKERS))
+        parent = opt.output.parent if native_path(opt.output.parent) else None
+        with TemporaryDirectory(prefix="ipl-image-", dir=parent) as temp:
+            result = process(opt, session, Path(temp))
+    finally:
+        session.close()
+    result["seconds"] = round(perf_counter()-start, 4)
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main()))
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        raise SystemExit(str(error)) from error

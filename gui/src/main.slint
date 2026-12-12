@@ -1,0 +1,434 @@
+import { CheckBox, ComboBox, LineEdit, Palette, Slider, SpinBox, Spinner } from "std-widgets.slint";
+
+component Action inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> primary;
+    in property <bool> flat;
+    in property <bool> enabled: true;
+    callback clicked;
+    min-height: 34px;
+    border-radius: 6px;
+    background: primary ? (touch.pressed ? #104fbd : touch.has-hover ? #125bc6 : #156adc)
+        : active ? #ffffff : touch.has-hover && enabled ? #e3eefb : flat ? transparent : #ffffff;
+    border-width: flat && !active && !focus.has-focus ? 0px : 1px;
+    border-color: focus.has-focus ? #3d8af5 : primary ? #156adc : #d4dfed;
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { root.clicked(); } }
+    forward-focus: focus;
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    Text {
+        text: root.label;
+        color: root.primary ? #ffffff : root.active ? #1262c5 : #3c526e;
+        font-size: 14px;
+        font-weight: root.active || root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Card inherits Rectangle {
+    background: #ffffff;
+    border-color: #dfe6ef;
+    border-width: 1px;
+    border-radius: 12px;
+}
+
+component Caption inherits Text {
+    color: #53687f;
+    font-size: 13px;
+    height: 20px;
+    vertical-alignment: center;
+}
+
+component Heading inherits Text {
+    color: #162e50;
+    font-size: 17px;
+    font-weight: 600;
+    height: 26px;
+    vertical-alignment: center;
+}
+
+component DropPanel inherits Rectangle {
+    in property <bool> is-decode;
+    in property <bool> hovering;
+    in property <bool> enabled;
+    callback browse;
+    border-radius: 9px;
+    background: hovering || touch.has-hover ? #e5f1ff : #f2f7fd;
+    border-width: 1px;
+    border-color: hovering || touch.has-hover ? #287edf : #cfdef2;
+    VerticalLayout {
+        alignment: center;
+        spacing: 6px;
+        Image {
+            source: @image-url("open.svg");
+            height: root.is-decode ? 92px : 56px;
+            image-fit: contain;
+        }
+        Text {
+            height: 23px;
+            color: #1c477a;
+            font-weight: 600;
+            font-size: root.is-decode ? 18px : 15px;
+            text: root.is-decode ? "拖入 IPL 文件解码" : "拖入图片或点击选择";
+            horizontal-alignment: center;
+        }
+        Caption {
+            text: root.is-decode ? "也可以点击这里打开文件" : "选择一张静态图片";
+            horizontal-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.browse(); }
+    }
+}
+
+export component InkPlane inherits Window {
+    title: "InkPlane";
+    icon: @image-url("logo.svg");
+    preferred-width: 840px;
+    preferred-height: 548px;
+    min-width: 768px;
+    min-height: 530px;
+    background: #f4f7fb;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 14px;
+    init => { Palette.color-scheme = ColorScheme.light; }
+
+    in-out property <bool> decoding;
+    in property <bool> hovering;
+    in property <bool> busy;
+    in-out property <bool> failed;
+    in-out property <string> status;
+    in property <string> availability: "就绪";
+    in property <string> filename;
+    in property <image> preview;
+    in property <bool> ready;
+    in-out property <string> input-path;
+    in-out property <string> output-path;
+    in-out property <int> mode;
+    in-out property <int> preset;
+    in-out property <int> device;
+    in-out property <int> subsampling: 2;
+    in-out property <int> depth: 1;
+    in-out property <int> color-space;
+    in-out property <int> crf: 36;
+    in-out property <bool> components;
+    private property <bool> rgb: lossless && !components;
+    private property <bool> lossless: mode == 3;
+    private property <bool> cpu-only: lossless && (preset == 1 || preset == 2);
+    callback browse-input;
+    callback browse-output;
+    callback encode;
+    callback browse-ipl;
+    callback save-png;
+
+    VerticalLayout {
+        Rectangle {
+            height: 72px;
+            background: #ffffff;
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 15px;
+                padding-bottom: 15px;
+                spacing: 11px;
+                Image { source: @image-url("logo.svg"); width: 40px; image-fit: contain; }
+                Text {
+                    text: "InkPlane";
+                    color: #142f51;
+                    font-family: "Segoe UI";
+                    font-size: 24px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle {
+                    width: 210px;
+                    border-radius: 9px;
+                    background: #eff3f8;
+                    HorizontalLayout {
+                        padding: 4px;
+                        spacing: 2px;
+                        Action {
+                            label: "图像编码"; active: !root.decoding; flat: true; enabled: !root.busy;
+                            clicked => { if root.decoding { root.decoding = false; root.status = ""; root.failed = false; } }
+                        }
+                        Action {
+                            label: "解码预览"; active: root.decoding; flat: true; enabled: !root.busy;
+                            clicked => { if !root.decoding { root.decoding = true; root.status = ""; root.failed = false; } }
+                        }
+                    }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: #e1e8f0; }
+        }
+        body := Rectangle {
+            vertical-stretch: 1;
+            if !root.decoding: HorizontalLayout {
+                padding: 20px;
+                spacing: 16px;
+                Card {
+                    min-width: 284px; horizontal-stretch: 42;
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 14px;
+                        Heading { text: "图片文件"; }
+                        DropPanel {
+                            vertical-stretch: 1;
+                            hovering: root.hovering;
+                            enabled: !root.busy;
+                            browse => { root.browse-input(); }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Caption { text: "输入图片"; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 35px;
+                                LineEdit {
+                                    text <=> root.input-path;
+                                    enabled: !root.busy;
+                                    placeholder-text: "选择或输入图片路径";
+                                }
+                                Action { label: "浏览"; width: 60px; enabled: !root.busy; clicked => { root.browse-input(); } }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Caption { text: "输出 IPL"; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 35px;
+                                LineEdit {
+                                    text <=> root.output-path;
+                                    enabled: !root.busy;
+                                    placeholder-text: "默认保存到原图目录";
+                                }
+                                Action { label: "浏览"; width: 60px; enabled: !root.busy; clicked => { root.browse-output(); } }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    horizontal-stretch: 58;
+                    VerticalLayout {
+                        padding: 20px;
+                        alignment: space-between;
+                        Heading { text: "编码参数"; }
+                        Rectangle {
+                            height: 42px;
+                            background: #eff3f8;
+                            border-radius: 9px;
+                            HorizontalLayout {
+                                padding: 4px;
+                                spacing: 2px;
+                                for item[index] in ["融合", "传统有损", "神经", "无损"]: Action {
+                                    label: item;
+                                    active: root.mode == index;
+                                    flat: true;
+                                    enabled: !root.busy;
+                                    clicked => {
+                                        if root.mode != index { root.preset = 0; root.mode = index; }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 14px;
+                            height: 60px;
+                            VerticalLayout {
+                                spacing: 6px;
+                                Caption { text: "预设"; }
+                                ComboBox {
+                                    enabled: !root.busy && self.model.length > 1;
+                                    model: root.mode == 0 ? ["P1"] : root.mode == 1 ? ["P1-GS", "P2"]
+                                        : root.mode == 2 ? ["N17"] : ["L1", "L2", "L3", "MMAX"];
+                                    current-index <=> root.preset;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 6px;
+                                Caption { text: "编码设备"; }
+                                if !root.cpu-only: ComboBox {
+                                    enabled: !root.busy;
+                                    model: ["自动选择", "D3D12 LinAlg", "Vulkan", "D3D12", "D3D11", "CPU"];
+                                    current-index <=> root.device;
+                                }
+                                if root.cpu-only: ComboBox { model: ["CPU"]; enabled: false; }
+                            }
+                        }
+                        if root.lossless: VerticalLayout {
+                            height: 74px;
+                            spacing: 6px;
+                            CheckBox {
+                                text: "分量无损";
+                                checked <=> root.components;
+                                enabled: !root.busy;
+                            }
+                            Caption {
+                                text: root.components ? "保留转换后的分量，无法保证原始 RGB 一致" : "原样保留 RGB，不转换色彩或位深";
+                            }
+                        }
+                        if !root.lossless: VerticalLayout {
+                            height: 74px;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                height: 21px;
+                                Caption { text: "质量  CRF"; }
+                                Text {
+                                    text: "数值越小，画质越高";
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    font-size: 12px; color: #71849b;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 16px;
+                                height: 36px;
+                                Slider {
+                                    enabled: !root.lossless && !root.busy;
+                                    minimum: 1; maximum: 63; step: 1;
+                                    value: root.crf;
+                                    changed(v) => { root.crf = round(v); }
+                                }
+                                SpinBox {
+                                    enabled: !root.lossless && !root.busy;
+                                    minimum: 1; maximum: 63; width: 116px;
+                                    value <=> root.crf;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            height: 60px;
+                            VerticalLayout {
+                                spacing: 6px;
+                                Caption { text: "采样格式"; }
+                                ComboBox {
+                                    min-width: 112px;
+                                    enabled: !root.busy && !root.rgb;
+                                    model: ["YUV 4:4:4", "YUV 4:2:2", "YUV 4:2:0", "YUV 4:0:0"];
+                                    current-index <=> root.subsampling;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 6px;
+                                Caption { text: "位深"; }
+                                ComboBox {
+                                    min-width: 90px;
+                                    enabled: !root.busy && !root.rgb;
+                                    model: ["8 bit", "10 bit", "12 bit", "14 bit", "16 bit"];
+                                    current-index <=> root.depth;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 6px;
+                                Caption { text: "色彩空间"; }
+                                ComboBox {
+                                    min-width: 90px;
+                                    enabled: !root.busy && !root.rgb;
+                                    model: ["IPT", "YUV"];
+                                    current-index <=> root.color-space;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.decoding: Rectangle {
+                x: 20px; y: 20px;
+                width: parent.width - 40px; height: parent.height - 40px;
+                Card {
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 14px;
+                        HorizontalLayout {
+                            spacing: 12px; height: 35px;
+                            Heading { text: "解码预览"; }
+                            Caption {
+                                horizontal-stretch: 1;
+                                text: root.filename;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Action {
+                                label: "打开 IPL"; width: 100px;
+                                enabled: !root.busy; clicked => { root.browse-ipl(); }
+                            }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: #f1f4f8;
+                            border-radius: 8px;
+                            if root.ready && !root.hovering: Image {
+                                x: 0px; y: 0px; width: 100%; height: 100%;
+                                source: root.preview; image-fit: contain;
+                            }
+                            if !root.ready || root.hovering: DropPanel {
+                                is-decode: true;
+                                hovering: root.hovering;
+                                enabled: !root.busy;
+                                browse => { root.browse-ipl(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 72px;
+            background: #ffffff;
+            Rectangle { y: 0px; height: 1px; background: #e1e8f0; }
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 15px;
+                padding-bottom: 15px;
+                spacing: 14px;
+                Rectangle {
+                    width: 18px;
+                    if root.busy: Spinner { width: 18px; height: 18px; y: (parent.height - self.height)/2; }
+                    if !root.busy: Rectangle {
+                        x: 3px; y: (parent.height - self.height)/2;
+                        width: 10px; height: 10px; border-radius: 5px;
+                        background: root.failed ? #d74442 : #10a18c;
+                    }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    text: root.status == "" ? (root.decoding ? "等待打开 IPL 文件" : root.availability) : root.status;
+                    color: root.failed ? #b23c37 : #425d77;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    font-size: 13px;
+                }
+                Action {
+                    width: 150px;
+                    primary: true;
+                    label: root.busy ? "处理中…" : root.decoding ? "另存为 PNG" : "开始编码";
+                    enabled: !root.busy && (!root.decoding || root.ready);
+                    clicked => { if root.decoding { root.save-png(); } else { root.encode(); } }
+                }
+            }
+        }
+    }
+}

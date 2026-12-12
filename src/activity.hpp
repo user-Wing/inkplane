@@ -21,7 +21,7 @@ struct Cell {
 static_assert(sizeof(Cell) == 8);
 
 struct SourceStats {
-  int low = 1023, high = 0, noise = 0, line = 0;
+  int low = 65535, high = 0, noise = 0, line = 0;
 };
 
 struct FineLine {

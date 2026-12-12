@@ -1,0 +1,177 @@
+"""Encode a native tile, keeping every component on its own sample grid."""
+import json
+import struct
+import subprocess
+
+import numpy as np
+
+import fusion
+import inkplane
+from crf import quantizer
+from ipl_color import dtype, ipt420, read_planes, shapes, write_planes
+from ipl_info import inspect
+
+PRESETS = {"traditional": ("p1-gs", "p2"), "neural": ("n17",),
+           "fusion": ("p1",), "lossless": ("l1", "l2", "l3", "mmax")}
+
+
+def core(session, *args):
+    if session.requested:
+        args = (*args, "--device", session.requested)
+    return inkplane.main(list(map(str, args)))
+
+
+def check_size(packet, w, h, kind):
+    info = inspect(packet)
+    if (info["width"], info["height"], info["kind"], info["alpha"]) != (w, h, kind, False):
+        raise ValueError("Embedded IPL tile dimensions or layout differ")
+
+
+def ipc(session, work, preset, dims, bits, plane=None, q=None, packet=None):
+    h, w = dims
+    src, dst = work/"plane.raw", work/"plane.ipc"
+    exe = fusion.BUILD / "ipl-plane.exe"
+    if plane is not None:
+        plane.tofile(src)
+        result = subprocess.check_output([exe, "enc", str(w), str(h), str(bits), str(q), preset,
+                                          session.requested or "auto", src, dst])
+        session.devices.add(json.loads(result)["device"])
+        return dst.read_bytes()
+    if len(packet) < 13 or packet[5] != bits or struct.unpack_from("<HH", packet, 9) != (w, h):
+        raise ValueError("IPC1 component layout differs")
+    dst.write_bytes(packet)
+    subprocess.run([exe, "dec", dst, src], check=True, stdout=subprocess.DEVNULL)
+    return np.fromfile(src, dtype(bits)).reshape(h, w)
+
+
+def neural_groups(layout):
+    # Pack equal-height chroma planes side by side if they fit the model canvas.
+    if len(layout) > 1 and layout[1][1]*2 <= fusion.W:
+        return [(0,), (1, 2)]
+    return [(i,) for i in range(len(layout))]
+
+
+def neural_encode(session, work, planes, bits, q):
+    raw, stream = work/"tensor.raw", work/"neural.ipl"
+    for group in neural_groups([p.shape for p in planes]):
+        # Scale each component independently. Feeding P/T into red/blue directly
+        # makes the learned RGB prior suppress low-contrast chroma detail.
+        header, tensors = b"", []
+        for i in group:
+            p = planes[i]
+            lo, hi = int(p.min()), int(p.max())
+            header += struct.pack("<HH", lo, hi)
+            tensors.append((p.astype(np.float32)-lo) * (65535/max(1,hi-lo)))
+        slab = np.concatenate(tensors, axis=1)
+        h, w = slab.shape
+        np.rint(slab).astype("<u2")[..., None].repeat(3, axis=2).tofile(raw)
+        folder = work / f"enc{group[0]}"
+        folder.mkdir()
+        fusion.encode(session, raw, stream, folder, w, h, q, False, True, None)
+        yield header + stream.read_bytes()
+
+
+def neural_decode(session, work, layout, bits, packets):
+    raw, stream = work/"tensor.raw", work/"neural.ipl"
+    planes = []
+    for group in neural_groups(layout):
+        h, width = layout[group[0]]
+        w = width * len(group)
+        blob = next(packets)
+        stream.write_bytes(blob[4*len(group):])
+        check_size(stream, w, h, "neural")
+        folder = work / f"dec{group[0]}"
+        folder.mkdir()
+        if not fusion.decode(session, stream, raw, folder, 1):
+            raise ValueError("Expected a neural tensor")
+        gray = np.fromfile(raw, "<u2").reshape(h, w, 3).mean(axis=2, dtype=np.float32)
+        for j, p in enumerate(np.split(gray, len(group), axis=1)):
+            lo, hi = struct.unpack_from("<HH", blob, j*4)
+            if not lo <= hi < 1 << bits:
+                raise ValueError("Invalid neural component range")
+            planes.append(np.rint(lo + p * ((hi-lo)/65535)).astype(dtype(bits)))
+    return planes
+
+
+def encode_tile(session, work, planes, opts):
+    h, w = planes[0].shape
+    raw, stream = work/"input.raw", work/"tile.ipl"
+    preset, bits = opts.preset, opts.depth
+
+    def traditional(src, dst, name, q):
+        info = core(session, "enc", name, src, dst, "--width", w, "--height", h, "--q", q)
+        session.devices.add(info["device"])
+        return dst.read_bytes()
+
+    if opts.mode == "lossless":
+        # A 16-bit lossless predictor is also an exact carrier for narrower samples.
+        tensor = np.zeros((h, w, 3), "<u2")
+        for i, p in enumerate(planes):
+            tensor[:p.shape[0], :p.shape[1], i] = p
+        tensor.tofile(raw)
+        info = core(session, "enc", preset, raw, stream, "--width", w, "--height", h, "--bits", 16)
+        session.devices.add(info["device"])
+        yield stream.read_bytes()
+        return
+
+    tuned = opts.pix_fmt == "yuv420" and bits == 10
+    q = quantizer(preset, opts.crf, opts.colorspace if tuned else "yuv")
+    if tuned and opts.mode != "neural":
+        with raw.open("wb") as f:
+            write_planes(f, planes)
+        if opts.mode == "traditional":
+            yield traditional(raw, stream, preset, q)
+        else:
+            session.convert = ipt420 if opts.colorspace == "ipt" else fusion.convert
+            fusion.encode(session, raw, stream, work, w, h, q, True, False,
+                          lambda diff: traditional(diff, work/"detail.ink", "p1-gs", 2*q))
+            yield stream.read_bytes()
+        return
+
+    if opts.mode == "traditional":
+        for plane in planes:
+            yield ipc(session, work, preset, plane.shape, bits, plane, q)
+        return
+
+    packets = list(neural_encode(session, work, planes, bits, q if q >= 25 else 100))
+    yield from packets
+    if preset == "p1":
+        # Native-grid residuals are measured against the independently decoded base.
+        base = neural_decode(session, work, [p.shape for p in planes], bits, iter(packets))
+        rq = min(512, 2 * quantizer("p1-gs", opts.crf))
+        for a, b in zip(planes, base):
+            diff = a.astype(np.int32) - b + (1 << (bits-1))
+            diff = diff.clip(0, (1 << bits)-1).astype(dtype(bits))
+            yield ipc(session, work, "p1-gs", diff.shape, bits, diff, rq)
+
+
+def decode_tile(session, work, w, h, opts, packets):
+    layout, bits = shapes(w, h, opts.pix_fmt), opts.depth
+    raw, stream = work/"decoded.raw", work/"tile.ipl"
+    if opts.mode == "lossless":
+        stream.write_bytes(next(packets))
+        check_size(stream, w, h, "lossless")
+        core(session, "dec", stream, raw)
+        tensor = np.fromfile(raw, "<u2").reshape(h, w, 3)
+        if tensor.max() >= 1 << bits:
+            raise ValueError("Invalid lossless component")
+        return [tensor[:rows, :cols, i].astype(dtype(bits)) for i,(rows,cols) in enumerate(layout)]
+    if opts.pix_fmt == "yuv420" and bits == 10 and opts.mode != "neural":
+        stream.write_bytes(next(packets))
+        check_size(stream, w, h, opts.mode)
+        if opts.mode == "fusion":
+            session.convert = ipt420 if opts.colorspace == "ipt" else fusion.convert
+            fusion.decode(session, stream, raw, work, 16)
+        else:
+            core(session, "dec", stream, raw)
+        with raw.open("rb") as f:
+            return read_planes(f, w, h, opts.pix_fmt, bits)
+    if opts.mode == "traditional":
+        return [ipc(session, work, opts.preset, size, bits, packet=next(packets)) for size in layout]
+    planes = neural_decode(session, work, layout, bits, packets)
+    if opts.mode == "fusion":
+        for i, p in enumerate(planes):
+            diff = ipc(session, work, "p1-gs", p.shape, bits, packet=next(packets))
+            rec = p.astype(np.int32) + diff - (1 << (bits-1))
+            planes[i] = rec.clip(0, (1 << bits)-1).astype(dtype(bits))
+    return planes

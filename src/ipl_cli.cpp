@@ -69,7 +69,7 @@ V encode(IplImage image, int preset, const wstring& api) {
   auto train = d11 ? trainMmax11 : trainMmax12;
   auto release = releaseLosslessD3d;
   if (backend == Backend::GPU && !supported)
-    throw runtime_error("Forced GPU requires l1 or mmax and dimensions divisible by 4, 12x12 to 3840x2160");
+    throw runtime_error("Forced GPU requires l1 or mmax, 1x1 through 3840x2160");
 #ifdef IPL_VK_BACKEND
   if (api == L"vulkan") {
     static HMODULE loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);

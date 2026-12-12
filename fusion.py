@@ -4,13 +4,15 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import zlib
 
 WORKERS = {
     "d3d12-linalg": "linalg_codec.exe", "vulkan": "ipl17-vk.exe",
     "d3d12": "ipl17-d12.exe", "d3d11": "ipl17-d11.exe", "cpu": "ipl17-cpu.exe",
 }
-BUILD = Path(__file__).resolve().parent / "build"
+BUILD = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent / "build"
+FFMPEG = "ffmpeg"
 PROFILES = (b"N17L", b"N17B", b"N17F")
 MAGICS = (*PROFILES, b"IPJ1", b"IPJ2", b"IPN1")
 W, H = 3840, 2160
@@ -22,6 +24,7 @@ class Session:
         self.external = external
         self.process = self.backend = self.profile = None
         self.unavailable = set()
+        self.convert = convert
 
     def close(self):
         if self.process:
@@ -94,7 +97,7 @@ def convert(src, dst, w, h, to_rgb=False):
         fmt, out = "rgb48le", "yuv420p10le"
         spec = "out_color_matrix=bt709:out_h_chr_pos=128:out_v_chr_pos=128"
     vf = f"scale={spec}:in_range=full:out_range=full:flags=bicubic+accurate_rnd+full_chroma_int,format={out}"
-    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-xerror", "-y", "-f", "rawvideo",
+    subprocess.run([FFMPEG, "-nostdin", "-loglevel", "error", "-xerror", "-y", "-f", "rawvideo",
                     "-video_size", f"{w}x{h}", "-pixel_format", fmt, "-color_range", "pc", "-i", src,
                     "-vf", vf, "-frames:v", "1", "-threads:v", "1", "-pix_fmt", "+" + out,
                     "-f", "rawvideo", dst], check=True)
@@ -121,7 +124,7 @@ def raster(src, dst, w, h, pad):
 def blend(a, b, dst, w, h, add):
     raw = ["-f", "rawvideo", "-video_size", f"{w}x{h}", "-pixel_format", "yuv420p10le", "-i"]
     expr = "A+B-512" if add else "A-B+512"
-    subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", *raw, a, *raw, b, "-filter_complex",
+    subprocess.run([FFMPEG, "-nostdin", "-y", "-v", "error", *raw, a, *raw, b, "-filter_complex",
                     f"blend=all_expr='clip({expr},0,1023)'", "-frames:v", "1", "-pix_fmt",
                     "+yuv420p10le", "-f", "rawvideo", dst], check=True)
 
@@ -167,7 +170,7 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual):
     ref, packed = source, work / "input.rgb16"
     if not rgb:
         source = work / "source.rgb16"
-        convert(ref, source, w, h, True)
+        session.convert(ref, source, w, h, True)
     if (w, h) == (W, H) and source.suffix == ".rgb16":
         packed = source
     else:
@@ -183,9 +186,9 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual):
     rec = reconstruct(session, base, work, w, h)
     if rgb:
         ref = work / "source.yuv"
-        convert(source, ref, w, h)
+        session.convert(source, ref, w, h)
     yuv, side = work / "neural.yuv", work / "joint.bin"
-    convert(rec, yuv, w, h)
+    session.convert(rec, yuv, w, h)
     subprocess.run([BUILD / "ink-d3d.exe", "fit-joint", str(w), str(h), ref, yuv, side], check=True)
     residual = b""
     if q < 25:
@@ -205,7 +208,7 @@ def decode(session, packet, output, work, workers):
         rec.replace(output)
         return True
     yuv, params = work / "neural.yuv", work / "joint.bin"
-    convert(rec, yuv, w, h)
+    session.convert(rec, yuv, w, h)
     params.write_bytes(side)
     filtered = work / "filtered.yuv" if residual else output
     subprocess.run([BUILD / "ink-d3d.exe", "apply-joint", str(w), str(h), yuv, params, filtered], check=True)

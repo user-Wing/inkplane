@@ -457,7 +457,7 @@ vector<Job> grid(int w, int h, int bits, int preset) {
 enum class Backend { Auto, CPU, GPU };
 
 bool supportsGpu(int w, int h, int bits, int preset) {
-  return (preset == 1 || preset == 4) && bits == 16 && w % 4 == 0 && h % 4 == 0 && w >= 12 && h >= 12 && w <= 3840 && h <= 2160;
+  return (preset == 1 || preset == 4) && bits == 16 && w > 0 && h > 0 && w <= 3840 && h <= 2160;
 }
 
 V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backend backend,
@@ -487,8 +487,27 @@ V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backen
           0, 128);
     };
     try {
-      encodeGpu(raw.data(), w, h, neural ? 0 : w / jobs[0].rect.w, neural ? 0 : h / jobs[0].rect.h,
-                solve, gpuSymbols);
+      // The shader lifts pixel pairs. Match Block::pixels at each rectangle
+      // edge without changing the image grid, checksum or stored dimensions.
+      int nx = w / jobs.front().rect.w, ny = h / jobs.front().rect.h;
+      const bool emit = !neural && w % nx == 0 && h % ny == 0;
+      if (!emit) nx = ny = 1;  // Unequal rectangles use GPU fitting only.
+      const int tw = w / nx, th = h / ny;
+      const int pw = tw + (tw & 1), ph = th + (th & 1);
+      V upload;
+      if (pw != tw || ph != th) {
+        upload.resize(size_t(pw) * ph * nx * ny * 6);
+        for (int y = 0; y < ph * ny; ++y) {
+          const int sy = (y / ph) * th + min(y % ph, th - 1);
+          for (int x = 0; x < nx; ++x) {
+            auto* dst = upload.data() + 6 * (y * pw * nx + x * pw);
+            memcpy(dst, raw.data() + 6 * (sy * w + x * tw), 6 * tw);
+            if (pw != tw) memcpy(dst + 6 * tw, dst + 6 * (tw - 1), 6);
+          }
+        }
+      }
+      encodeGpu(upload.empty() ? raw.data() : upload.data(), pw * nx, ph * ny,
+                emit ? nx : 0, emit ? ny : 0, solve, gpuSymbols);
     } catch (const runtime_error& e) {
       if (backend == Backend::GPU) throw;
       cerr << "GPU unavailable, using CPU: " << e.what() << '\n';
@@ -496,7 +515,8 @@ V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backen
       gpuSymbols.clear();
     }
     if (!neural && release) cleanup = async(launch::async, release);
-    if (!filters.empty()) {
+    // Block::bank omits the filter table when the half-grid has no interior.
+    if (!filters.empty() && w > 8 && h > 8) {
       for (int id = 0; id < 128; ++id)
         for (int c = 0; c < 3; ++c)
           for (int j = 0; j < int(ilb::taps[id / 32]) + c; ++j) putLE(table, filters[id][c][j], 2);
@@ -690,7 +710,7 @@ V packBlocks(V raw, int w, int h, int bits, int preset, Backend backend = Backen
   auto jobs = grid(w, h, bits, preset);
   ck(raw.size() == size_t(w) * h * 6);
   if (backend == Backend::GPU && !supportsGpu(w, h, bits, preset))
-    throw runtime_error("GPU fitting requires RGB16, multiples of four, 12x12 through 3840x2160");
+    throw runtime_error("GPU fitting requires RGB16 L1 or mmax, 1x1 through 3840x2160");
   V indexed;
   if ((preset == 1 || preset == 4) && bits == 16) {
     indexed = palette::pack(raw, w, h, bits);

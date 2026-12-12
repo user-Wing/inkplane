@@ -15,7 +15,7 @@ from time import perf_counter
 import fusion
 import progressive
 
-ENCODER = Path(__file__).resolve().parent / "build" / "ink-d3d.exe"
+ENCODER = fusion.BUILD / "ink-d3d.exe"
 VULKAN = ENCODER.with_name("ink-vk.exe" if os.name == "nt" else "ink-vk")
 COMMON = {
     "INK_LINE_Y": "-16", "INK_LINE_U": "-16", "INK_LINE_V": "-16",
@@ -124,9 +124,9 @@ def encode_native(args, clean, source, work, result):
     mode = LOSSLESS_PRESETS.get(args.preset)
     w, h = args.width, args.height
     devices = [args.device] if args.device else list(fusion.WORKERS)
-    if mode and (mode in ("l2", "l3") or args.bits != 16 or min(w, h) < 12 or w % 4 or h % 4):
+    if mode and (mode in ("l2", "l3") or args.bits != 16):
         if args.device not in (None, "cpu"):
-            raise ValueError("GPU fitting needs RGB16 and multiples of 4 starting at 12x12")
+            raise ValueError("GPU fitting needs RGB16 L1 or mmax")
         devices = ["cpu"]
     for device in devices:
         backend = "d3d12" if device == "d3d12-linalg" else device
@@ -159,20 +159,19 @@ def magic(path):
         return f.read(4)
 
 
-def aligned(w, h):
+def legacy_aligned(w, h):
+    # Older IPG2 streams padded RGB16 GPU tiles in the payload itself.
     return max(12, (w + 3) & ~3), max(12, (h + 3) & ~3)
 
 
-def resize_border(path, w, h, width, height, stride):
-    # Only RGB/A lossless GPU tiles require alignment. IPG2 keeps their visible extent.
+def crop_legacy_tile(path, w, h, width, height, stride):
     data = path.read_bytes()
     if len(data) != w * h * stride:
         raise ValueError("Invalid tile length")
     with path.open("wb") as f:
         for y in range(height):
-            pos = min(y, h - 1) * w * stride
-            row = data[pos:pos + min(w, width) * stride]
-            f.write(row + row[-stride:] * max(0, width - w))
+            pos = y * w * stride
+            f.write(data[pos:pos + width * stride])
 
 
 def decode_tile(args, session, clean, packet, result, alpha, work):
@@ -218,11 +217,11 @@ def execute(args, clean, source, alpha, result, work, session):
                 with tile.open("rb") as f:
                     tag, tw, th = struct.unpack("<4sHH", f.read(8))
                 if tag[:2] == b"IL" and (tw, th) != (w, h):
-                    if (tw, th) != aligned(w, h):
+                    if (tw, th) != legacy_aligned(w, h):
                         raise ValueError("Invalid padded tile dimensions")
-                    resize_border(raw, tw, th, w, h, 6)
+                    crop_legacy_tile(raw, tw, th, w, h, 6)
                     if mask:
-                        resize_border(mask, tw, th, w, h, 2)
+                        crop_legacy_tile(mask, tw, th, w, h, 2)
             return progressive.decode(source, result, alpha, args.preview, read)
         if args.preview:
             raise ValueError("Packet has no progressive preview")
@@ -230,7 +229,6 @@ def execute(args, clean, source, alpha, result, work, session):
         return {}
 
     devices = set()
-    pad = args.preset in ("l1", "lossless", "mmax") and args.bits == 16 and args.device != "cpu"
 
     def write(raw, mask, tile, w, h):
         folder = tile.parent
@@ -246,12 +244,6 @@ def execute(args, clean, source, alpha, result, work, session):
             fusion.encode(session, raw, color, folder, w, h, args.q, args.preset == "p1", args.rgb, residual)
         else:
             opts = argparse.Namespace(**vars(args))
-            if pad and aligned(w, h) != (w, h):
-                tw, th = aligned(w, h)
-                resize_border(raw, w, h, tw, th, 6)
-                if mask:
-                    resize_border(mask, w, h, tw, th, 2)
-                w, h = tw, th
             opts.width, opts.height = w, h
             color, device = encode_native(opts, clean, raw, folder, color)
             devices.add(device)
@@ -262,7 +254,7 @@ def execute(args, clean, source, alpha, result, work, session):
 
     meta = {}
     w, h = args.width, args.height
-    if args.progressive or w > progressive.TW or h > progressive.TH or (pad and aligned(w, h) != (w, h)):
+    if args.progressive or w > progressive.TW or h > progressive.TH:
         meta = progressive.encode(source, alpha, result, w, h, args.rgb, args.progressive, write,
                                   output_rgb=args.rgb and args.preset != "p1")
     else:
@@ -272,7 +264,7 @@ def execute(args, clean, source, alpha, result, work, session):
     return meta
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     enc = commands.add_parser("enc")
@@ -300,7 +292,7 @@ def main():
         if cmd in (enc, pack):
             cmd.add_argument("--width", type=int, default=3840)
             cmd.add_argument("--height", type=int, default=2160)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     n17 = getattr(args, "n17_codec", None)
     if n17 and (not n17.is_file() or args.device):
         parser.error("--n17-codec must exist and cannot be combined with --device")
@@ -389,11 +381,11 @@ def main():
         meta["device"] = session.backend
     with output.open("rb") as packet:
         sha = hashlib.file_digest(packet, "sha256").hexdigest()
-    print(json.dumps(dict(seconds=seconds, bytes=output.stat().st_size, sha=sha, **meta)))
+    return dict(seconds=seconds, bytes=output.stat().st_size, sha=sha, **meta)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        print(json.dumps(main()))
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from error

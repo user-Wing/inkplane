@@ -47,7 +47,7 @@ void Activity::unpack(const void* readback, uint8_t* native) {
 static Cell analyzeCell(const uint8_t* src, int w, int h, int x, int y) {
   alignas(32) float pixels[8][8];
   __m256 sum = _mm256_setzero_ps(), top = sum;
-  __m256 low = _mm256_set1_ps(1023.f), high = sum;
+  __m256 low = _mm256_set1_ps(65535.f), high = sum;
   for (int j = 0; j < 8; ++j) {
     const auto* row = src + 2 * (size_t(std::min(y + j, h - 1)) * w + x);
     uint16_t edge[8];
