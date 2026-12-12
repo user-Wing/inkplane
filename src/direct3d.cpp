@@ -5,13 +5,20 @@
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <algorithm>
+#include <array>
+#include <string>
+#include <vector>
+#ifndef IPL_MINI
 #include "activity.hpp"
 #include "activity_shader.h"
 #include "fine_shader.h"
 #include "viewport_shader.h"
 #include "viewport.hpp"
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -34,6 +41,14 @@ struct DeviceSession {
   ComPtr<ID3D12Resource> colored, horizontal, resized;
   UINT64 serial = 0, frequency = 0;
   void* mappedUpload = nullptr;
+  struct {
+    bool matrix = false;
+    std::vector<float> dense;
+    ComPtr<ID3D12PipelineState> lift, classify, gather, reweight, gram, reduce, emit, avg, activity, tokens;
+    struct {
+      ComPtr<ID3D12Resource> upload, staging, planes, result, partial, models, moments, weights, samples[4];
+    } buffers;
+  } lossless;
 };
 
 static void check(HRESULT hr, const char* where) {
@@ -44,6 +59,7 @@ static void check(HRESULT hr, const char* where) {
   }
 }
 
+#ifndef IPL_MINI
 static void run11(DeviceSession& session, const uint8_t* src, size_t bytes,
                   Activity& out, uint8_t* native, FrontTimes& times, FrameClock::time_point start) {
   auto* d = session.d11.Get();
@@ -139,7 +155,10 @@ static void run11(DeviceSession& session, const uint8_t* src, size_t bytes,
   ctx->ClearState();
 }
 
-static void prepare12(DeviceSession& session) {
+#endif
+
+static void prepareQueue12(DeviceSession& session) {
+  if (session.fence) return;
   auto* d = session.d12.Get();
   D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
   check(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&session.queue)), "CreateCommandQueue");
@@ -156,6 +175,16 @@ static void prepare12(DeviceSession& session) {
   ComPtr<ID3DBlob> blob;
   check(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr), "SerializeRootSignature");
   check(d->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&session.root)), "CreateRootSignature");
+  check(d->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&session.allocator)), "CreateCommandAllocator");
+  check(d->CreateCommandList(0, qd.Type, session.allocator.Get(), nullptr, IID_PPV_ARGS(&session.list)), "CreateCommandList");
+  check(session.list->Close(), "Close new command list");
+  check(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&session.fence)), "CreateFence");
+}
+
+#ifndef IPL_MINI
+static void prepare12(DeviceSession& session) {
+  prepareQueue12(session);
+  auto* d = session.d12.Get();
   D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
   pd.pRootSignature = session.root.Get(); pd.CS = {activityShader, sizeof(activityShader)};
   check(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&session.pipeline)), "CreateComputePipelineState");
@@ -163,12 +192,8 @@ static void prepare12(DeviceSession& session) {
   check(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&session.finePipeline)), "Create fine pipeline");
   pd.CS = {viewportShader, sizeof(viewportShader)};
   check(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&session.viewportPipeline)), "Create viewport pipeline");
-  check(d->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&session.allocator)), "CreateCommandAllocator");
-  check(d->CreateCommandList(0, qd.Type, session.allocator.Get(), nullptr, IID_PPV_ARGS(&session.list)), "CreateCommandList");
-  check(session.list->Close(), "Close new command list");
   D3D12_QUERY_HEAP_DESC hd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,8,0};
   check(d->CreateQueryHeap(&hd, IID_PPV_ARGS(&session.ticks)), "CreateQueryHeap");
-  check(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&session.fence)), "CreateFence");
   check(session.queue->GetTimestampFrequency(&session.frequency), "GetTimestampFrequency");
 }
 
@@ -343,7 +368,13 @@ static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Acti
   times.copyOut = elapsed(3);
 }
 
-static DeviceSession openDevice(const std::string& backend) {
+#endif
+
+static DeviceSession openDevice(const std::string& backend, bool lossless = false) {
+  wchar_t filter[128]{};
+  const DWORD length = lossless ? GetEnvironmentVariableW(L"INK_GPU_ADAPTER", filter, 128) : 0;
+  if (length >= 128) throw std::invalid_argument("INK_GPU_ADAPTER name too long");
+  bool matched = false;
   ComPtr<IDXGIFactory1> factory;
   check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
   ComPtr<IDXGIFactory6> preferred;
@@ -356,6 +387,9 @@ static DeviceSession openDevice(const std::string& backend) {
     check(hr, "EnumAdapters1");
     DXGI_ADAPTER_DESC1 desc{}; check(adapter->GetDesc1(&desc), "GetDesc1");
     if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+    if (length && FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | NORM_IGNORECASE, desc.Description, -1,
+                                  filter, -1, nullptr, nullptr, nullptr, 0) < 0) continue;
+    matched = true;
     char name[512]{};
     WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr);
     DeviceSession s; s.name = name;
@@ -368,12 +402,14 @@ static DeviceSession openDevice(const std::string& backend) {
     }
     return s;
   }
+  if (length && !matched) throw std::invalid_argument("No hardware adapter matches INK_GPU_ADAPTER");
   throw std::runtime_error("No hardware adapter supports " + backend);
 }
 
+static std::mutex queueLock;
+#ifndef IPL_MINI
 static thread_local DeviceSession d11;
 static DeviceSession d12;
-static std::mutex queueLock;
 static unsigned warmClients=0;
 static DeviceSession& deviceFor(const std::string& backend) {
   auto& session = backend == "d3d11" ? d11 : d12;
@@ -417,3 +453,9 @@ FrontTimes analyzeD3d(const std::string& backend, const uint8_t* source, size_t 
   }
   return times;
 }
+
+#endif
+
+#include "lossless_d3d12.inc"
+#include "lossless_d3d11.inc"
+#include "mmax_d3d.inc"

@@ -1,0 +1,40 @@
+InkPlane 无损单帧编解码器 · Windows x64
+
+把一张或多张图片拖到 ipl.exe 上，即可在原目录得到同名 .ipl 文件。
+默认用 l1 自动选设备。已有文件会跳过并返回错误，源图保持原样。
+遇到同名图片或需要查看报错时，请在解压目录打开 PowerShell 并显式指定输出。
+
+  .\ipl.exe "原图.png" "保存.ipl"
+  .\ipl.exe -p mmax "原图.jxl" "极限.ipl"
+  .\ipl.exe -d "保存.ipl" "还原.png"
+  .\ipl.exe -d "极限.ipl"
+
+不指定解码输出名时会生成同目录的「极限.decoded.png」。
+解码始终写 16 位 RGB 或 RGBA PNG。输入 8 位样本 v 对应 16 位的 257 × v。
+支持保留全透明像素下的颜色和 16 位直通 Alpha，透明度不会与底色混合。
+无损范围是解码后的像素值。原文件元数据、ICC、压缩方式和文件字节不随图保存。
+有损来源只能保留读取时的像素。有透明度的新码流需要支持 ILA1 的新版解码器。
+
+选档与硬件
+
+  l1     默认，优先压缩。
+  l2     兼顾速度和体积，CPU 编码。
+  l3     快速，CPU 编码。
+  mmax   极慢的逐图神经预测，无需另下载模型。最终大小取决于图像内容。
+
+需支持 AVX2 的 x64 CPU，神经路径还需 FMA 和 F16C。
+运行 .\ipl.exe --help 可查看此版本包含的后端。解码只使用 CPU。
+l1 和 mmax 可加 --backend cpu、d3d12、d3d11 或构建时启用的 vulkan、linalg。
+例如 .\ipl.exe -p l1 --backend vulkan --adapter 4070 "原图.png" "另存.ipl"
+强制 GPU 要求宽高均为 4 的倍数，范围 12×12 至 3840×2160。其他尺寸请用默认设置。
+Vulkan 需要显卡驱动提供运行库。LinAlg 版请保留随包的 agility 子目录。
+
+输入范围
+
+支持静态 PNG、整数 JXL、常见 BMP 和 TIFF。装有系统 WebP 解码器时可读取简单 VP8L。
+动画、多页、预乘透明、浮点和部分特殊像素格式会被拒绝。最大 5000 万像素，每边不超过 65535。
+单帧像素校验可对照原图和还原图的直通 RGB 或 RGBA 16 位小端像素 SHA-256。
+
+源码与完整工具说明
+https://github.com/user-Wing/inkplane/tree/lossless
+https://github.com/user-Wing/inkplane/blob/lossless/docs/lossless.zh.md
