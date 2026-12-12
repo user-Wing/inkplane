@@ -1,5 +1,6 @@
 #include "image_front.h"
 #include "lossless_gpu.hpp"
+#include "mmax_gpu.hpp"
 #include <zlib.h>
 #include <atomic>
 #include <future>
@@ -541,19 +542,33 @@ void retunePost(char** a) {
 #include "lossless.inc"
 #include "lossless_blocks.inc"
 
+#include "frame_alpha.inc"
+
+V decodeSingle(V stream, int workers, InkLayout& layout, V& icc) {
+  int w = 0, h = 0;
+  V alpha = frameAlpha::split(stream, w, h);
+  if (lossless::blockMagic(stream) || lossless::matches(stream)) {
+    V rgb = lossless::blockMagic(stream) ? lossless::unpackBlocks(stream, workers) : lossless::decode(stream);
+    layout = {int(getLE(stream, 4, 2)), int(getLE(stream, 6, 2)), "rgb48le", 2, 2, 2, 0, 0};
+    if (alpha.empty()) return rgb;
+    strcpy_s(layout.format, "rgba64le");
+    return frameAlpha::interleave(rgb, alpha);
+  }
+  if (frameAlpha::is(stream, "N17L") || frameAlpha::is(stream, "N17B"))
+    throw runtime_error("Use alpha-split and the matching N17 decoder");
+  V pixels = decodeFrame(stream, workers, layout, icc);
+  if (!alpha.empty()) {
+    ck(w == layout.w && h == layout.h);
+    append(pixels, alpha);
+    strcpy_s(layout.format, "yuv420p10le+a16le");
+  }
+  return pixels;
+}
+
 void decode(char** arg) {
-  const V stream = lossless::readFile(arg[1]);
-  if (stream.size() >= 4 && memcmp(stream.data(), "ILB1", 4) == 0) {
-    saveFile(arg[2], lossless::unpackBlocks(stream, stoi(arg[0])));
-    return;
-  }
-  if (lossless::matches(stream)) {
-    saveFile(arg[2], lossless::decode(stream));
-    return;
-  }
   InkLayout layout{};
   V icc;
-  saveFile(arg[2],decodeFrame(stream,stoi(arg[0]),layout,icc));
+  saveFile(arg[2], decodeSingle(lossless::readFile(arg[1]), stoi(arg[0]), layout, icc));
 }
 
 static void batchFine(const std::string& mode, const char* manifest, bool rgb) {
@@ -589,6 +604,7 @@ static void batchFine(const std::string& mode, const char* manifest, bool rgb) {
 
 int main(int argc, char** argv) {
   try {
+    if (frameAlpha::command(argc, argv, saveFile)) return 0;
     const string command = argc > 1 ? argv[1] : "";
     if (argc == 3 && command == "speed-microbench") speedMicrobench(argv[2]);
     else if (argc == 11 && (command == "enc" || command == "enc-fine")) encode(argv + 2, command == "enc-fine");
@@ -620,14 +636,15 @@ int main(int argc, char** argv) {
     else if (argc == 8 && command == "enc-lossless") {
       const auto modeName = string(argv[5]);
       const auto mode = find(lossless::modes.begin(), lossless::modes.end(), modeName);
-      const bool d11 = modeName == "l1-d3d11";
-      const auto backend = d11 || modeName == "l1-d3d12" ? lossless::Backend::GPU :
+      const bool neural = modeName == "mmax" || modeName == "mmax-d3d12" || modeName == "mmax-d3d11";
+      const bool d11 = modeName == "l1-d3d11" || modeName == "mmax-d3d11";
+      const auto backend = d11 || modeName == "l1-d3d12" || modeName == "mmax-d3d12" ? lossless::Backend::GPU :
                            modeName == "l1-cpu" ? lossless::Backend::CPU : lossless::Backend::Auto;
-      const bool blocks = backend != lossless::Backend::Auto || modeName == "l1" || modeName == "l2" || modeName == "l3";
+      const bool blocks = neural || backend != lossless::Backend::Auto || modeName == "l1" || modeName == "l2" || modeName == "l3";
       ck(blocks || modeName == "best" || mode != lossless::modes.end());
       const int w = stoi(argv[2]), h = stoi(argv[3]), bits = stoi(argv[4]);
       if (blocks) {
-        const int preset = modeName[1] - '0';
+        const int preset = neural ? 4 : modeName[1] - '0';
         const bool gpu = lossless::supportsGpu(w, h, bits, preset) &&
                          (backend == lossless::Backend::GPU || (backend == lossless::Backend::Auto && w * h >= 1000000));
         auto encodeGpu = d11 ? losslessD3d11 : backend == lossless::Backend::Auto ? losslessAutoD3d : losslessGpu;
@@ -646,7 +663,10 @@ int main(int argc, char** argv) {
         } else {
           raw = lossless::readFile(argv[6]);
         }
-        saveFile(argv[7], lossless::packBlocks(move(raw), w, h, bits, preset, backend, releaseLosslessD3d, encodeGpu));
+        const auto train = backend == lossless::Backend::Auto ? trainMmaxAuto :
+                           d11 ? trainMmax11 : trainMmax12;
+        saveFile(argv[7], lossless::packBlocks(move(raw), w, h, bits, preset, backend, releaseLosslessD3d, encodeGpu,
+                                               neural ? train : nullptr));
         return 0;
       }
       const auto raw = loadFile(argv[6]);
@@ -662,7 +682,7 @@ int main(int argc, char** argv) {
       InkLayout layout{}; V icc;
       saveFile(argv[4],decodeFrame(loadFile(argv[3]),stoi(argv[2]),layout,icc,argv[5]));
     }
-    else throw runtime_error("enc|enc-fine[-d3d11|-d3d12]|enc-rgbx[-d3d11|-d3d12] W H Q workers grid speed input.yuv stream.ic3s recon.yuv | dec workers stream output | enc-lossless W H bits l1|l1-cpu|l1-d3d11|l1-d3d12|l2|l3|best|rgb|global|rct|tile|cfl|linear|context|directional|phase|lifting|lattice input.rgb stream.ipl | batch-lossless-d3d11|batch-lossless-d3d12 W H | batch-fine|batch-rgbx cpu|d3d11|d3d12 manifest|- | split-rgbx W H input.rgbx output.yuv");
+    else throw runtime_error("enc|enc-fine[-d3d11|-d3d12]|enc-rgbx[-d3d11|-d3d12] W H Q workers grid speed input.yuv stream.ic3s recon.yuv | dec workers stream output | enc-lossless W H bits mmax|mmax-d3d12|mmax-d3d11|l1|l1-cpu|l1-d3d11|l1-d3d12|l2|l3|best|rgb|global|rct|tile|cfl|linear|context|directional|phase|lifting|lattice input.rgb stream.ipl | batch-lossless-d3d11|batch-lossless-d3d12 W H | batch-fine|batch-rgbx cpu|d3d11|d3d12 manifest|- | split-rgbx W H input.rgbx output.yuv");
     return 0;
   } catch (const exception& error) {
     cerr << error.what() << '\n';

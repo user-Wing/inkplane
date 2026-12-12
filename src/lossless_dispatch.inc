@@ -67,27 +67,30 @@
 
     solve(static_cast<const float*>(read), coef.data());
   }
-  constants[6] = nx;
-  constants[7] = ny;
-  memcpy(mapped, coef.data(), modelBytes);
-  begin();
-  copyModels(0);
-  transition(models, copied, srv);
-  for (uint32_t b = 0; b < 4; b++) {
-    constants[2] = b;
-    dispatch(cache.emit, planes, models, result, (N + 127) / 128);
-  }
-  transition(result, uav, srv);
-  transition(planes, srv, uav);
-  dispatch(cache.avg, result, result, planes, 12 * nx * ny);
-  transition(planes, uav, srv);
-  // The two largest feature buffers are free after fitting.
-  auto& act = samples[2];
-  auto& symbols = samples[3];
-  dispatch(cache.activity, result, planes, act, (3 * N + 255) / 256);
-  transition(act, uav, srv);
-  dispatch(cache.tokens, result, act, symbols, (3 * N + 127) / 128);
-  submit(symbols, N * 48);
+  // A zero grid requests the fitted models only. Leave unmapping to the backend.
+  if (nx && ny) {
+    constants[6] = nx;
+    constants[7] = ny;
+    memcpy(mapped, coef.data(), modelBytes);
+    begin();
+    copyModels(0);
+    transition(models, copied, srv);
+    for (uint32_t b = 0; b < 4; b++) {
+      constants[2] = b;
+      dispatch(cache.emit, planes, models, result, (N + 127) / 128);
+    }
+    transition(result, uav, srv);
+    transition(planes, srv, uav);
+    dispatch(cache.avg, result, result, planes, 12 * nx * ny);
+    transition(planes, uav, srv);
+    // The two largest feature buffers are free after fitting.
+    auto& act = samples[2];
+    auto& symbols = samples[3];
+    dispatch(cache.activity, result, planes, act, (3 * N + 255) / 256);
+    transition(act, uav, srv);
+    dispatch(cache.tokens, result, act, symbols, (3 * N + 127) / 128);
+    submit(symbols, N * 48);
 
-  outSymbols.resize(N * 12);
-  memcpy(outSymbols.data(), read, N * 48);
+    const auto* firstSymbol = static_cast<const uint32_t*>(read);
+    outSymbols.assign(firstSymbol, firstSymbol + N * 12);
+  }

@@ -1,4 +1,4 @@
-// ILB1 RGB16. All pitches/counts below are in half-resolution samples.
+// ILB1 and ILB2 RGB16. All pitches/counts below are in half-resolution samples.
 // Fitting is approximate; emission always uses the quantized integer coefficients.
 #ifdef DIRECT_UPLOAD_11
 Buffer<uint> streamIn : register(t2);
@@ -10,6 +10,7 @@ cbuffer Params : register(b0) {
   uint W, H, band, cap, iteration, chunks, rows, stride;
 };
 // During emission rows and stride carry the ILB1 region grid.
+#include "lossless_context.h"
 int mag(uint a) {
   uint v=a+8;
   int b=firstbithigh(v);
@@ -152,7 +153,7 @@ void emit(uint i:SV_DispatchThreadID) {
       int l=x?px(max(p,1u)-1):0, t=y?px(max(p,W)-W):l, tl=x&&y?px(max(p,W+1)-W-1):0;
       pred=clamp(l+t-tl,min(l,t),max(l,t));
     }
-    uint context=inner?2*mag(abs(correction[c]))+mag(grad):0;
+    uint context=inner?(mag(abs(correction[c])) | (mag(grad)<<8)):0;
     dst.Store(4*(3*(band*W*H+i)+c), (context<<16)|((px(p)-pred)&65535));
   }
 }
@@ -258,26 +259,31 @@ void tokens(uint i:SV_DispatchThreadID) {
     uint info=src.Load(4*j),avg=aux.Load(4*j)&65535;
     int e=wrap(asint(info));
     uint green=abs(wrap(asint(src.Load(4*(j-c)))));
-    int ctx;
+    int ctx,legacy;
     if(x>=2&&x<w-2&&y>=2&&y<h-2) {
       int guide=0;
       if(b) {
         uint a=max(j,planeSize)-planeSize;
         guide=mag((4*activityAt(a)+activityAt(a+3)+activityAt(max(j,3u)-3)+activityAt(a+3*W)+activityAt(max(j,3*W)-3*W))/8);
       }
-      uint last=(aux.Load(4*(max(j,3u)-3))&65535)+abs(wrap(asint(src.Load(4*(max(j,3u)-3)))));
-      int v=(b?6:10)*mag(avg)+(b?5*guide:0)+2*mag(c?green:last/2)+(info>>16);
-      ctx=clamp(((v+32)>>6)-8,0,15);
+      uint red=abs(wrap(asint(src.Load(4*(j-c+1)))));
+      uint greenAvg=aux.Load(4*(j-c))&65535;
+      int local=mag(avg),correction=(info>>16)&255,edge=info>>24;
+      ctx=ilbLevel(3*b+c,local,guide,correction,edge,mag(green),mag(red),mag(greenAvg));
+      uint prev=max(j,3u)-3;
+      uint last=((aux.Load(4*prev)&65535)+abs(wrap(asint(src.Load(4*prev)))))>>1;
+      int v=(b?6:10)*local+5*guide+2*mag(c?green:last)+2*correction+edge;
+      legacy=clamp(((v+32)>>6)-8,0,15);
     } else {
       uint a=activityAt(max(j,planeSize)-planeSize);
       uint level=b?(2*avg+a+1)/3:avg;
       if(c) level=(3*level+green+2)/4;
       uint v=level+1; int lg=firstbithigh(v);
       int m=min(23,2*lg+int(((v*2)>>lg)&1));
-      ctx=clamp(m-8,0,15);
+      legacy=ctx=clamp(m-8,0,15);
     }
     uint u=(e<<1)^(e>>31),shift=firstbithigh(u|15)-3;
     uint s=shift*8+(u>>shift);
-    dst.Store(4*(pos+b*3*w*h),((16*(3*b+c)+ctx)<<24)|(s<<16)|u);
+    dst.Store(4*(pos+b*3*w*h),((16*(3*b+c)+ctx)<<24)|(s<<16)|(legacy<<12)|(u&4095));
   }
 }

@@ -64,13 +64,38 @@ extern "C" INK_API int ink_lossless(const uint8_t* pixels,int size,const InkLayo
     return 0;
   } catch (const std::exception& e) { return frameError(out,e); }
 }
+extern "C" INK_API int ink_alpha_pack(const uint8_t* packet,int size,int w,int h,
+                                      const uint8_t* alpha,int alphaSize,InkResult* out) {
+  try {
+    lossless::checkFrame(w,h,16,0);
+    ck(packet && size>=4 && alpha && alphaSize==2*w*h);
+    framePacket=frameAlpha::pack(V(packet,packet+size),w,h,V(alpha,alpha+alphaSize));
+    *out={framePacket.data(),int(framePacket.size()),nullptr};
+    return 0;
+  } catch (const std::exception& e) { return frameError(out,e); }
+}
+extern "C" INK_API int ink_alpha_split(const uint8_t* packet,int size,const uint8_t** alpha,
+                                       int* alphaSize,InkResult* out) {
+  try {
+    ck(packet && size>=4 && alpha && alphaSize);
+    static thread_local V plane;
+    V color(packet,packet+size);
+    int w,h;
+    plane=frameAlpha::split(color,w,h);
+    ck(!plane.empty());
+    framePacket.swap(color);
+    *alpha=plane.data(); *alphaSize=int(plane.size());
+    *out={framePacket.data(),int(framePacket.size()),nullptr};
+    return 0;
+  } catch (const std::exception& e) { return frameError(out,e); }
+}
 extern "C" INK_API int ink_decode(const uint8_t* packet,int size,InkLayout* layout,const uint8_t** icc,
                                  int* iccSize,InkResult* out) {
   try {
     ck(packet && size>=4 && layout && icc && iccSize);
     static thread_local V profile;
     profile.clear();
-    framePacket=decodeFrame(V(packet,packet+size),8,*layout,profile);
+    framePacket=decodeSingle(V(packet,packet+size),8,*layout,profile);
     *icc=profile.data(); *iccSize=int(profile.size());
     *out={framePacket.data(),int(framePacket.size()),nullptr};
     return 0;

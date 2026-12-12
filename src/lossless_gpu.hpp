@@ -17,3 +17,8 @@ void warmLosslessD3d11();
 void releaseLosslessD3d();
 decltype(losslessGpu) losslessD3d11;
 decltype(losslessGpu) losslessAutoD3d;
+#ifdef IPL_VK_BACKEND
+decltype(losslessGpu) losslessVk;
+void openLosslessVk(bool neural);
+void closeLosslessVk();
+#endif

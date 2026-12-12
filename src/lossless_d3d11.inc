@@ -13,7 +13,7 @@ struct Lossless11 {
   } buffers;
   ComPtr<ID3D11ComputeShader> lift, classify, gather, reweight, gram, reduce, emit, avg, activity, tokens;
   ComPtr<ID3D11Buffer> params;
-  DeviceSession session = openDevice("d3d11");
+  DeviceSession session = openDevice("d3d11", true);
 };
 std::unique_ptr<Lossless11> gpu11;
 }  // namespace
@@ -27,7 +27,8 @@ void warmLosslessD3d11() {
 
 void releaseLosslessD3d() {
   gpu11.reset();
-  releaseD3d();
+  std::lock_guard<std::mutex> guard(queueLock);
+  gpu12 = DeviceSession{};
 }
 
 void losslessD3d11(const uint8_t* src, int width, int height, int nx, int ny, const SolveLossless& solve,
@@ -163,7 +164,7 @@ void losslessAutoD3d(const uint8_t* src, int width, int height, int nx, int ny, 
     losslessGpu(src, width, height, nx, ny, solve, symbols);
   } catch (const std::runtime_error& e) {
     std::fprintf(stderr, "D3D12 unavailable, trying D3D11: %s\n", e.what());
-    releaseD3d();
+    releaseLosslessD3d();
     losslessD3d11(src, width, height, nx, ny, solve, symbols);
   }
 }

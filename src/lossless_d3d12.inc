@@ -10,6 +10,24 @@
 #include "activityMap_shader.h"
 #include "tokens_shader.h"
 
+#ifdef INK_LINALG
+#include "gramMatrix_shader.h"
+#include "reducePacked_shader.h"
+extern "C" {
+__declspec(dllexport) extern const UINT D3D12SDKVersion = D3D12_SDK_VERSION;
+__declspec(dllexport) const char* D3D12SDKPath = ".\\agility\\";
+}
+#endif
+
+static DeviceSession gpu12;
+static DeviceSession& losslessDevice12() {
+  if (gpu12.name.empty()) {
+    gpu12 = openDevice("d3d12", true);
+    std::fprintf(stderr, "D3D12: %s\n", gpu12.name.c_str());
+  }
+  return gpu12;
+}
+
 void warmLosslessD3d12() {
   std::lock_guard<std::mutex> guard(queueLock);
   // A missing delay-loaded DLL would raise a loader exception before the
@@ -17,14 +35,14 @@ void warmLosslessD3d12() {
   HMODULE runtime = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!runtime) throw std::runtime_error("D3D12 runtime not installed");
   std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> hold(runtime, FreeLibrary);
-  prepareQueue12(deviceFor("d3d12"));
+  prepareQueue12(losslessDevice12());
 }
 
-void losslessGpu(const uint8_t* src, int width, int height, int nx, int ny, const SolveLossless& solve,
+void losslessGpu(const uint8_t* src, int width, int height, int nx, int ny, const SolveLossless& solveDense,
                    std::vector<uint32_t>& outSymbols) {
   std::lock_guard<std::mutex> guard(queueLock);
   using namespace ilb;
-  auto& s = deviceFor("d3d12");
+  auto& s = losslessDevice12();
   prepareQueue12(s);
 
   auto& cache = s.lossless;
@@ -39,12 +57,39 @@ void losslessGpu(const uint8_t* src, int width, int height, int nx, int ny, cons
   pipeline(cache.classify, classifyShader);
   pipeline(cache.gather, gatherShader);
   pipeline(cache.reweight, reweightShader);
-  pipeline(cache.gram, gramShader);
-  pipeline(cache.reduce, reduceGramShader);
-  pipeline(cache.emit, emitShader);
-  pipeline(cache.avg, waveAvgShader);
-  pipeline(cache.activity, activityMapShader);
-  pipeline(cache.tokens, tokensShader);
+  if (!cache.gram) {
+    char mode[8]{};
+    const DWORD n = GetEnvironmentVariableA("INK_D3D12_LINALG", mode, sizeof(mode));
+    if (n >= sizeof(mode) || (n && strcmp(mode, "auto") && strcmp(mode, "0") && strcmp(mode, "1")))
+      throw std::invalid_argument("INK_D3D12_LINALG expects auto, 0 or 1");
+#ifdef INK_LINALG
+    D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT caps{};
+    if (mode[0] != '0' && SUCCEEDED(s.d12->CheckFeatureSupport(D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT,
+                                                             &caps, sizeof(caps))) &&
+        caps.LinearAlgebraTier >= D3D12_LINEAR_ALGEBRA_TIER_1_0) {
+      try {
+        pipeline(cache.gram, gramMatrixShader);
+        pipeline(cache.reduce, reducePackedShader);
+        cache.matrix = true;
+      } catch (const std::runtime_error&) {
+        cache.gram.Reset();
+        cache.reduce.Reset();
+      }
+    }
+#endif
+    if (!cache.matrix) {
+      if (mode[0] == '1') throw std::invalid_argument("D3D12 LinAlg unavailable in this build or on this device");
+      pipeline(cache.gram, gramShader);
+      pipeline(cache.reduce, reduceGramShader);
+    }
+    std::fprintf(stderr, "D3D12 Gram: %s\n", cache.matrix ? "LinAlg" : "CS 5.0");
+  }
+  if (nx || ny) {
+    pipeline(cache.emit, emitShader);
+    pipeline(cache.avg, waveAvgShader);
+    pipeline(cache.activity, activityMapShader);
+    pipeline(cache.tokens, tokensShader);
+  }
   using Buffer = ComPtr<ID3D12Resource>;
   auto buffer = [&](Buffer& b, size_t bytes, D3D12_HEAP_TYPE type = D3D12_HEAP_TYPE_DEFAULT) {
     if (b && b->GetDesc().Width >= bytes) return;
@@ -90,7 +135,12 @@ void losslessGpu(const uint8_t* src, int width, int height, int nx, int ny, cons
   const auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   auto submit = [&](const Buffer& out, size_t bytes) {
     transition(out, uav, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyBufferRegion(staging.Get(), 0, out.Get(), 0, bytes);
+    if (out.Get() == moments.Get()) {
+      for (UINT b = 0; b < 4; ++b) {
+        const UINT d = pitch[b], count = cache.matrix ? d * (d + 4) / 2 : d * d;
+        list->CopyBufferRegion(staging.Get(), b * matrix, out.Get(), b * matrix, classes * count * 4);
+      }
+    } else list->CopyBufferRegion(staging.Get(), 0, out.Get(), 0, bytes);
     check(list->Close(), "close lossless commands");
     ID3D12CommandList* lists[] = {list};
     s.queue->ExecuteCommandLists(1, lists);
@@ -107,11 +157,28 @@ void losslessGpu(const uint8_t* src, int width, int height, int nx, int ny, cons
     list->SetComputeRootShaderResourceView(0, input->GetGPUVirtualAddress());
     list->SetComputeRootShaderResourceView(4, aux->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress() + offset);
+    if (cache.matrix && p.Get() == cache.gram.Get()) { x *= 2; y *= 2; }
     list->Dispatch(x, y, z);
   };
   void* read = nullptr;
   check(staging->Map(0, nullptr, &read), "map lossless staging");
 
+  // Keep the common solver's original pitches. Only its upper triangle is read.
+  auto solve = [&](const float* gram, int* coef) {
+    if (!cache.matrix) return solveDense(gram, coef);
+    auto& dense = cache.dense;
+    dense.resize(matrix);
+    for (UINT b = 0; b < 4; ++b) {
+      const UINT d = pitch[b], base = b * (matrix / 4);
+      const float* packed = gram + base;
+      for (UINT r = 0; r < classes * d; ++r) {
+        const UINT first = (r % d) & ~3u;
+        memcpy(dense.data() + base + r * d + first, packed, (d - first) * sizeof(float));
+        packed += d - first;
+      }
+    }
+    solveDense(dense.data(), coef);
+  };
 #include "lossless_dispatch.inc"
   upload->Unmap(0, nullptr);
   staging->Unmap(0, &empty);
