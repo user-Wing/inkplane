@@ -124,9 +124,9 @@ def encode_native(args, clean, source, work, result, session):
     mode = LOSSLESS_PRESETS.get(args.preset)
     w, h = args.width, args.height
     devices = session.choices()
-    if mode and (mode in ("l2", "l3") or args.bits != 16):
+    if mode in ("l2", "l3"):
         if session.requested not in (None, "cpu"):
-            raise ValueError("GPU fitting needs RGB16 L1 or mmax")
+            raise ValueError("GPU fitting needs l1 or mmax")
         devices = ["cpu"]
     for device in devices:
         backend = "d3d12" if device == "d3d12-linalg" else device
@@ -276,7 +276,7 @@ def main(argv=None):
                                         "p1-iu", "p1-u5", "p1-m", "p1-g", "p1-s", "p1-gs",
                                         "p2-a5", "p2-r", "p2-j", "p2-t", "p2-tj", "p2-u", "p2-m", "p2-s"))
     enc.add_argument("--q", type=int, help="p1: 1..800 (1..24 adds P1-GS residual), n17: 25..800, traditional: 1..512")
-    enc.add_argument("--bits", type=int, choices=(10, 16), help="RGB sample depth for lossless")
+    enc.add_argument("--bits", type=int, choices=(8, 10, 16), help="RGB sample depth for lossless")
     enc.add_argument("--adapter", help="native GPU adapter name fragment")
     enc.add_argument("--batch-state", type=Path, help="existing directory shared only by encodes in one batch")
     enc.add_argument("--progressive", action="store_true", help="write a decodable preview before the native tiles")

@@ -25,7 +25,7 @@ def _run(tool, *args):
     return proc.stdout
 
 
-def _read_jxl(source, out):
+def _read_jxl(source, out, with_depth):
     helper = BUILD / "ipl-jxl.exe"
     if not helper.is_file():
         raise FileNotFoundError("FFmpeg cannot read this JPEG XL frame. Build ipl-jxl.exe with JXL_DIR set")
@@ -34,10 +34,11 @@ def _read_jxl(source, out):
     if result.returncode:
         details = result.stderr.decode("utf-8", "replace").strip()
         raise RuntimeError(f"JPEG XL decode failed ({result.returncode}): {details}")
-    w, h = map(int, result.stdout.split())
+    w, h, *bits = map(int, result.stdout.split())
     if out.stat().st_size != 8*w*h:
         raise ValueError(f"Incomplete JPEG XL raster for {w}x{h}")
-    return w, h
+    depth = bits[0] if bits and bits[0] in (8, 10) else 16
+    return (w, h, depth) if with_depth else (w, h)
 
 
 def _large_frame(w, h):
@@ -45,26 +46,29 @@ def _large_frame(w, h):
     return (8*w + 1024) * (h + 128) >= 0x7fffffff
 
 
-def read_image(source: Path, out: Path) -> tuple[int, int]:
+def read_image(source: Path, out: Path, *, with_depth=False):
     jxl = source.suffix.lower() == ".jxl"
+    if with_depth and jxl and (BUILD / "ipl-jxl.exe").is_file():
+        # FFmpeg may expose an integer JXL of any precision as RGB48.
+        return _read_jxl(source, out, True)
     try:
         probe = _run(Path(FFMPEG).with_name("ffprobe.exe"), "-select_streams", "v", "-show_entries",
                      "stream=width,height,pix_fmt,alpha_mode", "-of", "json", source)
     except RuntimeError:
         if jxl:
-            return _read_jxl(source, out)
+            return _read_jxl(source, out, with_depth)
         raise
     streams = json.loads(probe).get("streams", [])
     if not streams or not streams[0].get("width") or not streams[0].get("height"):
         if jxl:
-            return _read_jxl(source, out)
+            return _read_jxl(source, out, with_depth)
         raise ValueError("FFprobe did not return valid image dimensions. Check the file and FFmpeg decoder")
     image = streams[0]
     w, h = image["width"], image["height"]
     if not (1 <= w <= 262144 and 1 <= h <= 262144):
         raise ValueError(f"Image dimensions {w}x{h} outside IPL range 1..262144")
     if jxl and _large_frame(w, h):
-        return _read_jxl(source, out)
+        return _read_jxl(source, out, with_depth)
     high = re.search(r"(?:9|10|12|14|16|48|64|f32)(?:be|le)$", image["pix_fmt"])
     filters = ["-vf", "unpremultiply=inplace=1"] if image.get("alpha_mode") == "premultiplied" else []
     args = ["-nostdin", "-y", "-noautorotate", "-i", source]
@@ -93,16 +97,24 @@ def read_image(source: Path, out: Path) -> tuple[int, int]:
                     row[6::8], row[7::8] = chunk[::2], chunk[1::2]
                     dst.seek(-len(row), 1)
                     dst.write(row)
-    return w, h
+    return (w, h, 16 if high else 8) if with_depth else (w, h)
 
 
-def write_image(raw: Path, dest: Path, w: int, h: int, alpha: bool):
+def write_image(raw: Path, dest: Path, w: int, h: int, alpha: bool, depth=16):
     if raw.stat().st_size != 8 * w * h:
         raise ValueError("Expected one RGBA64LE frame")
     ext = dest.suffix.lower()
-    if ext == ".png" and _large_frame(w, h):
-        return write_png(raw, dest, w, h, alpha)
+    if ext == ".png" and (depth == 8 or _large_frame(w, h)):
+        return write_png(raw, dest, w, h, alpha, depth)
+    fmt = "rgba64le"
     le = "rgba64le" if alpha else "rgb48le"
+    if depth == 8 and ext in (".jxl", ".tif", ".tiff"):
+        # Bypass swscale rounding on exact byte-replicated RGB and alpha.
+        compact = raw.with_name("frame.rgba8")
+        with raw.open("rb") as src, compact.open("xb") as dst:
+            while chunk := src.read(1 << 20):
+                dst.write(chunk[1::2])
+        raw, fmt, le = compact, "rgba", "rgba" if alpha else "rgb24"
     options = ["-map", "0:v:0", "-frames:v", "1"]
     mux = ["-f", "image2", "-update", "1"]
     if ext == ".png":
@@ -126,5 +138,5 @@ def write_image(raw: Path, dest: Path, w: int, h: int, alpha: bool):
             options += ["-map", "0:v:0", "-filter:v:1", "alphaextract", "-pix_fmt:v:1", "gray10le", "-crf:v:1", "0"]
     else:
         raise ValueError(f"Unsupported output image extension: {ext}")
-    _run(FFMPEG, "-nostdin", "-y", "-f", "rawvideo", "-pixel_format", "rgba64le",
+    _run(FFMPEG, "-nostdin", "-y", "-f", "rawvideo", "-pixel_format", fmt,
          "-video_size", f"{w}x{h}", "-i", raw, *options, *mux, dest)

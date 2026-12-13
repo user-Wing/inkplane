@@ -18,6 +18,21 @@ from ipl_planes import PRESETS
 
 
 class NativeImages(unittest.TestCase):
+    def test_source_depth(self):
+        with TemporaryDirectory() as folder:
+            raw, src, frame, dst = [Path(folder)/name for name in ("raw", "in.png", "out.ipl", "out.png")]
+            pixels = np.random.default_rng(19).integers(0, 256, (13, 3841, 4), dtype="<u2") * 257
+            pixels[0, 0, 3] = 0
+            pixels.tofile(raw)
+            for depth in (8, 16):
+                with self.subTest(depth=depth):
+                    image_io.write_image(raw, src, 3841, 13, True, depth)
+                    ipl_image.main(["-y", "-i", str(src), "-mode", "lossless", "-device", "cpu", str(frame)])
+                    self.assertEqual(ipl_image.inspect(frame)["bits"], depth)
+                    ipl_image.main(["-y", "-i", str(frame), str(dst)])
+                    self.assertEqual(image_io.read_image(dst, raw, with_depth=True), (3841, 13, depth))
+                    self.assertEqual(raw.read_bytes(), pixels.tobytes())
+
     def test_jxl_zero_probe(self):
         # FFprobe can exit successfully after its frame allocation failed.
         with TemporaryDirectory() as folder:

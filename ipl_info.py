@@ -58,7 +58,7 @@ def inspect(path: Path) -> dict:
             if (profile not in fusion.PROFILES or (step and not 25 <= step <= 800)
                     or min(z, y) < 8 or 428 + z + y != size or size > 128 << 20):
                 raise ValueError("Invalid N17 header")
-        elif tag in (b"ILL1", b"ILB1", b"ILB2", b"ILM1", b"ILP1", b"ILG1"):
+        elif tag in (b"ILL1", b"ILB1", b"ILB2", b"ILM1", b"ILP1", b"ILG1", b"ILR1"):
             kind = "lossless"
             w, h, bits = read(pos + 4, "HHB")
             rgb = True
@@ -66,7 +66,8 @@ def inspect(path: Path) -> dict:
                 bits = 16  # The grid layout stores a checksum at byte 8.
                 if w % 2 or h % 2:
                     raise ValueError("Invalid ILG1 dimensions")
-            if end - pos < 18 or bits not in (10, 16) or (tag in (b"ILP1", b"ILB2") and bits != 16):
+            if (end - pos < (15 if tag == b"ILR1" else 18) or bits not in (8, 10, 16)
+                    or (tag == b"ILB2" and bits != 16) or (tag == b"ILL1" and bits == 8)):
                 raise ValueError("Invalid RGB header")
         elif tag == b"ICL1":
             kind = "legacy"

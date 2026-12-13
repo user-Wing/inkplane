@@ -113,12 +113,13 @@ def encode_tile(session, work, planes, opts):
         return dst.read_bytes()
 
     if opts.mode == "lossless":
-        # A 16-bit lossless predictor is also an exact carrier for narrower samples.
+        # The block codec carries 12- and 14-bit components in the 16-bit range.
         tensor = np.zeros((h, w, 3), "<u2")
         for i, p in enumerate(planes):
             tensor[:p.shape[0], :p.shape[1], i] = p
         tensor.tofile(raw)
-        info = core(session, "enc", preset, raw, stream, "--width", w, "--height", h, "--bits", 16)
+        info = core(session, "enc", preset, raw, stream, "--width", w, "--height", h,
+                    "--bits", bits if bits in (8, 10) else 16)
         session.devices.add(info["device"])
         yield stream.read_bytes()
         return

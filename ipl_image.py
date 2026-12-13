@@ -117,11 +117,16 @@ def options(argv):
     return opt
 
 
-def original_rgb(session, opt, rgba, target, w, h, work):
+def original_rgb(session, opt, rgba, target, w, h, work, bits):
     raw, alpha = work/"rgb.raw", work/"alpha.raw"
-    args = ["enc", opt.preset, raw, target, "--width", w, "--height", h, "--bits", 16]
+    args = ["enc", opt.preset, raw, target, "--width", w, "--height", h, "--bits", bits]
     with ipl_frame.mapped(rgba, w, h, opt, False, False) as (raster,):
-        raster[..., :3].tofile(raw)
+        with raw.open("wb") as f:
+            for y in range(0, h, 128):
+                rgb = raster[y:y+128, :, :3]
+                if bits < 16:
+                    rgb = rgb >> (16 - bits)
+                np.ascontiguousarray(rgb).tofile(f)
         opaque = all(np.all(raster[y:y+128, :, 3] == 65535) for y in range(0, h, 128))
         if not opaque:
             raster[..., 3].tofile(alpha)
@@ -130,7 +135,7 @@ def original_rgb(session, opt, rgba, target, w, h, work):
         args.append("--progressive")
     info = core(session, *args)
     return dict(width=w, height=h, device=info["device"], alpha=not opaque,
-                preview_bytes=info.get("preview_bytes", 0), colorspace="rgb", depth=16)
+                preview_bytes=info.get("preview_bytes", 0), colorspace="rgb", depth=bits)
 
 
 def native_path(path):
@@ -165,10 +170,13 @@ def legacy(session, opt, dest, work):
         with ipl_frame.mapped(dest, w, h, opt, False, True) as (out,):
             if md["rgb"]:
                 rgb = np.memmap(raw, "<u2", "r", shape=(h, w, 3))
-                if md["bits"] == 16:
-                    out[..., :3] = rgb
-                else:
-                    out[..., :3] = (rgb << 6) | (rgb >> 4)
+                for y in range(0, h, 128):
+                    row = rgb[y:y+128]
+                    if md["bits"] == 8:
+                        row = row * 257
+                    elif md["bits"] == 10:
+                        row = ((row.astype(np.uint32) * 65535 + 511) // 1023).astype("<u2")
+                    out[y:y+128, :, :3] = row
                 del rgb
             else:
                 opt.pix_fmt, opt.depth = "yuv420", 10
@@ -201,14 +209,15 @@ def process(opt, session, work):
     rgba = work/"frame.rgba64"
     target = work/("output" + opt.output.suffix)
     if opt.encode:
-        if opt.f:
-            w, h, src = opt.w, opt.h, opt.source
-        else:
-            w, h = read_image(opt.source, rgba)
-            src = rgba
         if opt.pix_fmt is None:
-            info = original_rgb(session, opt, src, target, w, h, work)
+            w, h, bits = read_image(opt.source, rgba, with_depth=True)
+            info = original_rgb(session, opt, rgba, target, w, h, work, bits)
         else:
+            if opt.f:
+                w, h, src = opt.w, opt.h, opt.source
+            else:
+                w, h = read_image(opt.source, rgba)
+                src = rgba
             info = ipl_frame.encode(src, target, w, h, opt, bool(opt.f), session)
             info.update(pix_fmt=opt.pix_fmt, depth=opt.depth, colorspace=opt.colorspace)
         info.update(mode=opt.mode, preset=opt.preset, crf=opt.crf)
@@ -221,7 +230,13 @@ def process(opt, session, work):
         else:
             info = legacy(session, opt, dst, work)
         if not opt.f:
-            write_image(rgba, target, info["width"], info["height"], info["alpha"])
+            depth = info["depth"] if info.get("colorspace") == "rgb" else 16
+            if depth == 8 and info["alpha"]:
+                a = np.memmap(rgba, "<u2", "r").reshape(-1, 4)[:, 3]
+                if any(np.any(a[i:i+1048576] % 257) for i in range(0, a.size, 1048576)):
+                    depth = 16
+                del a
+            write_image(rgba, target, info["width"], info["height"], info["alpha"], depth)
             if opt.thumbnail:
                 thumb = work/"thumbnail.png"
                 thumbnail(rgba, thumb, info["width"], info["height"], info["alpha"])

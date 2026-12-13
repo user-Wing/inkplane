@@ -68,7 +68,7 @@ int wmain(int argc, wchar_t** argv) try {
   output.open(argv[2], bytes);
   check(JxlDecoderSetImageOutBuffer(dec, &format, output.data, bytes));
   if (JxlDecoderProcessInput(dec) != JXL_DEC_FULL_IMAGE) throw runtime_error("Incomplete JPEG XL frame");
-  std::cout << info.xsize << ' ' << info.ysize << '\n';
+  std::cout << info.xsize << ' ' << info.ysize << ' ' << info.bits_per_sample << '\n';
   return 0;
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
