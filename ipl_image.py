@@ -205,14 +205,35 @@ def thumbnail(rgba, target, w, h, alpha):
     write_image(raw, target, tw, th, alpha)
 
 
+def jpeg_archive(opt, target):
+    # Component conversion and progressive previews need the regular frame pipeline.
+    exe = fusion.BUILD / "ipl.exe"
+    if (opt.progressive or opt.source.suffix.lower() not in (".jpg", ".jpeg", ".jfif")
+            or not exe.is_file() or not (fusion.BUILD / "README.ijg").is_file()):
+        return None
+    with opt.source.open("rb") as source:
+        if source.read(2) != b"\xff\xd8":
+            return None
+    result = subprocess.run([exe, "-p", opt.preset, "--backend", "cpu", opt.source, target],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if result.returncode:
+        if b"Expected 8-bit" in result.stderr:
+            return None
+        raise RuntimeError(result.stderr.decode("utf8", "replace").strip())
+    md = inspect(target)
+    return dict(width=md["width"], height=md["height"], device="cpu", alpha=False,
+                preview_bytes=0, colorspace="rgb", depth=md["bits"])
+
+
 def process(opt, session, work):
     rgba = work/"frame.rgba64"
     target = work/("output" + opt.output.suffix)
     if opt.encode:
-        if opt.pix_fmt is None:
+        info = jpeg_archive(opt, target) if opt.pix_fmt is None else None
+        if opt.pix_fmt is None and info is None:
             w, h, bits = read_image(opt.source, rgba, with_depth=True)
             info = original_rgb(session, opt, rgba, target, w, h, work, bits)
-        else:
+        elif opt.pix_fmt is not None:
             if opt.f:
                 w, h, src = opt.w, opt.h, opt.source
             else:

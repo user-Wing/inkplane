@@ -20,9 +20,9 @@ using Bytes = std::vector<uint8_t>;
 using std::runtime_error;
 
 IplImage allocate(UINT w, UINT h, int bits, bool alpha) {
-  if (!w || !h || w > 65535 || h > 65535 || uint64_t(w) * h > 50000000)
+  if (!w || !h || w > 262144 || h > 262144)
     throw runtime_error("Image dimensions out of range");
-  return {int(w), int(h), bits, Bytes(w * h * 6), Bytes(alpha ? w * h * 2 : 0)};
+  return {int(w), int(h), bits, Bytes(size_t(w) * h * 6), Bytes(alpha ? size_t(w) * h * 2 : 0)};
 }
 
 IplImage readJxl(const Bytes& bytes) {
@@ -102,6 +102,7 @@ IplImage readWic(Bytes& bytes) {
   ComPtr<IWICBitmapDecoder> decoder;
   checkWic(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
   checkWic(factory->CreateStream(&stream));
+  if (bytes.size() > UINT32_MAX) throw runtime_error("Input too large for WIC memory stream");
   checkWic(stream->InitializeFromMemory(bytes.data(), UINT(bytes.size())));
   checkWic(factory->CreateDecoderFromStream(stream.Get(), &GUID_VendorMicrosoft, WICDecodeMetadataCacheOnDemand, &decoder));
   GUID container, fmt;
@@ -141,7 +142,10 @@ IplImage readWic(Bytes& bytes) {
   }
   auto image = allocate(w, h, rgb16 || rgba16 || gray16 ? 16 : 8, alpha);
   if (rgb16) {
-    checkWic(frame->CopyPixels(nullptr, w * 6, UINT(image.rgb.size()), image.rgb.data()));
+    for (UINT y = 0; y < h; y += 32) {
+      WICRect rect{0, int(y), int(w), int(h - y < 32 ? h - y : 32)};
+      checkWic(frame->CopyPixels(&rect, w * 6, w * 6 * rect.Height, image.rgb.data() + size_t(y) * w * 6));
+    }
     return image;
   }
   const UINT stride = w * (gray16 ? 2 : rgba16 ? 8 : 4);
@@ -183,10 +187,13 @@ IplImage readWic(Bytes& bytes) {
 IplImage readImage(const wchar_t* path) {
   std::ifstream f(path, std::ios::binary | std::ios::ate);
   const auto size = f.tellg();
-  if (size <= 0 || size > 1000000000) throw runtime_error("Cannot open image or invalid input size");
+  if (size <= 0) throw runtime_error("Cannot open image or invalid input size");
   Bytes bytes(static_cast<size_t>(size));
   if (!f.seekg(0).read(reinterpret_cast<char*>(bytes.data()), bytes.size())) throw runtime_error("Cannot read image");
   const auto sig = JxlSignatureCheck(bytes.data(), bytes.size());
   if (sig == JXL_SIG_CODESTREAM || sig == JXL_SIG_CONTAINER) return readJxl(bytes);
+#ifdef IPL_JPEG
+  if (bytes.size() >= 2 && bytes[0] == 255 && bytes[1] == 216) return readJpeg(std::move(bytes));
+#endif
   return readWic(bytes);
 }
