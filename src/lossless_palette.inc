@@ -1,9 +1,8 @@
 namespace palette {
-// ILP1 uses a full RGB16 palette in Morton order over G, R-G, B-G.
+// ILP1 sorts the exact source colors in Morton order over G, R-G, B-G.
 // 20 index bits leave at most 19 low bits after zigzag and tokenization.
 constexpr uint32_t cap = 1 << 20;
 constexpr uint32_t modelCount = 64;
-constexpr uint32_t slots = cap * 2;
 uint64_t spread(unsigned c) {
   uint64_t x = c & 65535;
   x = (x | (x << 16)) & 0x0000ff0000ffULL;
@@ -42,19 +41,18 @@ void walk(int w, int h, vector<int>& ids, size_t colorCount, Code code) {
     }
 }
 V pack(const V& raw, int w, int h, int bits) {
-  if (bits != 16 || w * h < int(cap)) return {};
   ck(raw.size() == size_t(w) * h * 6);
-  // Skip the full dictionary scan for dense photographic data.
-  int same = 0;
-  const int step = (w * h - 1) / 4096;
-  for (int i = 1; i < w * h; i += step)
-    same += !memcmp(raw.data() + 6 * i, raw.data() + 6 * (i - 1), 6);
-  if (same < 64) return {};
-  const unsigned limit = min(cap, unsigned(w * h) / 6);
-  vector<int> hash(slots, -1), ids(w * h);
+  // Do not require adjacent duplicates. Alternating colors and narrow edge
+  // tiles can have a small dictionary even when every neighbor differs.
+  const unsigned pixels = unsigned(w * h);
+  const unsigned limit = min(cap, min(pixels, max(256u, pixels / (bits == 8 ? 3 : 6))));
+  const unsigned shift = 63 - logFloor(2 * limit - 1);
+  const unsigned slots = 1u << (64 - shift);
+  vector<int> hash(slots, -1), ids;
+  ids.reserve(pixels);
   vector<uint64_t> colors;
   auto slot = [&](uint64_t v) {
-    unsigned t = unsigned((v * 0x9e3779b97f4a7c15ULL) >> 43);
+    unsigned t = unsigned((v * 0x9e3779b97f4a7c15ULL) >> shift);
     while (hash[t] >= 0 && colors[hash[t]] != v) t = (t + 1) & (slots - 1);
     return t;
   };
@@ -67,7 +65,7 @@ V pack(const V& raw, int w, int h, int bits) {
       id = int(colors.size());
       colors.push_back(v);
     }
-    ids[i] = id;
+    ids.push_back(id);
   }
   // Convert encounter indices to palette ranks without a second hash lookup.
   vector<pair<uint64_t, int>> orderings;
@@ -81,7 +79,7 @@ V pack(const V& raw, int w, int h, int bits) {
     int id = orderings[i].second;
     hash[id] = i;
     auto v = colors[id];
-    for (int j = 0; j < 3; j++) putLE(table, uint16_t((v >> (16 * j)) - (prev >> (16 * j))), 2);
+    for (int j = 0; j < 3; j++) putLE(table, uint16_t((v >> (16 * j)) - (prev >> (16 * j))), bits == 8 ? 1 : 2);
     prev = v;
   }
   for (int& v : ids) v = hash[v];
@@ -125,24 +123,27 @@ V pack(const V& raw, int w, int h, int bits) {
 }
 
 V unpack(const V& packet) {
-  ck(packet.size() >= 22 && !memcmp(packet.data(), "ILP1", 4) && packet[9] == 1 && packet[8] == 16);
+  ck(packet.size() >= 22 && !memcmp(packet.data(), "ILP1", 4) && packet[9] == 1);
   int w = getLE(packet, 4, 2), h = getLE(packet, 6, 2);
-  checkFrame(w, h, 16, 0);
+  const int bits = packet[8], bytes = bits == 8 ? 1 : 2;
+  checkBlockFrame(w, h, bits);
   unsigned len = getLE(packet, 14, 4);
   ck(len <= packet.size() - 22);
-  V table(4 + 6 * cap + modelCount * alphabet * 2);
+  V table(4 + 3 * bytes * min(cap, unsigned(w * h)) + modelCount * alphabet * 2);
   uLongf size = uLong(table.size());
   uLong used = len;
   ck(uncompress2(table.data(), &size, packet.data() + 18, &used) == Z_OK && used == len && size >= 4);
   uint32_t n = getLE(table, 0, 4);
-  ck(n > 0 && n <= cap && n <= unsigned(w * h) && size == 4 + 6 * n + modelCount * alphabet * 2);
+  ck(n > 0 && n <= cap && n <= unsigned(w * h) && size == 4 + 3 * bytes * n + modelCount * alphabet * 2);
   vector<uint64_t> colors(n);
   size_t pos = 4;
   uint16_t sums[3]{};
   for (auto& c : colors)
     for (int j = 0; j < 3; j++) {
-      sums[j] += uint16_t(getLE(table, pos, 2));
-      pos += 2;
+      sums[j] += uint16_t(getLE(table, pos, bytes));
+      if (bits == 8) sums[j] &= 255;
+      ck(sums[j] < (1u << bits));
+      pos += bytes;
       c |= uint64_t(sums[j]) << (16 * j);
     }
   vector<Model> models(modelCount);

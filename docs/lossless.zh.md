@@ -21,7 +21,7 @@ python tools\package_lossless.py
 | INK_DXC | 支持 cs_6_10 的 dxc.exe |
 | INK_HLSL | 包含 dx/linalg.h 的着色器头文件根目录 |
 
-完整工具另用 `build.cmd` 构建。可在两个版本都构建后运行 `build\verify.exe` 和 `python tools\check_alpha.py`。后者生成临时 RGBA16 图片，用四档便携编码器与完整解码器检查像素 SHA-256，并验证损坏的包会被拒绝。
+完整工具另用 `build.cmd` 构建。可在两个版本都构建后运行 `build\verify.exe`、`python tools\check_lossless_depth.py` 和 `python tools\check_alpha.py`。它们分别检查本机内核、三种精度与调色板边界、四档透明图的像素 SHA-256 和损坏包拒绝。安装与驱动要求见 [LinAlg 便携版](LinAlg.zh.md)。
 
 ## 裸帧接口
 
@@ -35,7 +35,7 @@ python inkplane.py dec frame.ipl pixels.rgba
 python inkplane.py dec traditional.ipl restored.yuv --alpha restored.a16
 ~~~
 
-- l1、l2、l3、mmax 输入交错 RGB48LE。10 位数值用 `--bits 10` 标明，解码保持原数值。mmax 可逐图训练，权重随包存储。l1 和 mmax 的 GPU 后端可指定 linalg、d3d12、vulkan、d3d11。合并版也支持 `--device d3d12-linalg` 和 `--device cpu`。GPU 用于拟合与训练，硬件间可产生不同的包，按还原像素验收。
+- l1、l2、l3、mmax 输入交错 RGB，每个样本占一个小端 uint16，数值低位对齐。用 `--bits 8`、`--bits 10` 或 `--bits 16` 声明范围，解码保持原数值。mmax 可逐图训练，权重随包存储。l1 和 mmax 的 GPU 后端可指定 linalg、d3d12、vulkan、d3d11。合并版也支持 `--device d3d12-linalg` 和 `--device cpu`。GPU 用于拟合与训练，硬件间可产生不同的包，按还原像素验收。
 - p1-classic、p2 的颜色输入为 YUV420P10LE，颜色经过有损编码，Alpha 始终无损。
 - 有 Alpha 时默认解码为交错 RGBA64LE 或 YUV420P10LE 后接整幅 A16LE。使用 `dec --alpha` 时向新文件单独写入 A16LE。无 Alpha 时保留既有颜色格式和输出布局。
 - Windows 或 Linux x64 可运行 `python tools/build_vulkan.py` 构建独立的 ink-vk。Linux 还需要 C++20 编译器、zlib 开发包和 Vulkan SDK。该入口可编解码无损颜色包，也可封装、拆分下列有损颜色包。
@@ -55,9 +55,17 @@ L1 和 mmax 的 GPU 拟合支持 1×1 至 3840×2160 的原始分块。宽高无
 
 已有颜色包可用 alpha-pack 和 alpha-split 原样封装和拆分，无需加载模型。C 接口见 [image_front.h](../src/image_front.h) 的 `ink_alpha_pack`、`ink_alpha_split` 和 `ink_decode`。旧 `ink_rgb` 入口的 alpha 参数开启时会合成白底，保留透明度请传 0，再将与输出尺寸对应的 A16LE 附到颜色包。
 
+## 无损颜色包
+
+默认保留解码图像的 8、10 或 16 位精度。l1 和 mmax 对小图和边缘分块也尝试精确调色板，按颜色数预算提前退出，按含字典的完整长度择小。ILP1 的 8 位颜色表每通道用一个字节存储差值。16 位采样网格候选仍需满足其可逆条件。
+
+所有档位的单个颜色包至多占 `14 + ceil(宽 × 高 × 3 × 位深 / 8)` 字节。外层分块目录、预览、Alpha 另计。新 8 位包和 ILR1 需使用新版解码器，原 10、16 位包仍可读取。
+
+ILR1 的 14 字节头依次为魔数、宽高（各 2 字节）、源位深和标志（各 1 字节）、解码后低位对齐 RGB uint16 的 CRC-32C（4 字节）。多字节值采用小端。标志为 0 时依次按 RGB 和行序连续写入样本，低位在前，末尾补零。标志位 1 表示 16 位源的高低字节逐样本相等，只保存一个字节，还原时乘 257。标志位 0 仅用于单字节样本，按 R−G、G、B−G 变换，以左、上、左上做中值边缘预测并用 zlib 压缩模 256 的残差。
+
 ## 单帧格式 ILA1
 
-所有多字节整数均为小端。无透明通道时直接输出颜色包。ILA1 只允许一层，颜色包为 ILB1、ILB2、ILM1、ILP1、ILG1、ILL1、IC3S、IC3L、ICR1、ICR3、ICR4、N17B、N17L、N17F、IPN1、IPJ1 或 IPJ2。旧解码器需升级后才能读取新封装。ILM1 携带神经预测参数，ILP1 保存精确调色板，ILG1 对采样网格记录完整 RGB 修正值。
+所有多字节整数均为小端。无透明通道时直接输出颜色包。ILA1 只允许一层，颜色包为 ILB1、ILB2、ILM1、ILP1、ILG1、ILR1、ILL1、IC3S、IC3L、ICR1、ICR3、ICR4、N17B、N17L、N17F、IPN1、IPJ1 或 IPJ2。旧解码器需升级后才能读取新封装。ILM1 携带神经预测参数，ILP1 保存精确调色板，ILG1 对采样网格记录完整 RGB 修正值。
 
 | 字节偏移 | 长度 | 内容 |
 |---|---:|---|

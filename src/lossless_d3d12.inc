@@ -38,7 +38,7 @@ void warmLosslessD3d12() {
   prepareQueue12(losslessDevice12());
 }
 
-void losslessGpu(const uint8_t* src, int width, int height, int nx, int ny, const SolveLossless& solveDense,
+void losslessGpu(const uint8_t* src, int width, int height, int bits, int nx, int ny, const SolveLossless& solveDense,
                    std::vector<uint32_t>& outSymbols) {
   std::lock_guard<std::mutex> guard(queueLock);
   using namespace ilb;

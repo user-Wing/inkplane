@@ -13,4 +13,4 @@
   buffer(moments, 4 * matrix);
   buffer(weights, 32 * cap * 4);
   for (int b = 0; b < 4; b++) buffer(samples[b], std::max(b >= 2 ? N * 48 : 0u, 32 * cap * pitch[b] * 2));
-  uint32_t constants[] = {w, h, 0, cap, 0, chunks, 0, 0};
+  uint32_t constants[] = {w, h, 0, cap, uint32_t(bits), chunks, 0, 0};

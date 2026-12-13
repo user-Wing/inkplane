@@ -24,51 +24,31 @@ namespace fs = std::filesystem;
 #include "lossless_standalone.inc"
 
 void usage() {
-  cout << "IPL  |  RGB / RGBA 16-bit lossless\n"
-       << "  ipl [-p l1|l2|l3|mmax] [--device auto|cpu|d3d12|d3d11"
+  cout << "IPL  |  RGB / RGBA 8/10/16-bit lossless\n"
+       << "  ipl [-p l1|l2|l3|mmax] [--backend auto|cpu|d3d12|d3d11"
 #ifdef IPL_VK_BACKEND
        << "|vulkan"
 #endif
 #ifdef INK_LINALG
-       << "|d3d12-linalg"
+       << "|linalg|d3d12-linalg"
 #endif
        << "] [--adapter name] input.png [output.ipl]\n"
        << "  ipl image.png image.jxl ...\n"
+       << "  --device is an alias for --backend.\n"
        << "  ipl -d input.ipl [output.png]\n"
        << "Default: l1, auto, same folder. Existing files are never overwritten.\n";
 }
 
-V encode(IplImage image, int preset, const wstring& api) {
+V encode(IplImage& image, int preset, const wstring& api) {
   using lossless::Backend;
   const int w = image.width, h = image.height;
   const bool neural = preset == 4;
-  const bool supported = lossless::supportsGpu(w, h, 16, preset);
-  if (api == L"auto" && supported) {
-    for (const auto* candidate : {
-#ifdef INK_LINALG
-        L"d3d12-linalg",
-#endif
-#ifdef IPL_VK_BACKEND
-        L"vulkan",
-#endif
-        L"d3d12", L"d3d11"}) {
-      try {
-        return encode(image, preset, candidate);
-      } catch (const exception& e) {
-        cerr << e.what() << ", trying next device\n";
-        releaseLosslessD3d();
-#ifdef IPL_VK_BACKEND
-        closeLosslessVk();
-#endif
-      }
-    }
-  }
-  const auto backend = api == L"auto" || api == L"cpu" ? Backend::CPU : Backend::GPU;
+  const auto backend = api == L"cpu" ? Backend::CPU : Backend::GPU;
   const bool d11 = api == L"d3d11";
   auto gpu = d11 ? losslessD3d11 : losslessGpu;
   auto train = d11 ? trainMmax11 : trainMmax12;
   auto release = releaseLosslessD3d;
-  if (backend == Backend::GPU && !supported)
+  if (backend == Backend::GPU && !lossless::supportsGpu(w, h, image.bits, preset))
     throw runtime_error("Forced GPU requires l1 or mmax, 1x1 through 3840x2160");
 #ifdef IPL_VK_BACKEND
   if (api == L"vulkan") {
@@ -85,12 +65,41 @@ V encode(IplImage image, int preset, const wstring& api) {
     if (d11) warmLosslessD3d11();
     else warmLosslessD3d12();
   }
-  auto color = lossless::packBlocks(move(image.rgb), w, h, 16, preset, backend, release, gpu,
+  auto color = lossless::packBlocks(move(image.rgb), w, h, image.bits, preset, backend, release, gpu,
                                     neural && backend != Backend::CPU ? train : nullptr);
   return frameAlpha::pack(move(color), w, h, image.alpha);
 }
 
-// PNG always uses straight big-endian 16-bit samples. Sub-filter before DEFLATE.
+V encodeFile(const fs::path& path, int preset, const wstring& api, size_t& nextDevice) {
+  auto image = readImage(path.c_str());
+  if (api != L"auto") return encode(image, preset, api);
+  if (lossless::supportsGpu(image.width, image.height, image.bits, preset)) {
+    static constexpr const wchar_t* devices[] = {
+#ifdef INK_LINALG
+      L"d3d12-linalg",
+#endif
+#ifdef IPL_VK_BACKEND
+      L"vulkan",
+#endif
+      L"d3d12", L"d3d11"};
+    while (nextDevice < size(devices)) {
+      try {
+        return encode(image, preset, devices[nextDevice]);
+      } catch (const exception& e) {
+        cerr << e.what() << ", trying next device for this batch\n";
+        ++nextDevice;
+        releaseLosslessD3d();
+#ifdef IPL_VK_BACKEND
+        closeLosslessVk();
+#endif
+      }
+      if (image.rgb.empty()) image = readImage(path.c_str());
+    }
+  }
+  return encode(image, preset, L"cpu");
+}
+
+// PNG uses one depth for all channels. Keep full precision for mixed-depth alpha.
 V decodePng(const fs::path& path) {
   ifstream f(path, ios::binary | ios::ate);
   const auto size = f.tellg();
@@ -102,10 +111,12 @@ V decodePng(const fs::path& path) {
   if (!lossless::blockMagic(packet)) throw runtime_error("Expected a lossless IPL color stream");
   w = int(getLE(packet, 4, 2));
   h = int(getLE(packet, 6, 2));
-  const bool ten = !frameAlpha::is(packet, "ILG1") && packet.at(8) == 10;
+  const int bits = lossless::blockDepth(packet);
+  bool png8 = bits == 8;
+  for (size_t i = 0; png8 && i < a.size(); i += 2) png8 = a[i] == a[i + 1];
   V rgb = lossless::unpackBlocks(packet, 16);
   const int channels = a.empty() ? 3 : 4;
-  V scan(size_t(h) * (1 + 2 * channels * w));
+  V scan(size_t(h) * (1 + (png8 ? 1 : 2) * channels * w));
   auto* dest = scan.data();
   for (int y = 0; y < h; ++y) {
     *dest++ = 1;
@@ -115,8 +126,9 @@ V decodePng(const fs::path& path) {
       for (int c = 0; c < channels; ++c) {
         const int offset = c == 3 ? 2 * int(i) : 6 * int(i) + 2 * c;
         unsigned v = getLE(c == 3 ? a : rgb, offset, 2);
-        if (ten && c != 3) v = (v * 65535 + 511) / 1023;
-        *dest++ = uint8_t((v >> 8) - (previous[c] >> 8));
+        if (bits == 10 && c != 3) v = (v * 65535 + 511) / 1023;
+        if (bits == 8 && c != 3 && !png8) v *= 257;
+        if (!png8) *dest++ = uint8_t((v >> 8) - (previous[c] >> 8));
         *dest++ = uint8_t(v - previous[c]);
         previous[c] = v;
       }
@@ -134,7 +146,7 @@ V decodePng(const fs::path& path) {
   V ihdr;
   big(ihdr, w);
   big(ihdr, h);
-  ihdr.insert(ihdr.end(), {16, uint8_t(a.empty() ? 2 : 6), 0, 0, 0});
+  ihdr.insert(ihdr.end(), {uint8_t(png8 ? 8 : 16), uint8_t(a.empty() ? 2 : 6), 0, 0, 0});
   chunk("IHDR", ihdr);
   uLongf n = compressBound(uLong(scan.size()));
   V compressed(n);
@@ -198,12 +210,14 @@ int wmain(int argc, wchar_t** argv) try {
       !_wcsicmp(files[1].extension().c_str(), decode ? L".png" : L".ipl");
   const auto output = explicitOutput ? files.back() : fs::path();
   if (explicitOutput) files.pop_back();
+  if (api == L"d3d12-linalg" && files.size() > 1) api = L"auto";
+  size_t nextDevice = 0;
   int errors = 0;
   for (const auto& file : files) {
     try {
       fs::path dest = output.empty() ? fs::path(file).replace_extension(decode ? L".decoded.png" : L".ipl") : output;
       if (fs::exists(dest)) throw runtime_error("Output already exists");
-      V bytes = decode ? decodePng(file) : encode(readImage(file.c_str()), preset, api);
+      V bytes = decode ? decodePng(file) : encodeFile(file, preset, api, nextDevice);
       writeNew(dest, bytes);
       cout << dest.u8string() << "  " << bytes.size() << " bytes\n";
     } catch (const exception& e) {

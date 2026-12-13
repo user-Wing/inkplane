@@ -10,7 +10,9 @@ InkPlane 无损单帧编解码器 · Windows x64
   .\ipl.exe -d "极限.ipl"
 
 不指定解码输出名时会生成同目录的「极限.decoded.png」。
-解码始终写 16 位 RGB 或 RGBA PNG。输入 8 位样本 v 对应 16 位的 257 × v。
+IPL 按源 RGB 精度保存 8、10 或 16 位。8 位通常还原为 8 位 PNG，16 位还原为 16 位 PNG。
+PNG 没有 10 位格式，10 位输出到 16 位 PNG 时按全范围四舍五入，取高 10 位可精确还原。
+若 8 位 RGB 配有无法精确缩到 8 位的 Alpha，整张 PNG 按 16 位写出，RGB 值乘 257。
 支持保留全透明像素下的颜色和 16 位直通 Alpha，透明度不会与底色混合。
 无损范围是解码后的像素值。原文件元数据、ICC、压缩方式和文件字节不随图保存。
 有损来源只能保留读取时的像素。有透明度的新码流需要支持 ILA1 的新版解码器。
@@ -27,8 +29,10 @@ InkPlane 无损单帧编解码器 · Windows x64
 l1 和 mmax 默认依次尝试 d3d12-linalg、vulkan、d3d12、d3d11、cpu。未编入或不支持的路径会跳过。
 可用 --device 固定设备，也兼容旧写法 --backend 与 linalg。
 例如 .\ipl.exe -p l1 --device vulkan --adapter 4070 "原图.png" "另存.ipl"
-强制 GPU 支持 L1 和 mmax，范围 1×1 至 3840×2160。宽高可为奇数，文件保留原始尺寸。
-Vulkan 需要显卡驱动提供运行库。LinAlg 版请保留随包的 agility 子目录。
+强制 GPU 支持宽 1 至 3840、高 1 至 2160，含奇数尺寸。更大图片请用默认设置。
+同一次多图编码中，自动模式和指定 LinAlg 都只在首次失败时切换到 Vulkan，
+若仍不可用则依次尝试 D3D12、D3D11 和 CPU。单图强制指定设备时失败会报错。
+Vulkan 运行库由显卡驱动提供。LinAlg 版请保留 agility 子目录，详见 LinAlg.zh.md。
 
 输入范围
 

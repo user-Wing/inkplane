@@ -69,6 +69,7 @@
   }
   // A zero grid requests the fitted models only. Leave unmapping to the backend.
   if (nx && ny) {
+    constants[4] = uint32_t(bits);
     constants[6] = nx;
     constants[7] = ny;
     memcpy(mapped, coef.data(), modelBytes);

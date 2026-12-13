@@ -26,6 +26,7 @@ with ZipFile(output, "w", ZIP_DEFLATED, compresslevel=9) as package:
     package.write(exe, "ipl.exe")
     if linalg:
         package.write(build / "agility/D3D12Core.dll", "agility/D3D12Core.dll")
+        package.write(root / "docs/LinAlg.zh.md", "LinAlg.zh.md")
     package.writestr("使用说明.txt", (root / "docs/ipl.zh.txt").read_text(encoding="utf-8").encode("utf-8-sig"))
     package.writestr("LICENSES.txt", "\n\n".join(notices).encode("utf-8-sig"))
 print(output)
