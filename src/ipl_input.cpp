@@ -19,10 +19,10 @@ using Microsoft::WRL::ComPtr;
 using Bytes = std::vector<uint8_t>;
 using std::runtime_error;
 
-IplImage allocate(UINT w, UINT h, bool alpha) {
+IplImage allocate(UINT w, UINT h, int bits, bool alpha) {
   if (!w || !h || w > 65535 || h > 65535 || uint64_t(w) * h > 50000000)
     throw runtime_error("Image dimensions out of range");
-  return {int(w), int(h), Bytes(w * h * 6), Bytes(alpha ? w * h * 2 : 0)};
+  return {int(w), int(h), bits, Bytes(w * h * 6), Bytes(alpha ? w * h * 2 : 0)};
 }
 
 IplImage readJxl(const Bytes& bytes) {
@@ -48,15 +48,27 @@ IplImage readJxl(const Bytes& bytes) {
     check(JxlDecoderGetExtraChannelInfo(dec.get(), 0, &channel));
     if (channel.dim_shift) throw runtime_error("Subsampled JPEG XL alpha is unsupported");
   }
-  auto image = allocate(info.xsize, info.ysize, info.alpha_bits != 0);
+  const int bits = info.bits_per_sample == 8 || info.bits_per_sample == 10 ? int(info.bits_per_sample) : 16;
+  auto image = allocate(info.xsize, info.ysize, bits, info.alpha_bits != 0);
   if (JxlDecoderProcessInput(dec.get()) != JXL_DEC_NEED_IMAGE_OUT_BUFFER)
     throw runtime_error("Missing JPEG XL frame");
   JxlPixelFormat format{3, JXL_TYPE_UINT16, JXL_LITTLE_ENDIAN, 0};
   check(JxlDecoderSetImageOutBuffer(dec.get(), &format, image.rgb.data(), image.rgb.size()));
+  if (bits < 16) {
+    const JxlBitDepth depth{JXL_BIT_DEPTH_FROM_CODESTREAM, 0, 0};
+    check(JxlDecoderSetImageOutBitDepth(dec.get(), &depth));
+  }
   if (!image.alpha.empty())
     check(JxlDecoderSetExtraChannelBuffer(dec.get(), &format, image.alpha.data(), image.alpha.size(), 0));
   if (JxlDecoderProcessInput(dec.get()) != JXL_DEC_FULL_IMAGE || JxlDecoderProcessInput(dec.get()) != JXL_DEC_SUCCESS)
     throw runtime_error("Incomplete or multi-frame JPEG XL");
+  // FROM_CODESTREAM applies to the separate alpha buffer at its own bit depth.
+  if (bits < 16 && info.alpha_bits && info.alpha_bits < 16) {
+    const unsigned limit = (1u << info.alpha_bits) - 1;
+    auto* a = reinterpret_cast<uint16_t*>(image.alpha.data());
+    for (size_t i = 0; i < image.alpha.size() / 2; ++i)
+      a[i] = uint16_t((a[i] * 65535u + limit / 2) / limit);
+  }
   return image;
 }
 
@@ -127,7 +139,7 @@ IplImage readWic(Bytes& bytes) {
       throw runtime_error("Unsupported or premultiplied pixel format");
     checkWic(WICConvertBitmapSource(GUID_WICPixelFormat32bppBGRA, frame.Get(), source.ReleaseAndGetAddressOf()));
   }
-  auto image = allocate(w, h, alpha);
+  auto image = allocate(w, h, rgb16 || rgba16 || gray16 ? 16 : 8, alpha);
   if (rgb16) {
     checkWic(frame->CopyPixels(nullptr, w * 6, UINT(image.rgb.size()), image.rgb.data()));
     return image;
@@ -154,7 +166,7 @@ IplImage readWic(Bytes& bytes) {
           if (filler == -1) filler = p[3];
           if ((filler != 0 && filler != 255) || p[3] != filler) throw runtime_error("Ambiguous 32-bit BMP alpha");
         }
-        for (int c = 0; c < 3; ++c) rgb[2 * c] = rgb[2 * c + 1] = key >= 0 && !p[3] ? uint8_t(key) : p[2 - c];
+        for (int c = 0; c < 3; ++c) rgb[2 * c] = key >= 0 && !p[3] ? uint8_t(key) : p[2 - c];
         if (alpha) {
           a[0] = a[1] = p[3];
           a += 2;

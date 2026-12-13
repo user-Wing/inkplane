@@ -31,7 +31,7 @@ void releaseLosslessD3d() {
   gpu12 = DeviceSession{};
 }
 
-void losslessD3d11(const uint8_t* src, int width, int height, int nx, int ny, const SolveLossless& solve,
+void losslessD3d11(const uint8_t* src, int width, int height, int bits, int nx, int ny, const SolveLossless& solve,
                    std::vector<uint32_t>& outSymbols) {
   using namespace ilb;
   using Buffer = Lossless11::Buffer;
@@ -158,13 +158,13 @@ void losslessD3d11(const uint8_t* src, int width, int height, int nx, int ny, co
   ctx->Unmap(staging.resource.Get(), 0);
 }
 
-void losslessAutoD3d(const uint8_t* src, int width, int height, int nx, int ny, const SolveLossless& solve,
+void losslessAutoD3d(const uint8_t* src, int width, int height, int bits, int nx, int ny, const SolveLossless& solve,
                      std::vector<uint32_t>& symbols) {
   try {
-    losslessGpu(src, width, height, nx, ny, solve, symbols);
+    losslessGpu(src, width, height, bits, nx, ny, solve, symbols);
   } catch (const std::runtime_error& e) {
     std::fprintf(stderr, "D3D12 unavailable, trying D3D11: %s\n", e.what());
     releaseLosslessD3d();
-    losslessD3d11(src, width, height, nx, ny, solve, symbols);
+    losslessD3d11(src, width, height, bits, nx, ny, solve, symbols);
   }
 }

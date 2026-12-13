@@ -682,7 +682,7 @@ int main(int argc, char** argv) {
       InkLayout layout{}; V icc;
       saveFile(argv[4],decodeFrame(loadFile(argv[3]),stoi(argv[2]),layout,icc,argv[5]));
     }
-    else throw runtime_error("enc|enc-fine[-d3d11|-d3d12]|enc-rgbx[-d3d11|-d3d12] W H Q workers grid speed input.yuv stream.ic3s recon.yuv | dec workers stream output | enc-lossless W H bits mmax|mmax-d3d12|mmax-d3d11|l1|l1-cpu|l1-d3d11|l1-d3d12|l2|l3|best|rgb|global|rct|tile|cfl|linear|context|directional|phase|lifting|lattice input.rgb stream.ipl | batch-lossless-d3d11|batch-lossless-d3d12 W H | batch-fine|batch-rgbx cpu|d3d11|d3d12 manifest|- | split-rgbx W H input.rgbx output.yuv");
+    else throw runtime_error("enc|enc-fine[-d3d11|-d3d12]|enc-rgbx[-d3d11|-d3d12] W H Q workers grid speed input.yuv stream.ic3s recon.yuv | dec workers stream output | enc-lossless W H 8|10|16 mmax|mmax-d3d12|mmax-d3d11|l1|l1-cpu|l1-d3d11|l1-d3d12|l2|l3|best|rgb|global|rct|tile|cfl|linear|context|directional|phase|lifting|lattice input.rgb stream.ipl | batch-lossless-d3d11|batch-lossless-d3d12 W H | batch-fine|batch-rgbx cpu|d3d11|d3d12 manifest|- | split-rgbx W H input.rgbx output.yuv");
     return 0;
   } catch (const exception& error) {
     cerr << error.what() << '\n';

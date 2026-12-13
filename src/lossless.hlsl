@@ -1,4 +1,4 @@
-// ILB1 and ILB2 RGB16. All pitches/counts below are in half-resolution samples.
+// ILB1 and ILB2 RGB8/10/16. All pitches/counts below are in half-resolution samples.
 // Fitting is approximate; emission always uses the quantized integer coefficients.
 #ifdef DIRECT_UPLOAD_11
 Buffer<uint> streamIn : register(t2);
@@ -9,14 +9,15 @@ RWByteAddressBuffer dst : register(u0);
 cbuffer Params : register(b0) {
   uint W, H, band, cap, iteration, chunks, rows, stride;
 };
+// Before and after fitting, iteration holds the original sample precision.
 // During emission rows and stride carry the ILB1 region grid.
 #include "lossless_context.h"
 int mag(uint a) {
-  uint v=a+8;
+  uint v=a+(iteration==16 ? 8 : 1);
   int b=firstbithigh(v);
   return b*8+(((v*8)>>b)&7);
 }
-int wrap(int x) { return (x << 16) >> 16; }
+int wrap(int x) { uint s=32-iteration; return (x << s) >> s; }
 uint3 pairRGB(uint off, out int3 b) {
 #ifdef DIRECT_UPLOAD_11
   uint i=off/4;
@@ -32,16 +33,17 @@ void storePlane(uint offset,int3 v) {
   dst.Store(offset+4*W*H, v.y-v.x);
   dst.Store(offset+8*W*H, v.z-v.x);
 }
-int3 fold(int3 x) {return (x<<16)>>16;}
+int3 fold(int3 x) {uint s=32-iteration; return (x<<s)>>s;}
 [numthreads(256,1,1)]
 void lift(uint i:SV_DispatchThreadID) {
   if(i>=W*H) return;
   uint off=12*(i+i/W*W);
   int3 b,e;
   int3 a=pairRGB(off,b),d=pairRGB(off+12*W,e);
-  b=fold(b-a); a=(a+(b>>1))&65535;
-  e=fold(e-d); d=(d+(e>>1))&65535;
-  d=fold(d-a); a=(a+(d>>1))&65535;
+  int mask=(1<<iteration)-1;
+  b=fold(b-a); a=(a+(b>>1))&mask;
+  e=fold(e-d); d=(d+(e>>1))&mask;
+  d=fold(d-a); a=(a+(d>>1))&mask;
   e=fold(e-b); b=fold(b+(e>>1));
   storePlane(i*4,a); storePlane(i*4+12*W*H,b);
   storePlane(i*4+24*W*H,d); storePlane(i*4+36*W*H,e);
@@ -56,7 +58,7 @@ uint groupId(uint i,bool detail) {
     if(!c) green=dx+dy;
     i+=W*H;
   }
-  int level=clamp((int)firstbithigh(1+((dx+dy)>>6))-2,0,7);
+  int level=clamp((int)firstbithigh(1+((dx+dy)>>(iteration==16 ? 6 : 0)))-2,0,7);
   return 4*level+2*(2*green<dx+dy)+(dx>dy);
 }
 [numthreads(256,1,1)]
@@ -75,7 +77,7 @@ struct State {
 };
 void tap(inout State s,int value) {
 #ifdef gather_ENTRY
-  uint h=f32tof16(clamp((float)value,-65504.,65504.));
+  uint h=f32tof16(clamp((float)value*(1u<<(16-iteration)),-65504.,65504.));
   if(s.n&1) dst.Store(s.offset+2*(s.n-1),s.pending|(h<<16));
   else s.pending=h;
 #else
@@ -260,6 +262,7 @@ void tokens(uint i:SV_DispatchThreadID) {
     int e=wrap(asint(info));
     uint green=abs(wrap(asint(src.Load(4*(j-c)))));
     int ctx,legacy;
+    int bias=iteration==8 ? 0 : 2*(int(iteration)-12);
     if(x>=2&&x<w-2&&y>=2&&y<h-2) {
       int guide=0;
       if(b) {
@@ -273,15 +276,16 @@ void tokens(uint i:SV_DispatchThreadID) {
       uint prev=max(j,3u)-3;
       uint last=((aux.Load(4*prev)&65535)+abs(wrap(asint(src.Load(4*prev)))))>>1;
       int v=(b?6:10)*local+5*guide+2*mag(c?green:last)+2*correction+edge;
-      legacy=clamp(((v+32)>>6)-8,0,15);
+      legacy=clamp(((v+32)>>6)-bias,0,15);
     } else {
       uint a=activityAt(max(j,planeSize)-planeSize);
       uint level=b?(2*avg+a+1)/3:avg;
       if(c) level=(3*level+green+2)/4;
       uint v=level+1; int lg=firstbithigh(v);
       int m=min(23,2*lg+int(((v*2)>>lg)&1));
-      legacy=ctx=clamp(m-8,0,15);
+      legacy=ctx=clamp(m-bias,0,15);
     }
+    if(iteration!=16) ctx=legacy;
     uint u=(e<<1)^(e>>31),shift=firstbithigh(u|15)-3;
     uint s=shift*8+(u>>shift);
     dst.Store(4*(pos+b*3*w*h),((16*(3*b+c)+ctx)<<24)|(s<<16)|(legacy<<12)|(u&4095));

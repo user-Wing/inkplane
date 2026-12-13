@@ -17,12 +17,17 @@ uint32_t checksum(const V& raw) {
 #include "lossless_context.h"
 #include "lossless_palette.inc"
 #include "lossless_grid420.inc"
+#include "lossless_raster.inc"
 
 bool blockMagic(const V& packet) {
   if (packet.size() < 4) return false;
   const auto* p = packet.data();
   return !memcmp(p, "ILB1", 4) || !memcmp(p, "ILB2", 4) || !memcmp(p, "ILM1", 4) ||
-         !memcmp(p, "ILP1", 4) || !memcmp(p, "ILG1", 4);
+         !memcmp(p, "ILP1", 4) || !memcmp(p, "ILG1", 4) || !memcmp(p, "ILR1", 4);
+}
+
+int blockDepth(const V& packet) {
+  return packet.at(2) == 'G' ? 16 : packet.at(8);
 }
 
 V readFile(const char* path) {
@@ -167,7 +172,7 @@ struct Block {
       }
       if (!c) green = dx + dy;
     }
-    const int level = clamp(logFloor(1 + ((dx + dy) >> (bits - 10))) - 2, 0, 7);
+    const int level = clamp(logFloor(1 + ((dx + dy) >> max(bits - 10, 0))) - 2, 0, 7);
     int id = 2 * level + (2 * green < dx + dy);
     if (preset == 1) id = 2 * id + (dx > dy);
     return g * classes() + id;
@@ -175,7 +180,7 @@ struct Block {
   void fit(int g, Filter& weights, int n, const vector<int>& indices) const {
     const int m = n + 3, stride = (m + 7) & ~7;
     const int samples = min(int(indices.size()), preset == 1 ? 90000 : 16000);
-    const int unit = 1 << (bits - 10);
+    const int unit = 1 << max(bits - 10, 0);
     vector<float> gram(m * stride);
     for (int pass = 0; pass < (preset == 1 ? 6 : 2); ++pass) {
       fill(gram.begin(), gram.end(), 0.f);
@@ -246,7 +251,7 @@ struct Block {
           const int t = row[x + c], l = left[c];
           const int pred = l + t - clamp(corner[c], min(l, t), max(l, t));
           const int a = (avg[c] + history[x + c] + 1) >> 1;
-          const int ctx = 8 * c + clamp(logFloor(a + 1) - (bits - 12), 0, 7);
+          const int ctx = 8 * c + clamp(logFloor(a + 1) - (bits == 8 ? 0 : bits - 12), 0, 7);
           int e;
           if constexpr (encode) {
             e = wrap(rgb[c] - pred);
@@ -299,7 +304,7 @@ struct Block {
             int level = avg;
             if (g) level = (2 * level + activity[3 * i + c] + 1) / 3;
             if (c) level = (3 * level + green + 2) / 4;
-            int ctx = 16 * k + clamp(magnitude(level) - 2 * (bits - 12), 0, 15);
+            int ctx = 16 * k + clamp(magnitude(level) - (bits == 8 ? 0 : 2 * (bits - 12)), 0, 15);
             int legacy = ctx & 15;
             // Blend log amplitudes. Left/top activity belongs to the current band,
             // right/bottom to the previously decoded band.
@@ -317,7 +322,7 @@ struct Block {
               const int local = mag(avg), correction = mag(abs(pred - base[c])), edge = mag(grad);
               if (encode || !calibrated) {
                 int v0 = (g ? 6 : 10) * local + 5 * guide + 2 * mag(c ? green : left[c]) + 2 * correction + edge;
-                legacy = clamp((v0 + 32) / 64 - 2 * (bits - 12), 0, 15);
+                legacy = clamp((v0 + 32) / 64 - (bits == 8 ? 0 : 2 * (bits - 12)), 0, 15);
                 ctx = 16 * k + legacy;
               }
               if (calibrated) {
@@ -441,7 +446,7 @@ struct Block {
 };
 
 vector<Job> grid(int w, int h, int bits, int preset) {
-  checkFrame(w, h, bits, 0);
+  checkBlockFrame(w, h, bits);
   ck(preset >= 1 && preset <= 4);
   const int nx = preset == 4 ? (w + 959) / 960 : preset == 1 ? (w + 1919) / 1920 : (w + 511) / 512,
             ny = preset == 4 ? (h + 719) / 720 : preset == 1 ? (h + 1079) / 1080 : (h + 543) / 544;
@@ -457,7 +462,7 @@ vector<Job> grid(int w, int h, int bits, int preset) {
 enum class Backend { Auto, CPU, GPU };
 
 bool supportsGpu(int w, int h, int bits, int preset) {
-  return (preset == 1 || preset == 4) && bits == 16 && w % 4 == 0 && h % 4 == 0 && w >= 12 && h >= 12 && w <= 3840 && h <= 2160;
+  return (preset == 1 || preset == 4) && (bits == 8 || bits == 10 || bits == 16) && w > 0 && h > 0 && w <= 3840 && h <= 2160;
 }
 
 V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backend backend,
@@ -487,8 +492,27 @@ V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backen
           0, 128);
     };
     try {
-      encodeGpu(raw.data(), w, h, neural ? 0 : w / jobs[0].rect.w, neural ? 0 : h / jobs[0].rect.h,
-                solve, gpuSymbols);
+      // The shader lifts pixel pairs. Match Block::pixels at each rectangle
+      // edge without changing the image grid, checksum or stored dimensions.
+      int nx = w / jobs.front().rect.w, ny = h / jobs.front().rect.h;
+      const bool emit = !neural && w % nx == 0 && h % ny == 0;
+      if (!emit) nx = ny = 1;  // Unequal rectangles use GPU fitting only.
+      const int tw = w / nx, th = h / ny;
+      const int pw = tw + (tw & 1), ph = th + (th & 1);
+      V upload;
+      if (pw != tw || ph != th) {
+        upload.resize(size_t(pw) * ph * nx * ny * 6);
+        for (int y = 0; y < ph * ny; ++y) {
+          const int sy = (y / ph) * th + min(y % ph, th - 1);
+          for (int x = 0; x < nx; ++x) {
+            auto* dst = upload.data() + 6 * (y * pw * nx + x * pw);
+            memcpy(dst, raw.data() + 6 * (sy * w + x * tw), 6 * tw);
+            if (pw != tw) memcpy(dst + 6 * tw, dst + 6 * (tw - 1), 6);
+          }
+        }
+      }
+      encodeGpu(upload.empty() ? raw.data() : upload.data(), pw * nx, ph * ny, bits,
+                emit ? nx : 0, emit ? ny : 0, solve, gpuSymbols);
     } catch (const runtime_error& e) {
       if (backend == Backend::GPU) throw;
       cerr << "GPU unavailable, using CPU: " << e.what() << '\n';
@@ -496,7 +520,8 @@ V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backen
       gpuSymbols.clear();
     }
     if (!neural && release) cleanup = async(launch::async, release);
-    if (!filters.empty()) {
+    // Block::bank omits the filter table when the half-grid has no interior.
+    if (!filters.empty() && w > 8 && h > 8) {
       for (int id = 0; id < 128; ++id)
         for (int c = 0; c < 3; ++c)
           for (int j = 0; j < int(ilb::taps[id / 32]) + c; ++j) putLE(table, filters[id][c][j], 2);
@@ -690,35 +715,43 @@ V packBlocks(V raw, int w, int h, int bits, int preset, Backend backend = Backen
   auto jobs = grid(w, h, bits, preset);
   ck(raw.size() == size_t(w) * h * 6);
   if (backend == Backend::GPU && !supportsGpu(w, h, bits, preset))
-    throw runtime_error("GPU fitting requires RGB16, multiples of four, 12x12 through 3840x2160");
+    throw runtime_error("GPU fitting requires l1 or mmax, 1x1 through 3840x2160");
+  if (bits < 16) {
+    const auto* samples = reinterpret_cast<const uint16_t*>(raw.data());
+    for (size_t i = 0; i < raw.size() / 2; ++i) ck(samples[i] < (1u << bits));
+  }
+  const bool thorough = preset == 1 || preset == 4;
   V indexed;
-  if ((preset == 1 || preset == 4) && bits == 16) {
+  auto finish = [&](V packet) {
+    if (!indexed.empty() && indexed.size() < packet.size()) packet.swap(indexed);
+    return raster::choose(move(packet), raw, w, h, bits, thorough);
+  };
+  if (thorough) {
     indexed = palette::pack(raw, w, h, bits);
     if (canGrid420(raw, w, h, bits)) {
       if (release) release();
-      auto lattice = packGrid420(raw, w, h);
-      if (!indexed.empty() && indexed.size() < lattice.size()) return indexed;
-      return lattice;
+      return finish(packGrid420(raw, w, h));
     }
   }
   // Repeated colors can also be clipped channels with noisy, poorly predicted
   // indices. Compare actual packets, including the dictionary and model tables.
   V regular;
-  if (preset == 4 && bits == 16 && w * h >= 1000000) {
+  if (preset == 4 && (bits != 16 || w * h >= 1000000)) {
     regular = packDense(raw, w, h, bits, 1, grid(w, h, bits, 1), backend, nullptr, encodeGpu, nullptr);
     if (!indexed.empty() && indexed.size() <= regular.size()) {
       if (release) release();
-      return indexed;
+      return finish(move(regular));
     }
   }
   auto packet = packDense(raw, w, h, bits, preset, move(jobs), backend, release, encodeGpu, train);
-  if (!regular.empty() && regular.size() <= packet.size()) return regular;
-  if (!indexed.empty() && indexed.size() < packet.size()) return indexed;
-  return packet;
+  if (!regular.empty() && regular.size() <= packet.size()) packet.swap(regular);
+  return finish(move(packet));
 }
 
 V unpackBlocks(const V& packet, int workers) {
-  ck(packet.size() >= 18 && workers >= 1 && workers <= 32 && blockMagic(packet));
+  ck(workers >= 1 && workers <= 32 && blockMagic(packet));
+  if (packet[2] == 'R') return raster::unpack(packet);
+  ck(packet.size() >= 18);
   if (packet[2] == 'P') return palette::unpack(packet);
   if (packet[2] == 'G') return unpackGrid420(packet);
   const int w = getLE(packet, 4, 2), h = getLE(packet, 6, 2), bits = packet[8], preset = packet[9];

@@ -47,7 +47,7 @@ def main():
     enc.add_argument("input", type=Path)
     enc.add_argument("output", type=Path)
     enc.add_argument("--q", type=int, metavar="1..512")
-    enc.add_argument("--bits", type=int, choices=(10, 16), help="RGB sample depth for lossless")
+    enc.add_argument("--bits", type=int, choices=(8, 10, 16), help="RGB sample depth for lossless")
     enc.add_argument("--backend", choices=("linalg", "d3d12", "vulkan", "d3d11"),
                      help="force a GPU path for mmax or l1")
     enc.add_argument("--adapter", help="match a GPU name, e.g. 4070 or 610M")

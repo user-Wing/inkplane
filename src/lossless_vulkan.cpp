@@ -270,7 +270,7 @@ struct Vulkan {
 };
 
 static unique_ptr<Vulkan> context;
-void losslessVk(const uint8_t* src, int width, int height, int nx, int ny, const SolveLossless& solve,
+void losslessVk(const uint8_t* src, int width, int height, int bits, int nx, int ny, const SolveLossless& solve,
                  vector<uint32_t>& outSymbols) {
   using namespace ilb;
   auto& cache = *context;
@@ -371,11 +371,11 @@ int main(int argc, char** argv) {
     const int preset = neural ? 4 : mode == "l3" ? 3 : mode == "l2" ? 2 : 1;
     if (!(batch ? (argc == 4 || argc == 5)
                 : ((argc == 8 || (gpu && argc == 9)) && string(argv[1]) == "enc-lossless" &&
-                   (string(argv[4]) == "16" || (!gpu && string(argv[4]) == "10")) &&
+                   (string(argv[4]) == "16" || string(argv[4]) == "10" || string(argv[4]) == "8") &&
                    (gpu || mode == "l1-cpu" || mode == "l2" || mode == "l3"))))
       throw runtime_error(
-          "enc-lossless W H 16 l1-vulkan|mmax input.rgb output.ipl [name] | "
-          "enc-lossless W H 10|16 l1-cpu|l2|l3 input.rgb output.ipl | "
+          "enc-lossless W H 8|10|16 l1-vulkan|mmax input.rgb output.ipl [name] | "
+          "enc-lossless W H 8|10|16 l1-cpu|l2|l3 input.rgb output.ipl | "
           "batch-lossless-vulkan W H [name] | dec workers input.ipl output.rgb");
     int w = stoi(argv[2]), h = stoi(argv[3]);
     const int bits = batch ? 16 : stoi(argv[4]);

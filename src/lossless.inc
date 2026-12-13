@@ -121,9 +121,14 @@ int magnitude(int value) {
   return min(23, 2 * log + int((((unsigned(value) + 1) << 1) >> log) & 1));
 }
 
-void checkFrame(int w, int h, int bits, int mode) {
+void checkBlockFrame(int w, int h, int bits) {
   ck(w > 0 && h > 0 && w <= 65535 && h <= 65535 && I(w) * h <= 50000000);
-  ck((bits == 10 || bits == 16) && mode >= 0 && mode < int(modes.size()));
+  ck(bits == 8 || bits == 10 || bits == 16);
+}
+
+void checkFrame(int w, int h, int bits, int mode) {
+  checkBlockFrame(w, h, bits);
+  ck(bits != 8 && mode >= 0 && mode < int(modes.size()));
 }
 
 #ifndef IPL_ILB_ONLY
