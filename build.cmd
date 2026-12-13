@@ -99,11 +99,20 @@ if defined VULKAN_LIB (
   set VK_SOURCE=/DIPL_VK_BACKEND /I"%OUT%" /I"%VULKAN_SDK%\Include" lossless_vulkan.cpp
   set VK_LINK="%VULKAN_LIB%" /DELAYLOAD:vulkan-1.dll
 )
+set "JPEG_SOURCE="
+set "JPEG_LINK="
+if not defined JPEG_ROOT set "JPEG_ROOT=%OUT%"
+if exist "%JPEG_ROOT%\jpeg\jpeg-static.lib" (
+  set JPEG_SOURCE=/DIPL_JPEG /I"%JPEG_ROOT%\jpeg" /I"%JPEG_ROOT%\jpeg-src\src" jpeg_input.cpp
+  set JPEG_LINK="%JPEG_ROOT%\jpeg\jpeg-static.lib"
+  copy /y "%JPEG_ROOT%\jpeg-src\README.ijg" "%OUT%\README.ijg" >nul || exit /b 1
+  copy /y "%JPEG_ROOT%\jpeg-src\LICENSE.md" "%OUT%\jpeg-LICENSE.md" >nul || exit /b 1
+)
 echo [build] standalone ipl.exe
-cl /nologo /O2 /Gy /Gw /fp:precise /EHsc /std:c++17 /MT /utf-8 /arch:AVX2 /DIPL_MINI %LINALG% ^
-  /I"%Z%" /I"%JXL_DIR%\include" %VK_SOURCE% ipl_cli.cpp ipl_input.cpp direct3d.cpp ^
+cl /nologo /O2 /Ob3 /Gy /Gw /fp:precise /EHsc /std:c++17 /MT /utf-8 /arch:AVX2 /DIPL_MINI %LINALG% ^
+  /I"%Z%" /I"%JXL_DIR%\include" %VK_SOURCE% %JPEG_SOURCE% ipl_cli.cpp ipl_input.cpp direct3d.cpp ^
   /Fe:"%OUT%\ipl.exe" /link /OPT:REF /OPT:ICF /LIBPATH:"%JXL_DIR%\lib" ^
-  jxl.lib jxl_cms.lib jxl_threads.lib hwy.lib brotlidec.lib brotlicommon.lib inkz.lib ^
+  %JPEG_LINK% jxl.lib jxl_cms.lib jxl_threads.lib hwy.lib brotlidec.lib brotlicommon.lib inkz.lib ^
   windowscodecs.lib ole32.lib d3d11.lib d3d12.lib dxgi.lib delayimp.lib ^
   /DELAYLOAD:d3d11.dll /DELAYLOAD:d3d12.dll /DELAYLOAD:dxgi.dll %VK_LINK% || exit /b 1
 exit /b 0

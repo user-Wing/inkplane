@@ -33,7 +33,11 @@ void usage() {
        << "|linalg|d3d12-linalg"
 #endif
        << "] [--adapter name] input.png [output.ipl]\n"
+#ifdef IPL_JPEG
+       << "  ipl image.jpg image.png image.jxl ...\n"
+#else
        << "  ipl image.png image.jxl ...\n"
+#endif
        << "  --device is an alias for --backend.\n"
        << "  ipl -d input.ipl [output.png]\n"
        << "Default: l1, auto, same folder. Existing files are never overwritten.\n";
@@ -70,8 +74,20 @@ V encode(IplImage& image, int preset, const wstring& api) {
   return frameAlpha::pack(move(color), w, h, image.alpha);
 }
 
+#include "ipl_tiles.inc"
+
 V encodeFile(const fs::path& path, int preset, const wstring& api, size_t& nextDevice) {
   auto image = readImage(path.c_str());
+  if (image.sx && (preset == 1 || preset == 4) && lossless::jpeg::canMix(image.width, image.height)) {
+    auto best = encodeTiles(image, 1, true);
+    if (preset == 4) {
+      auto mixed = encodeTiles(image, preset, true);
+      if (mixed.size() < best.size()) best.swap(mixed);
+    }
+    return best;
+  }
+  if (image.sx || image.width > 65535 || image.height > 65535 || int64_t(image.width)*image.height > 50000000)
+    return encodeTiles(image, preset);
   if (api != L"auto") return encode(image, preset, api);
   if (lossless::supportsGpu(image.width, image.height, image.bits, preset)) {
     static constexpr const wchar_t* devices[] = {
@@ -103,37 +119,17 @@ V encodeFile(const fs::path& path, int preset, const wstring& api, size_t& nextD
 V decodePng(const fs::path& path) {
   ifstream f(path, ios::binary | ios::ate);
   const auto size = f.tellg();
-  if (size < 12 || size > 1000000000) throw runtime_error("Cannot open IPL or invalid file size");
+  if (size < 12) throw runtime_error("Cannot open IPL or invalid file size");
   V packet(static_cast<size_t>(size));
   if (!f.seekg(0).read(reinterpret_cast<char*>(packet.data()), size)) throw runtime_error("Cannot read IPL");
-  int w, h;
-  auto a = frameAlpha::split(packet, w, h);
-  if (!lossless::blockMagic(packet)) throw runtime_error("Expected a lossless IPL color stream");
-  w = int(getLE(packet, 4, 2));
-  h = int(getLE(packet, 6, 2));
-  const int bits = lossless::blockDepth(packet);
+  auto image = decodeTiles(packet);
+  int w = image.width, h = image.height, bits = image.bits;
+  auto& a = image.alpha;
+  auto& rgb = image.rgb;
   bool png8 = bits == 8;
   for (size_t i = 0; png8 && i < a.size(); i += 2) png8 = a[i] == a[i + 1];
-  V rgb = lossless::unpackBlocks(packet, 16);
   const int channels = a.empty() ? 3 : 4;
-  V scan(size_t(h) * (1 + (png8 ? 1 : 2) * channels * w));
-  auto* dest = scan.data();
-  for (int y = 0; y < h; ++y) {
-    *dest++ = 1;
-    unsigned previous[4]{};
-    for (int x = 0; x < w; ++x) {
-      const size_t i = size_t(y) * w + x;
-      for (int c = 0; c < channels; ++c) {
-        const int offset = c == 3 ? 2 * int(i) : 6 * int(i) + 2 * c;
-        unsigned v = getLE(c == 3 ? a : rgb, offset, 2);
-        if (bits == 10 && c != 3) v = (v * 65535 + 511) / 1023;
-        if (bits == 8 && c != 3 && !png8) v *= 257;
-        if (!png8) *dest++ = uint8_t((v >> 8) - (previous[c] >> 8));
-        *dest++ = uint8_t(v - previous[c]);
-        previous[c] = v;
-      }
-    }
-  }
+  V scan(1 + (png8 ? 1 : 2) * channels * w);
   V out{137,80,78,71,13,10,26,10};
   auto big = [](V& b, uint32_t x) { putLE(b, _byteswap_ulong(x), 4); };
   auto chunk = [&](const char* type, const V& data) {
@@ -148,11 +144,46 @@ V decodePng(const fs::path& path) {
   big(ihdr, h);
   ihdr.insert(ihdr.end(), {uint8_t(png8 ? 8 : 16), uint8_t(a.empty() ? 2 : 6), 0, 0, 0});
   chunk("IHDR", ihdr);
-  uLongf n = compressBound(uLong(scan.size()));
-  V compressed(n);
-  ck(compress2(compressed.data(), &n, scan.data(), uLong(scan.size()), 1) == Z_OK);
-  compressed.resize(n);
-  chunk("IDAT", compressed);
+  z_stream stream{};
+  ck(deflateInit(&stream, 1) == Z_OK);
+  struct End {
+    z_stream& stream;
+    ~End() { deflateEnd(&stream); }
+  } cleanup{stream};
+  V compressed(1 << 20);
+  stream.next_out = compressed.data();
+  stream.avail_out = uInt(compressed.size());
+  for (int y = 0; y < h; ++y) {
+    auto* dest = scan.data();
+    *dest++ = 1;
+    unsigned previous[4]{};
+    for (int x = 0; x < w; ++x) {
+      const size_t i = size_t(y) * w + x;
+      for (int c = 0; c < channels; ++c) {
+        const size_t offset = c == 3 ? 2 * i : 6 * i + 2 * c;
+        unsigned v = getLE(c == 3 ? a : rgb, offset, 2);
+        if (bits == 10 && c != 3) v = (v * 65535 + 511) / 1023;
+        if (bits == 8 && c != 3 && !png8) v *= 257;
+        if (!png8) *dest++ = uint8_t((v >> 8) - (previous[c] >> 8));
+        *dest++ = uint8_t(v - previous[c]);
+        previous[c] = v;
+      }
+    }
+    stream.next_in = scan.data();
+    stream.avail_in = uInt(scan.size());
+    const bool last = y + 1 == h;
+    do {
+      const int status = deflate(&stream, last ? Z_FINISH : Z_NO_FLUSH);
+      ck(status == Z_OK || status == Z_STREAM_END);
+      if (!stream.avail_out || status == Z_STREAM_END) {
+        compressed.resize(compressed.size() - stream.avail_out);
+        if (!compressed.empty()) chunk("IDAT", compressed);
+        if (status == Z_STREAM_END) break;
+        stream.next_out = compressed.data();
+        stream.avail_out = uInt(compressed.size());
+      }
+    } while (stream.avail_in || last);
+  }
   chunk("IEND", {});
   return out;
 }
@@ -160,8 +191,12 @@ V decodePng(const fs::path& path) {
 void writeNew(const fs::path& path, const V& bytes) {
   HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (f == INVALID_HANDLE_VALUE) throw runtime_error("Cannot create output (check permissions or existing file)");
-  DWORD written = 0;
-  bool ok = WriteFile(f, bytes.data(), DWORD(bytes.size()), &written, nullptr) && written == bytes.size();
+  bool ok = true;
+  for (size_t pos = 0; ok && pos < bytes.size();) {
+    DWORD written = 0, count = DWORD(min<size_t>(bytes.size() - pos, 1 << 26));
+    ok = WriteFile(f, bytes.data() + pos, count, &written, nullptr) && written == count;
+    pos += written;
+  }
   if (!CloseHandle(f) || !ok) {
     DeleteFileW(path.c_str());
     throw runtime_error("Incomplete output");

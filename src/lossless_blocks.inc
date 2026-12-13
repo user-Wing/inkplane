@@ -2,28 +2,33 @@
 namespace lossless {
 #include "mmax_model.inc"
 
-uint32_t checksum(const V& raw) {
+uint32_t checksum(const uint8_t* raw, size_t size) {
   uint64_t crc = ~0u;
   size_t i = 0;
-  for (; i + 8 <= raw.size(); i += 8) {
+  for (; i + 8 <= size; i += 8) {
     uint64_t v;
     memcpy(&v, &raw[i], 8);
     crc = _mm_crc32_u64(crc, v);
   }
-  for (; i < raw.size(); ++i) crc = _mm_crc32_u8(uint32_t(crc), raw[i]);
+  for (; i < size; ++i) crc = _mm_crc32_u8(uint32_t(crc), raw[i]);
   return ~uint32_t(crc);
 }
+
+uint32_t checksum(const V& raw) { return checksum(raw.data(), raw.size()); }
 
 #include "lossless_context.h"
 #include "lossless_palette.inc"
 #include "lossless_grid420.inc"
 #include "lossless_raster.inc"
 
+#include "lossless_jpeg.inc"
+
 bool blockMagic(const V& packet) {
   if (packet.size() < 4) return false;
   const auto* p = packet.data();
   return !memcmp(p, "ILB1", 4) || !memcmp(p, "ILB2", 4) || !memcmp(p, "ILM1", 4) ||
-         !memcmp(p, "ILP1", 4) || !memcmp(p, "ILG1", 4) || !memcmp(p, "ILR1", 4);
+         !memcmp(p, "ILP1", 4) || !memcmp(p, "ILG1", 4) || !memcmp(p, "ILR1", 4) ||
+         !memcmp(p, "ILJ1", 4) || !memcmp(p, "ILJ2", 4);
 }
 
 int blockDepth(const V& packet) {
@@ -750,6 +755,7 @@ V packBlocks(V raw, int w, int h, int bits, int preset, Backend backend = Backen
 
 V unpackBlocks(const V& packet, int workers) {
   ck(workers >= 1 && workers <= 32 && blockMagic(packet));
+  if (packet[2] == 'J') return jpeg::process<false>(packet, workers);
   if (packet[2] == 'R') return raster::unpack(packet);
   ck(packet.size() >= 18);
   if (packet[2] == 'P') return palette::unpack(packet);

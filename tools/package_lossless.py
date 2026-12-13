@@ -8,8 +8,11 @@ root = Path(__file__).resolve().parents[1]
 build = root / "build"
 exe = build / "ipl.exe"
 jxl = Path(os.environ["JXL_DIR"]) / "licenses"
-linalg = b"|linalg" in subprocess.check_output([exe, "--help"])
+help_text = subprocess.check_output([exe, "--help"])
+linalg = b"|linalg" in help_text
 licenses = [root / "LICENSE", root / "zlib/LICENSE", *sorted(jxl.glob("LICENSE*"))]
+if b"image.jpg" in help_text:
+    licenses.extend([build / "README.ijg", build / "jpeg-LICENSE.md"])
 if not (jxl / "LICENSE.libjxl").is_file():
     raise SystemExit("Expected libjxl notices in JXL_DIR/licenses")
 if linalg:
