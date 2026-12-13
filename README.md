@@ -8,7 +8,7 @@
 
 运行 `build\InkPlane.exe`，在“图像编码”页拖入图片或文件夹，选择模式和输出位置后开始编码。将 `.ipl` 拖入“解码预览”页后可另存完整分辨率的 PNG。默认使用融合 P1、IPT、4:2:0、10 位和 CRF 36。首次构建请看[项目地图](project.md)。
 
-**批量编码**　选择文件夹后自动包含子目录，默认在旁边创建以 `_IPL` 结尾的目录，保留层级并跳过已有文件。支持停止后从同一输出目录继续。4:2:0 自动补齐奇数边，解码恢复原始尺寸。
+**批量编码**　选择文件夹后自动包含子目录，默认在旁边创建以 `_IPL` 结尾的目录，保留层级并跳过已有文件。支持停止后从同一输出目录继续。命令行可用 `ipl-image.exe -i 原图 -mode lossless 保存目录`。4:2:0 自动补齐奇数边，解码恢复原始尺寸。
 
 **设置**　启动时自动查找外部 FFmpeg 和 FFprobe。也可以在“设置”页选择 `ffmpeg.exe`，点击“验证并保存”。程序不内置 FFmpeg，无需修改系统 PATH。
 
@@ -47,7 +47,7 @@ python inkplane.py dec lossless.ipl restored.rgb16 --alpha restored.a16
 | `p1-gs` | YUV → YUV | 完整传统有损，保留区域分配、熵重码和联合恢复 |
 | `p1-classic`、`p2` | YUV → YUV | 原 P1 与传统多区档，原实验档名称继续可用 |
 | `n17` | RGB48LE → RGB48LE | 单独使用神经模型，默认 q100 |
-| `l1`、`l2`、`l3`、`mmax` | RGB → 相同 RGB | 无损，指定 `--bits 10` 或 `--bits 16` |
+| `l1`、`l2`、`l3`、`mmax` | RGB → 相同 RGB | 无损，裸帧指定 `--bits 8`、`--bits 10` 或 `--bits 16`，图片默认保留源精度 |
 
 **选择质量**　传统档使用 `--q 1..512`。融合 P1 与 N17 的 `25..800` 表示神经量化步长百分比，100 保持原版步长。融合 P1 的 `1..24` 使用 q100 底图，再用 P1-GS 编码残差，耗时显著增加。两段的体积和质量不保证连续。Q 不等于 VMAF。
 
@@ -65,8 +65,8 @@ python inkplane.py dec image.ipl full.yuv --alpha full.a16
 
 ## 设备与兼容性
 
-- 编码省略 `--device` 时，依次尝试 `d3d12-linalg`、`vulkan`、`d3d12`、`d3d11`、`cpu`。显式选择时不可用会报错。兼容旧参数 `--backend linalg`。
-- LinAlg 用于 N17L 和无损线性拟合。纯传统有损在该设备上复用 D3D12 分析着色器。L2、L3 与 10 位无损只走 CPU。神经 CPU 使用 Windows WARP。
+- 编码省略 `--device` 时，依次尝试 `d3d12-linalg`、`vulkan`、`d3d12`、`d3d11`、`cpu`。批量编码中 LinAlg 首次失败即回退，后续图片沿用。单张强制指定设备时不可用会报错。兼容旧参数 `--backend linalg`。
+- [LinAlg](docs/LinAlg.zh.md) 用于 N17L 和无损线性拟合。纯传统有损在该设备上复用 D3D12 分析着色器。L2、L3 只走 CPU。神经 CPU 使用 Windows WARP。
 - N17L 需要匹配的 LinAlg 环境和模型。跨后端使用 N17B。N17F 快速包可由兼容神经后端解码。新量化步长、渐进大图和融合包需要新版解码器。
 - 仅需拖放 PNG 或 JXL 做无损压缩时可用[独立便携版](docs/ipl.zh.txt)。它保留自身的图像输入限制和独立格式支持范围。
 

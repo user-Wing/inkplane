@@ -14,6 +14,7 @@
 - `python tools/check_devices.py` 使用模拟工作进程检查设备顺序、错误回退及码流匹配。
 - `python tools/check_merge.py -v` 运行合并入口端到端自测，要求完整的 LinAlg 构建、模型和 FFmpeg。还会强制普通 D3D12 复核非 4 倍数尺寸。
 - `build\image-env\Scripts\python.exe tools\check_image.py -v` 在 LinAlg 上检查四种模式、采样、位深、色度边界与 CRF 端点。
+- `python tools/check_lossless_depth.py` 检查原位深、调色板临界尺寸和颜色包上限。`python tools/check_devices.py` 检查设备选择及批内回退。
 - `build\image-env\Scripts\python.exe tools\check_large_png.py -v` 检查 PNG16 流式输出与整帧分配边界。图片测试中的 JXL 回退用例需要 `ipl-jxl.exe`。
 - `python tools/check_ffmpeg.py -v` 检查自动搜索和显式路径。`cargo test --manifest-path gui/Cargo.toml --locked --release` 检查界面、递归扫描与同名输出。
 - 遇到构建目录缺模型、裸帧布局错误或编译时 EXE 被占用，先查第 11 节。
@@ -84,7 +85,9 @@ IPG2 写入 32 位宽高和标志，随后为可选预览及逐行排列的全�
 
 L1 和 mmax 在 `src/lossless_blocks.inc` 内部处理 GPU 样本配对。分区可等分时按分区扩展奇数末边，不改码流尺寸。无法等分时内核拟合参数，由 CPU 按原网格生成符号。原有 `legacy_aligned` 仅用于兼容旧 IPG2。
 
-IPF1 记录尺寸、档位、采样、位深、色彩、透明、预览与 CRF。按行写入分块，先写可选预览，再写全图。每条记录保存长度、CRC32 和负载，透明度另存压缩 A16。分量无损复用 16 位整数预测器。RGB 原样无损直接写原有 IL、ILA1 或 IPG2。
+IPF1 记录尺寸、档位、采样、位深、色彩、透明、预览与 CRF。按行写入分块，先写可选预览，再写全图。每条记录保存长度、CRC32 和负载，透明度另存压缩 A16。分量无损的 12、14 位使用 16 位预测器。RGB 原样无损用 IL、ILA1 或 IPG2 保留 8、10 或 16 位。位深从 `image_io.py` 和 `src/ipl_jxl.cpp` 传到 `ipl_image.py`，便携版对应 `src/ipl_input.cpp`。调色板见 `src/lossless_palette.inc`，ILR1 上限和还原见 `src/lossless_raster.inc`。
+
+批量编码的临时目录由 GUI 或 `ipl_image.py` 按批创建。`fusion.Session` 用其中的 `linalg-unavailable` 标记在跨进程调用间跳过已失败的 LinAlg，独立拖放工具在进程内记住设备序号。外部脚本接入见 [目录批量编码](docs/image.zh.md#文件夹批量编码)。
 
 传统通用档对各面单独调用 IPC1，神经档按各面范围归一化后送入固定画布，能同排放下的两个色度面并排编码。融合通用档以独立解码后的神经底图为参考，对每面再编码传统残差。仅 420p10 的传统及融合档使用完整三面联合优化。其他位深和采样复用质量曲线，尚未单独调优。
 
