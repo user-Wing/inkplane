@@ -18,6 +18,8 @@ PRESETS = {"traditional": ("p1-gs", "p2"), "neural": ("n17",),
 def core(session, *args):
     if session.requested:
         args = (*args, "--device", session.requested)
+    if args[0] == "enc" and session.batch:
+        args = (*args, "--batch-state", session.batch)
     return inkplane.main(list(map(str, args)))
 
 
@@ -36,9 +38,13 @@ def ipc(session, work, preset, dims, bits, plane=None, q=None, packet=None):
     exe = fusion.BUILD / "ipl-plane.exe"
     if plane is not None:
         plane.tofile(src)
+        choice = session.requested or ("auto" if "d3d12-linalg" in session.choices() else "auto-vulkan")
         result = subprocess.check_output([exe, "enc", str(w), str(h), str(bits), str(q), preset,
-                                          session.requested or "auto", src, dst])
-        session.devices.add(json.loads(result)["device"])
+                                          choice, src, dst])
+        device = json.loads(result)["device"]
+        if choice == "auto" and device != "d3d12-linalg":
+            session.disable_linalg()
+        session.devices.add(device)
         return dst.read_bytes()
     if len(packet) < 13 or packet[5] != bits or struct.unpack_from("<HH", packet, 9) != (w, h):
         raise ValueError("IPC1 component layout differs")

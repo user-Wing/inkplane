@@ -28,8 +28,10 @@ string analyze(const wstring& requested, const V& samples, Activity& a) {
   a.planes[1] = {1, 1, 0, count};
   a.planes[2] = {1, 1, 0, count+1};
   a.data.resize(count+2);
+  const bool automatic = requested == L"auto" || requested == L"auto-vulkan";
   for (string name : {"d3d12-linalg", "vulkan", "d3d12", "d3d11", "cpu"}) {
-    if (requested != L"auto" && requested != wstring(name.begin(), name.end())) continue;
+    if (requested == L"auto-vulkan" && name == "d3d12-linalg") continue;
+    if (!automatic && requested != wstring(name.begin(), name.end())) continue;
     try {
       if (name == "cpu") analyzeCpu(samples.data(), a);
       else if (name == "vulkan") {
@@ -44,7 +46,7 @@ string analyze(const wstring& requested, const V& samples, Activity& a) {
       }
       return name;
     } catch (const exception&) {
-      if (requested != L"auto" || name == "cpu") throw;
+      if (!automatic || name == "cpu") throw;
     }
   }
   throw invalid_argument("Unknown device");

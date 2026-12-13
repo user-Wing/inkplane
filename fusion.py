@@ -19,12 +19,27 @@ W, H = 3840, 2160
 
 
 class Session:
-    def __init__(self, device=None, external=None):
-        self.requested = device
+    def __init__(self, device=None, external=None, batch=None):
+        # A batch may span many ipl-image processes. Only a failed LinAlg
+        # attempt is sticky; Vulkan still has the usual fallback chain.
+        self.batch = batch
+        self.requested = None if batch and device == "d3d12-linalg" else device
         self.external = external
         self.process = self.backend = self.profile = None
         self.unavailable = set()
         self.convert = convert
+
+    def choices(self):
+        if self.requested:
+            return [self.requested]
+        if self.batch and (self.batch / "linalg-unavailable").is_file():
+            self.unavailable.add("d3d12-linalg")
+        return [d for d in WORKERS if d not in self.unavailable]
+
+    def disable_linalg(self):
+        self.unavailable.add("d3d12-linalg")
+        if self.batch:
+            (self.batch / "linalg-unavailable").touch()
 
     def close(self):
         if self.process:
@@ -40,11 +55,9 @@ class Session:
         # N17L and N17B do not share entropy contexts.
         if self.process and (not profile or self.profile == profile):
             return
-        choices = [self.requested] if self.requested else WORKERS
+        choices = self.choices()
         errors = []
         for device in choices:
-            if device in self.unavailable:
-                continue
             if profile and (device == "d3d12-linalg") != (profile == b"N17L"):
                 continue
             self.close()
@@ -61,6 +74,8 @@ class Session:
             except (OSError, ValueError) as error:
                 errors.append(f"{device}: {error}")
             self.close()
+            if not profile and not self.requested and device == "d3d12-linalg":
+                self.disable_linalg()
         raise RuntimeError("No compatible N17 worker: " + (", ".join(errors) or "device/profile mismatch"))
 
     def run(self, job, src, dst):
@@ -85,7 +100,10 @@ class Session:
             # Some drivers fail at first dispatch, after worker initialization.
             if profile or self.requested or dst.exists() or self.backend == "cpu":
                 raise RuntimeError(f"N17 {self.backend} failed during {job}")
-            self.unavailable.add(self.backend)
+            if self.backend == "d3d12-linalg":
+                self.disable_linalg()
+            else:
+                self.unavailable.add(self.backend)
             self.close()
 
 

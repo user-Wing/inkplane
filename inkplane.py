@@ -120,12 +120,12 @@ def encode_traditional(args, clean, source, work, result):
     return result
 
 
-def encode_native(args, clean, source, work, result):
+def encode_native(args, clean, source, work, result, session):
     mode = LOSSLESS_PRESETS.get(args.preset)
     w, h = args.width, args.height
-    devices = [args.device] if args.device else list(fusion.WORKERS)
+    devices = session.choices()
     if mode and (mode in ("l2", "l3") or args.bits != 16):
-        if args.device not in (None, "cpu"):
+        if session.requested not in (None, "cpu"):
             raise ValueError("GPU fitting needs RGB16 L1 or mmax")
         devices = ["cpu"]
     for device in devices:
@@ -151,6 +151,8 @@ def encode_native(args, clean, source, work, result):
             if device == devices[-1] or (isinstance(error, subprocess.CalledProcessError)
                                          and not str(error.cmd[1]).startswith("enc-")):
                 raise
+            if device == "d3d12-linalg":
+                session.disable_linalg()
             print(f"{device} unavailable, trying next encoder", file=sys.stderr)
 
 
@@ -238,14 +240,14 @@ def execute(args, clean, source, alpha, result, work, session):
                 opts = argparse.Namespace(**vars(args))
                 opts.preset, opts.q = "p1-gs", 2 * args.q
                 opts.width, opts.height = w, h
-                layer, device = encode_native(opts, clean, diff, folder, folder / "residual.ink")
+                layer, device = encode_native(opts, clean, diff, folder, folder / "residual.ink", session)
                 devices.add(device)
                 return layer.read_bytes()
             fusion.encode(session, raw, color, folder, w, h, args.q, args.preset == "p1", args.rgb, residual)
         else:
             opts = argparse.Namespace(**vars(args))
             opts.width, opts.height = w, h
-            color, device = encode_native(opts, clean, raw, folder, color)
+            color, device = encode_native(opts, clean, raw, folder, color, session)
             devices.add(device)
         if mask:
             run(clean, "alpha-pack", w, h, color, mask, tile, exe=exe)
@@ -276,6 +278,7 @@ def main(argv=None):
     enc.add_argument("--q", type=int, help="p1: 1..800 (1..24 adds P1-GS residual), n17: 25..800, traditional: 1..512")
     enc.add_argument("--bits", type=int, choices=(10, 16), help="RGB sample depth for lossless")
     enc.add_argument("--adapter", help="native GPU adapter name fragment")
+    enc.add_argument("--batch-state", type=Path, help="existing directory shared only by encodes in one batch")
     enc.add_argument("--progressive", action="store_true", help="write a decodable preview before the native tiles")
     enc.add_argument("--rgb", action="store_true", help="supply RGB48LE instead of YUV420P10LE to fused p1")
     dec = commands.add_parser("dec")
@@ -350,7 +353,10 @@ def main(argv=None):
              if not key.upper().startswith(("INK_", "IPC1_", "INKPLANE_"))}
     if getattr(args, "adapter", None):
         clean["INK_GPU_ADAPTER"] = args.adapter
-    session = fusion.Session(args.device, n17)
+    batch = getattr(args, "batch_state", None)
+    if batch and not batch.is_dir():
+        parser.error("--batch-state requires an existing directory")
+    session = fusion.Session(args.device, n17, batch)
     started = perf_counter()
     with TemporaryDirectory(prefix="inkplane-profile-", dir=output.parent) as directory:
         work = Path(directory)

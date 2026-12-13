@@ -1,13 +1,16 @@
 """Check routing without executing a different GPU backend."""
 from io import StringIO
 from pathlib import Path
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fusion
+import inkplane
 
 
 class DeviceRouting(unittest.TestCase):
@@ -50,6 +53,45 @@ class DeviceRouting(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.session("d3d12-linalg").start(None)
         self.assertEqual(self.called, [("d3d12-linalg", "session")])
+
+    def test_batch_neural(self):
+        for failures in (self.fail, self.dispatch_failure):
+            with TemporaryDirectory() as folder:
+                self.called.clear()
+                failures.add("d3d12-linalg")
+                for device in ("d3d12-linalg", None):
+                    session = fusion.Session(device, batch=Path(folder))
+                    session.run("encode", Path("input.rgb16"), Path(folder)/"image.n17")
+                    session.close()
+                self.assertEqual([d for d, _ in self.called], ["d3d12-linalg", "vulkan", "vulkan"])
+                failures.clear()
+
+    def test_batch_native(self):
+        def encode(env, command, w, h, bits, preset, source, result, exe):
+            device = "d3d12-linalg" if env["INK_D3D12_LINALG"] == "1" else preset.split("-")[-1]
+            self.called.append(device)
+            if device in self.fail:
+                raise subprocess.CalledProcessError(1, [exe, command])
+            Path(result).write_bytes(b"ok")
+
+        with TemporaryDirectory() as folder, patch.object(inkplane, "run", encode), \
+                patch.object(inkplane, "ENCODER", Path(__file__)):
+            state = Path(folder)
+            (state/"in").write_bytes(bytes(12*12*6))
+            args = ["enc", "l1", str(state/"in"), str(state/"out"), "--bits", "16",
+                    "--width", "12", "--height", "12"]
+            batch = [*args, "--batch-state", folder]
+            self.fail.add("d3d12-linalg")
+            self.assertEqual(inkplane.main([*batch, "--device", "d3d12-linalg"])["device"], "vulkan")
+            self.assertEqual(inkplane.main(batch)["device"], "vulkan")
+            self.fail.add("vulkan")
+            self.assertEqual(inkplane.main(batch)["device"], "d3d12")
+            with self.assertRaises(subprocess.CalledProcessError):
+                inkplane.main([*args, "--device", "d3d12-linalg"])
+            self.fail.clear()
+            self.assertEqual(inkplane.main(args)["device"], "d3d12-linalg")
+            self.assertEqual(self.called, ["d3d12-linalg", "vulkan", "vulkan", "vulkan", "d3d12",
+                                           "d3d12-linalg", "d3d12-linalg"])
 
     def test_profiles(self):
         session = self.session()

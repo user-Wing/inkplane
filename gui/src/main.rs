@@ -265,6 +265,7 @@ fn encode_folder(ui: &InkPlane, input: PathBuf, output: PathBuf, ffmpeg: String)
             return Err("输入文件夹及子目录中没有支持的图片".into());
         }
         let (mut done, mut skipped, mut failed) = (0, 0, 0);
+        let batch_state = tempfile::tempdir().map_err(|e| e.to_string())?;
         let mut first_error = String::new();
         for (index, (src, dst)) in jobs.into_iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
@@ -281,7 +282,11 @@ fn encode_folder(ui: &InkPlane, input: PathBuf, output: PathBuf, ffmpeg: String)
             );
             let _ = weak.upgrade_in_event_loop(move |ui| status(&ui, &current, false));
             let mut cmd = codec(&src, &ffmpeg);
-            cmd.args(&options).arg("-n").arg(&dst);
+            cmd.args(&options)
+                .arg("-batch-state")
+                .arg(batch_state.path())
+                .arg("-n")
+                .arg(&dst);
             match std::fs::create_dir_all(dst.parent().unwrap())
                 .map_err(|e| e.to_string())
                 .and_then(|_| run_codec(cmd))

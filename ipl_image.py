@@ -1,5 +1,6 @@
-"""Encode or decode a single image with external FFmpeg and InkPlane."""
+"""Encode images or a directory, or decode one IPL with external FFmpeg and InkPlane."""
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ def options(argv):
     p.add_argument("-depth", type=int, choices=DEPTHS)
     p.add_argument("-colorspace", type=str.lower, choices=("ipt", "yuv"))
     p.add_argument("-device", choices=("auto", *fusion.WORKERS), default="auto")
+    p.add_argument("-batch-state", type=Path, help="share an existing scratch directory across one batch of encodes")
     probe = p.add_mutually_exclusive_group()
     probe.add_argument("-devices", action="store_true")
     probe.add_argument("-find-ffmpeg", nargs="?", const="", metavar="PATH",
@@ -50,16 +52,21 @@ def options(argv):
     opt = p.parse_args(argv)
     if opt.devices or opt.find_ffmpeg is not None:
         return opt
-    if not opt.source or not opt.output or not opt.source.is_file():
+    if not opt.source or not opt.output or not (opt.source.is_file() or opt.source.is_dir()):
         p.error("expected -i INPUT and OUTPUT")
     opt.source, opt.output = opt.source.resolve(), opt.output.resolve()
+    opt.folder = opt.source.is_dir()
     if opt.source == opt.output or (opt.output.exists() and opt.output.samefile(opt.source)):
         p.error("input and output must differ")
-    if opt.output.exists() and not opt.y:
+    if opt.folder and (opt.f or opt.s or (opt.output.exists() and not opt.output.is_dir())):
+        p.error("directory encoding requires image inputs and an output directory")
+    if not opt.folder and opt.output.exists() and not opt.y:
         p.error("output exists, use -y to replace")
-    if not opt.output.parent.is_dir():
+    if not opt.folder and not opt.output.parent.is_dir():
         p.error("output directory does not exist")
-    opt.encode = opt.output.suffix.lower() == ".ipl"
+    opt.encode = opt.folder or opt.output.suffix.lower() == ".ipl"
+    if opt.batch_state and (not opt.encode or not opt.batch_state.is_dir()):
+        p.error("-batch-state requires an existing directory and an encoding job")
     if opt.thumbnail:
         opt.thumbnail = opt.thumbnail.resolve()
         if opt.encode or opt.f or opt.thumbnail.suffix.lower() != ".png":
@@ -234,12 +241,8 @@ def process(opt, session, work):
     return dict(**info, bytes=opt.output.stat().st_size)
 
 
-def main(argv=None):
-    opt = options(argv)
-    if opt.find_ffmpeg is not None:
-        return find_ffmpeg(opt.find_ffmpeg or None)
-    start = perf_counter()
-    session = fusion.Session(None if opt.device == "auto" else opt.device)
+def run_one(opt):
+    session = fusion.Session(None if opt.device == "auto" else opt.device, batch=opt.batch_state)
     session.devices = set()
     try:
         if opt.devices:
@@ -251,9 +254,65 @@ def main(argv=None):
                 return dict(linalg=False, reason=str(error), devices=list(fusion.WORKERS))
         parent = opt.output.parent if native_path(opt.output.parent) else None
         with TemporaryDirectory(prefix="ipl-image-", dir=parent) as temp:
-            result = process(opt, session, Path(temp))
+            return process(opt, session, Path(temp))
     finally:
         session.close()
+
+
+def folder_jobs(source, output):
+    # Match the GUI's recursion and collision rules (gui/src/batch.rs).
+    extensions = set("png jpg jpeg jfif bmp tif tiff webp avif jxl heic heif gif apng jp2 j2k tga ppm pgm pam qoi exr".split())
+    for folder, dirs, names in os.walk(source):
+        base = Path(folder)
+        dirs[:] = sorted(d for d in dirs if base/d != output and
+                         not getattr((base/d).lstat(), "st_file_attributes", 0) & 0x400)
+        files = [base/n for n in names if Path(n).suffix[1:].lower() in extensions]
+        counts = Counter(p.stem.lower() for p in files)
+        expanded = set()
+        for file in sorted(files, key=lambda p: (p.stem.lower(), p.name)):
+            stem = file.stem.lower()
+            dest = file.with_suffix(".ipl").name
+            if counts[stem] > 1 or stem in expanded:
+                expanded.add(file.name.lower())
+                dest = file.name + ".ipl"
+            yield file, output / base.relative_to(source) / dest
+
+
+def run_folder(opt):
+    done = skipped = failed = size = 0
+    devices = set()
+    for src, dst in folder_jobs(opt.source, opt.output):
+        if dst.is_file() and not opt.y:
+            skipped += 1
+            continue
+        job = argparse.Namespace(**vars(opt))
+        job.source, job.output = src, dst
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            info = run_one(job)
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+            failed += 1
+            print(f"{src}: {error}", file=sys.stderr)
+            continue
+        size += info["bytes"]
+        devices.update(info["device"].split(","))
+        done += 1
+    if not (done + skipped + failed):
+        raise ValueError("No supported images in the input directory")
+    return dict(encoded=done, skipped=skipped, failed=failed, bytes=size, device=",".join(sorted(devices)))
+
+
+def main(argv=None):
+    opt = options(argv)
+    if opt.find_ffmpeg is not None:
+        return find_ffmpeg(opt.find_ffmpeg or None)
+    start = perf_counter()
+    if not opt.devices and opt.folder:
+        with TemporaryDirectory(prefix="ipl-batch-") as state:
+            opt.batch_state = opt.batch_state or Path(state)
+            result = run_folder(opt)
+    else:
+        result = run_one(opt)
     result["seconds"] = round(perf_counter()-start, 4)
     return result
 
@@ -261,6 +320,9 @@ def main(argv=None):
 if __name__ == "__main__":
     sys.stderr.reconfigure(encoding="utf-8")
     try:
-        print(json.dumps(main()))
+        result = main()
+        print(json.dumps(result))
+        if result.get("failed"):
+            raise SystemExit(1)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from error
