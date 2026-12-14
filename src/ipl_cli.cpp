@@ -1,6 +1,8 @@
 // Portable single-frame lossless frontend. All file paths come from wmain.
 #define NOMINMAX
 #include <windows.h>
+#include <intrin.h>
+#define IPL_RUNTIME
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -9,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <condition_variable>
 #include <immintrin.h>
 #include <iostream>
 #include <memory>
@@ -21,6 +24,7 @@
 namespace {
 using namespace std;
 namespace fs = std::filesystem;
+#include "decode_cpu.inc"
 #include "lossless_standalone.inc"
 
 void usage() {
@@ -40,13 +44,14 @@ void usage() {
 #endif
        << "  --device is an alias for --backend.\n"
        << "  ipl -d input.ipl [output.png]\n"
+       << "  IPL_SIMD=auto|scalar|sse2|avx2|avx512 (CPU kernels)\n"
        << "Default: l1, auto, same folder. Existing files are never overwritten.\n";
 }
 
 V encode(IplImage& image, int preset, const wstring& api) {
   using lossless::Backend;
   const int w = image.width, h = image.height;
-  const bool neural = preset == 4;
+  const bool neural = preset == 4 && cpu::caps().neural;
   const auto backend = api == L"cpu" ? Backend::CPU : Backend::GPU;
   const bool d11 = api == L"d3d11";
   auto gpu = d11 ? losslessD3d11 : losslessGpu;
@@ -129,7 +134,6 @@ V decodePng(const fs::path& path) {
   bool png8 = bits == 8;
   for (size_t i = 0; png8 && i < a.size(); i += 2) png8 = a[i] == a[i + 1];
   const int channels = a.empty() ? 3 : 4;
-  V scan(1 + (png8 ? 1 : 2) * channels * w);
   V out{137,80,78,71,13,10,26,10};
   auto big = [](V& b, uint32_t x) { putLE(b, _byteswap_ulong(x), 4); };
   auto chunk = [&](const char* type, const V& data) {
@@ -144,46 +148,7 @@ V decodePng(const fs::path& path) {
   big(ihdr, h);
   ihdr.insert(ihdr.end(), {uint8_t(png8 ? 8 : 16), uint8_t(a.empty() ? 2 : 6), 0, 0, 0});
   chunk("IHDR", ihdr);
-  z_stream stream{};
-  ck(deflateInit(&stream, 1) == Z_OK);
-  struct End {
-    z_stream& stream;
-    ~End() { deflateEnd(&stream); }
-  } cleanup{stream};
-  V compressed(1 << 20);
-  stream.next_out = compressed.data();
-  stream.avail_out = uInt(compressed.size());
-  for (int y = 0; y < h; ++y) {
-    auto* dest = scan.data();
-    *dest++ = 1;
-    unsigned previous[4]{};
-    for (int x = 0; x < w; ++x) {
-      const size_t i = size_t(y) * w + x;
-      for (int c = 0; c < channels; ++c) {
-        const size_t offset = c == 3 ? 2 * i : 6 * i + 2 * c;
-        unsigned v = getLE(c == 3 ? a : rgb, offset, 2);
-        if (bits == 10 && c != 3) v = (v * 65535 + 511) / 1023;
-        if (bits == 8 && c != 3 && !png8) v *= 257;
-        if (!png8) *dest++ = uint8_t((v >> 8) - (previous[c] >> 8));
-        *dest++ = uint8_t(v - previous[c]);
-        previous[c] = v;
-      }
-    }
-    stream.next_in = scan.data();
-    stream.avail_in = uInt(scan.size());
-    const bool last = y + 1 == h;
-    do {
-      const int status = deflate(&stream, last ? Z_FINISH : Z_NO_FLUSH);
-      ck(status == Z_OK || status == Z_STREAM_END);
-      if (!stream.avail_out || status == Z_STREAM_END) {
-        compressed.resize(compressed.size() - stream.avail_out);
-        if (!compressed.empty()) chunk("IDAT", compressed);
-        if (status == Z_STREAM_END) break;
-        stream.next_out = compressed.data();
-        stream.avail_out = uInt(compressed.size());
-      }
-    } while (stream.avail_in || last);
-  }
+#include "decode_png.inc"
   chunk("IEND", {});
   return out;
 }
@@ -205,6 +170,7 @@ void writeNew(const fs::path& path, const V& bytes) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) try {
+  cpu::caps();
   if (argc == 1) { usage(); return 0; }
   int preset = 1;
   bool decode = false;

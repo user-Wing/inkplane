@@ -3,6 +3,9 @@ namespace lossless {
 #include "mmax_model.inc"
 
 uint32_t checksum(const uint8_t* raw, size_t size) {
+#ifdef IPL_RUNTIME
+  if (!cpu::caps().crc) return cpu::portableCrc(raw,size);
+#endif
   uint64_t crc = ~0u;
   size_t i = 0;
   for (; i + 8 <= size; i += 8) {
@@ -22,13 +25,14 @@ uint32_t checksum(const V& raw) { return checksum(raw.data(), raw.size()); }
 #include "lossless_raster.inc"
 
 #include "lossless_jpeg.inc"
+#include "lossless_spatial.inc"
 
 bool blockMagic(const V& packet) {
   if (packet.size() < 4) return false;
   const auto* p = packet.data();
   return !memcmp(p, "ILB1", 4) || !memcmp(p, "ILB2", 4) || !memcmp(p, "ILM1", 4) ||
          !memcmp(p, "ILP1", 4) || !memcmp(p, "ILG1", 4) || !memcmp(p, "ILR1", 4) ||
-         !memcmp(p, "ILJ1", 4) || !memcmp(p, "ILJ2", 4);
+         !memcmp(p, "ILJ1", 4) || !memcmp(p, "ILJ2", 4) || !memcmp(p, "ILS1", 4) || !memcmp(p, "ILS2", 4) || !memcmp(p, "ILS3", 4);
 }
 
 int blockDepth(const V& packet) {
@@ -139,6 +143,30 @@ struct Block {
         const int* p = plane[3 * j + c].data() + i;
         const int ref = j ? 0 : p[g ? 0 : -1];
         if (j == g) base[c] = ref;
+#ifdef IPL_RUNTIME
+        if (bits==16 && preset==1) {
+          // Five columns at radius two. The last row of the current band
+          // contributes only the two causal samples to the left.
+          if (r==2) {
+            for (int y=-2;y<=(j==g ? -1 : 2);++y) {
+              auto* q=p+y*w-2;
+              for (int t=0;t<5;++t) x[n+t]=q[t]-ref;
+              n+=5;
+            }
+            if (j==g) {
+              x[n++]=p[-2]-ref;
+              x[n++]=p[-1]-ref;
+            }
+          } else {
+            for (int y=-1;y<=1;++y) {
+              auto* q=p+y*w;
+              x[n++]=q[-1];
+              x[n++]=q[0];
+              x[n++]=q[1];
+            }
+          }
+        } else
+#endif
         for (int y = -r; y <= (j == g ? 0 : r); ++y)
           for (int dx = -r; dx <= (j == g && !y ? -1 : r); ++dx) x[n++] = p[y * w + dx] - ref;
         if (!j) {
@@ -160,6 +188,45 @@ struct Block {
     for (int k = 0; k < n; ++k) sum += I(coef[k]) * x[k];
     return int(sum >> 11);
   }
+
+#ifdef IPL_RUNTIME
+  // The n shared taps are independent of this pixel. Accumulate signed 32x32
+  // products into 64 bits before appending the 0/1/2 causal channel terms.
+  template<bool wide>
+  __declspec(noinline) static void dot3(const Filter& coef, const Row& x, int n, I* out) {
+    if constexpr (wide) {
+      __m512i sums[3]{};
+      for (int k=0;k<n;k+=16) {
+        const auto mask=__mmask16(0xffffu >> max(0,16-(n-k)));
+        auto a=_mm512_maskz_loadu_epi32(mask,x.data()+k);
+        auto odd=_mm512_srli_epi64(a,32);
+        for (int c=0;c<3;++c) {
+          auto b=_mm512_maskz_loadu_epi32(mask,coef[c].data()+k);
+          sums[c]=_mm512_add_epi64(sums[c],_mm512_mul_epi32(a,b));
+          sums[c]=_mm512_add_epi64(sums[c],_mm512_mul_epi32(odd,_mm512_srli_epi64(b,32)));
+        }
+      }
+      for (int c=0;c<3;++c) out[c]=1024+_mm512_reduce_add_epi64(sums[c]);
+    } else {
+      __m256i sums[3]{};
+      int k=0;
+      for (;k+8<=n;k+=8) {
+        auto a=_mm256_loadu_si256((const __m256i*)(x.data()+k));
+        auto odd=_mm256_srli_epi64(a,32);
+        for (int c=0;c<3;++c) {
+          auto b=_mm256_loadu_si256((const __m256i*)(coef[c].data()+k));
+          sums[c]=_mm256_add_epi64(sums[c],_mm256_mul_epi32(a,b));
+          sums[c]=_mm256_add_epi64(sums[c],_mm256_mul_epi32(odd,_mm256_srli_epi64(b,32)));
+        }
+      }
+      for (int c=0;c<3;++c) {
+        auto t=_mm_add_epi64(_mm256_castsi256_si128(sums[c]),_mm256_extracti128_si256(sums[c],1));
+        out[c]=1024+_mm_cvtsi128_si64(_mm_add_epi64(t,_mm_srli_si128(t,8)));
+        for(int j=k;j<n;++j) out[c]+=I(coef[c][j])*x[j];
+      }
+    }
+  }
+#endif
 
   int classes() const { return preset == 1 ? 32 : preset == 2 ? 16 : 0; }
 
@@ -201,14 +268,30 @@ struct Block {
         alignas(32) float v[capacity]{};
         for (int k = 0; k < m; ++k) v[k] = float(values[k]);
         const float wt = pass ? 16.f * unit / (float(size) * size) : 1.f / size;
-        for (int k = 0; k < m; ++k) {
-          auto* row = &gram[k * stride];
-          const auto a = _mm256_set1_ps(v[k] * wt);
-          for (int j = k & ~7; j < stride; j += 8)
-            _mm256_storeu_ps(row + j, _mm256_fmadd_ps(a, _mm256_load_ps(v + j), _mm256_loadu_ps(row + j)));
+#ifdef IPL_RUNTIME
+        if (!cpu::caps().neural) {
+          for (int k=0;k<m;++k) {
+            auto* row = &gram[k * stride];
+            const float a = v[k]*wt;
+            for (int j=k&~7;j<stride;++j) row[j] += a*v[j];
+          }
+          continue;
         }
+#endif
+        accumulateGram(gram.data(),v,wt,m,stride);
       }
       solve(gram.data(), stride, unit, n, weights);
+    }
+  }
+#ifdef IPL_RUNTIME
+  __declspec(noinline)
+#endif
+  static void accumulateGram(float* gram, const float* v, float wt, int m, int stride) {
+    for (int k=0;k<m;++k) {
+      auto* row = gram+k*stride;
+      const auto a = _mm256_set1_ps(v[k]*wt);
+      for (int j=k&~7;j<stride;j+=8)
+        _mm256_storeu_ps(row+j,_mm256_fmadd_ps(a,_mm256_load_ps(v+j),_mm256_loadu_ps(row+j)));
     }
   }
   static void solve(const float* gram, int stride, int unit, int n, Filter& weights) {
@@ -282,6 +365,10 @@ struct Block {
   template <bool encode, class Code>
   void walk(const Filter* filters, Code code) {
     const int mask = (1 << bits) - 1;
+#ifdef IPL_RUNTIME
+    auto dot = !encode && bits==16 && cpu::caps().width>=cpu::avx2
+      ? (cpu::caps().dot==cpu::avx512 ? dot3<true> : dot3<false>) : nullptr;
+#endif
     vector<int> history(3 * (w + 1)), activity(w * h * 3);
     for (int g = 0; g < 4; ++g) {
       fill(history.begin(), history.end(), 0);
@@ -294,10 +381,21 @@ struct Block {
           int base[3];
           const int n = x >= 2 && x < w - 2 && y >= 2 && y < h - 2 ? features(g, i, v, base) : 0;
           const int id = n ? group(g, i) : 0;
+#ifdef IPL_RUNTIME
+          I sums[3];
+          if (dot && n) dot(filters[id],v,n,sums);
+#endif
           for (int c = 0; c < 3; ++c) {
             const int k = 3 * g + c;
             int* p = &plane[k][i];
             int pred;
+#ifdef IPL_RUNTIME
+            if (dot && n) {
+              I sum=sums[c];
+              for (int j=0;j<c;++j) sum+=I(filters[id][c][n+j])*v[n+j];
+              pred=base[c]+int(sum>>11);
+            } else
+#endif
             if (n)
               pred = base[c] + predict(filters[id][c], v, n + c);
             else {
@@ -441,8 +539,13 @@ struct Block {
       };
       if (preset == 3)
         direct<false>(data, stride, rect, read);
-      else if (priors)
-        neural<false>(filters, read, priors);
+      else if (priors) {
+#ifdef IPL_RUNTIME
+        if (!cpu::caps().neural) neural<false,false,CausalNet<PortableMath>>(filters,read,priors);
+        else
+#endif
+          neural<false>(filters,read,priors);
+      }
       else
         walk<false>(filters, read);
       ck(ans.pos == ans.start && ans.state == ansFloor);
@@ -717,6 +820,10 @@ V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backen
 V packBlocks(V raw, int w, int h, int bits, int preset, Backend backend = Backend::Auto,
              void (*release)() = nullptr, decltype(losslessGpu)* encodeGpu = losslessGpu,
              mmax::Trainer train = nullptr) {
+  const bool search = preset == 4;
+#ifdef IPL_RUNTIME
+  if (search && !cpu::caps().neural) preset = 1;
+#endif
   auto jobs = grid(w, h, bits, preset);
   ck(raw.size() == size_t(w) * h * 6);
   if (backend == Backend::GPU && !supportsGpu(w, h, bits, preset))
@@ -740,21 +847,48 @@ V packBlocks(V raw, int w, int h, int bits, int preset, Backend backend = Backen
   }
   // Repeated colors can also be clipped channels with noisy, poorly predicted
   // indices. Compare actual packets, including the dictionary and model tables.
+  // Overlap the extra RGB8 candidate with the existing block search.
+  future<V> enhanced;
+  int spatialMode = 0;
+  if (bits == 8 && thorough) {
+    spatialMode = spatial::choose(raw, w, h);
+    enhanced = async(launch::async, [&raw, w, h, spatialMode] {
+      return spatial::process<true>(raw, {}, w, h, 15, spatialMode+2);
+    });
+  }
   V regular;
   if (preset == 4 && (bits != 16 || w * h >= 1000000)) {
     regular = packDense(raw, w, h, bits, 1, grid(w, h, bits, 1), backend, nullptr, encodeGpu, nullptr);
-    if (!indexed.empty() && indexed.size() <= regular.size()) {
+    if (bits != 8 && !indexed.empty() && indexed.size() <= regular.size()) {
       if (release) release();
       return finish(move(regular));
     }
   }
   auto packet = packDense(raw, w, h, bits, preset, move(jobs), backend, release, encodeGpu, train);
   if (!regular.empty() && regular.size() <= packet.size()) packet.swap(regular);
+  if (enhanced.valid()) {
+    auto compare = [&](V candidate) {
+      if (candidate.size() < packet.size()) packet.swap(candidate);
+    };
+    compare(enhanced.get());
+    if (search) {
+      compare(spatial::process<true>(raw, {}, w, h, 16, spatialMode));
+      compare(spatial::process<true>(raw, {}, w, h, 16, 5-spatialMode));
+      compare(spatial::process<true>(raw, {}, w, h, 16, spatialMode+4));
+      compare(spatial::process<true>(raw, {}, w, h, 16, spatialMode+6));
+      compare(spatial::process<true>(raw, {}, w, h, 16));
+    }
+  }
   return finish(move(packet));
 }
 
 V unpackBlocks(const V& packet, int workers) {
   ck(workers >= 1 && workers <= 32 && blockMagic(packet));
+  if (packet[2] == 'S') {
+    ck(packet.size() >= 13 && packet[8] == 8);
+    V raw;
+    return spatial::process<false>(raw, packet, getLE(packet, 4, 2), getLE(packet, 6, 2), workers);
+  }
   if (packet[2] == 'J') return jpeg::process<false>(packet, workers);
   if (packet[2] == 'R') return raster::unpack(packet);
   ck(packet.size() >= 18);

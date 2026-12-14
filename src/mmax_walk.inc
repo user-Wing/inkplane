@@ -1,6 +1,6 @@
 // Training samples use only ILB1 residuals, independent of any neural prediction.
 // Final encoding and decoding run the same causal updates from transmitted weights.
-template <bool encode, bool collect = false, class Code>
+template <bool encode, bool collect = false, class Net = MmaxNet, class Code>
 void neural(const Filter* filters, Code code, const uint8_t* priors, vector<uint16_t>* samples = nullptr,
             unsigned count = 0, unsigned start = 0, unsigned quota = 0) {
   const int mask = (1 << bits) - 1;
@@ -16,7 +16,7 @@ void neural(const Filter* filters, Code code, const uint8_t* priors, vector<uint
   }
   vector<Trip> err(w * h), prev(w * h), avg(w * h);
   for (int g = 0; g < 4; g++) {
-    MmaxNet m;
+    Net m;
     if (!collect) m.load(priors + g * MmaxNet::bytes);
     unsigned step = 0;
     const unsigned area = unsigned((cols - 1) * (rows - 1));
