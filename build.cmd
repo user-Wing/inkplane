@@ -112,7 +112,7 @@ if exist "%JPEG_ROOT%\jpeg\jpeg-static.lib" (
   copy /y "%JPEG_ROOT%\jpeg-src\LICENSE.md" "%OUT%\jpeg-LICENSE.md" >nul || exit /b 1
 )
 echo [build] standalone ipl.exe
-cl /nologo /O2 /Ob3 /Gy /Gw /fp:precise /EHsc /std:c++17 /MT /utf-8 /arch:AVX2 /DIPL_MINI %LINALG% ^
+cl /nologo /O2 /Ob3 /Gy /Gw /fp:precise /EHsc /std:c++17 /MT /utf-8 /DIPL_MINI %LINALG% ^
   /I"%Z%" /I"%JXL_DIR%\include" %VK_SOURCE% %JPEG_SOURCE% ipl_cli.cpp ipl_input.cpp direct3d.cpp ^
   /Fe:"%OUT%\ipl.exe" /link /OPT:REF /OPT:ICF /LIBPATH:"%JXL_DIR%\lib" ^
   %JPEG_LINK% jxl.lib jxl_cms.lib jxl_threads.lib hwy.lib brotlidec.lib brotlicommon.lib inkz.lib ^

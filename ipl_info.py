@@ -58,10 +58,12 @@ def inspect(path: Path) -> dict:
             if (profile not in fusion.PROFILES or (step and not 25 <= step <= 800)
                     or min(z, y) < 8 or 428 + z + y != size or size > 128 << 20):
                 raise ValueError("Invalid N17 header")
-        elif tag in (b"ILL1", b"ILB1", b"ILB2", b"ILM1", b"ILP1", b"ILG1", b"ILR1", b"ILJ1", b"ILJ2"):
+        elif tag in (b"ILL1", b"ILB1", b"ILB2", b"ILM1", b"ILP1", b"ILG1", b"ILR1", b"ILJ1", b"ILJ2", b"ILS1", b"ILS2", b"ILS3"):
             kind = "lossless"
             w, h, bits = read(pos + 4, "HHB")
             rgb = True
+            if tag in (b"ILS1", b"ILS2", b"ILS3") and bits != 8:
+                raise ValueError("Invalid spatial depth")
             if tag == b"ILG1":
                 bits = 16  # The grid layout stores a checksum at byte 8.
                 if w % 2 or h % 2:
