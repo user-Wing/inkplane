@@ -88,7 +88,10 @@ static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? 
 enum SyntaxBucket { B_OTHER, B_GEOM, B_CBP, B_SIG, B_MODE, B_TX, B_SPLIT,
                     B_EOB, B_LEVEL, B_LOW, B_SIGN, NBUCKET };
 #include "trace.inc"
+#include "color_mix.inc"
 struct AC {
+  ColorMix* mixAdjust=nullptr;
+  AC* calibratedOut=nullptr;
   NtTrace* ntTrace = nullptr;
   bool enc;
   int xSyntax=0;
@@ -164,8 +167,24 @@ struct AC {
   inline int bitCore(int c, int x, int chance=0) {
     const size_t ntBefore = pos;
     uint32_t pr = chance ? unsigned(chance) : unsigned(shared(c));
+    PriceTrial trial{};
+    if (continuation) pr=priceBefore(trial,c,pr,chance!=0);
+    Correction correction;
+    if (gradient && continuation) pr=correctBefore(correction,pr);
+    array<unsigned,8> keys;
+    int adjusted=0;
+    if (mixAdjust) {
+      adjusted=mixAdjust->predict(c,bucket,pr,keys);
+      if (!calibratedOut) pr=adjusted;
+    }
     uint32_t mid = lo + uint32_t(((uint64_t(hi) - lo + 1) * pr) >> 12) - 1;
     if (!enc) x = val > mid;
+    if (mixAdjust) {
+      mixAdjust->update(c,bucket,adjusted,x,keys);
+      if (calibratedOut) calibratedOut->bitCore(0,x,adjusted);
+    }
+    if (gradient && continuation) correctAfter(correction,x);
+    if (continuation) priceAfter(trial,c,x);
     if (measureCost) {
       // p[c] is the probability of a 0 bit: it sizes the [lo,mid] interval.
       unsigned px = x ? 4096 - pr : pr;
@@ -1121,6 +1140,9 @@ struct Pic {
     if (adaptive && adaptive->stepSyntax!=3) adaptive=nullptr;
     int run=0,state=0,nonzero=0;
     int rowEnergy[32]{},colEnergy[32]{};
+    uint8_t magnitudes[1024];
+    int mass=0;
+    if (adaptive && adaptive->gradient) fill_n(magnitudes,bw*bh,uint8_t(0));
     const int blockBand=(last<max(bw,bh)/2?0:last<max(bw,bh)?1:last<bw*bh/4?2:3);
     const bool model=modeledResidual();
     const int step = (flags & F_NEAR_COEFF) ? 1 : 2;
@@ -1161,6 +1183,35 @@ struct Pic {
           // frequency axis and the distance from the diagonal scan tail.
           const int er=min(7,rowEnergy[v]),ec=min(7,colEnergy[u]);
           const int lo=min(er,ec),hi=max(er,ec);
+          if (adaptive->continuation) {
+            // A point has broad support. A line continues along a narrow
+            // spectral ridge. Every tested neighbour precedes k in reverse.
+            const int a1=u*32/bw,b1=v*32/bh;
+            const int hi1=max(a1,b1),lo1=min(a1,b1);
+            const int sector=lo1==0 ? 0 : lo1*4<=hi1 ? 1 : lo1*2<=hi1 ? 2 : 3;
+            const int leg=hi1==0 ? 0 : 1+hi1/4;
+            adaptive->posCtx=sector+4*(leg+9*int(max(bw,bh)>=16));
+            const auto occupied=[&](int i,int j) {
+              return i>=0 && j>=0 && i<bw && j<bh && levels[j*bw+i]!=0;
+            };
+            const int cone=occupied(u+1,v+1)+occupied(u-1,v+2)+occupied(u+2,v-1);
+            const int same=occupied(u+1,v-1)+occupied(u-1,v+1);
+            const int local=occupied(u+1,v)+occupied(u,v+1);
+            adaptive->ridgeCtx=local+3*(same+2*(cone+4*min(2,run)));
+            if (adaptive->gradient) {
+              // Unvisited slots are zero even when recoding an existing
+              // stream whose entire coefficient array is already known.
+              const auto level=[&](int i,int j) {
+                return i>=0 && j>=0 && i<bw && j<bh ? int(magnitudes[j*bw+i]) : 0;
+              };
+              adaptive->adjacent=level(u+1,v)+level(u,v+1);
+              adaptive->localMass=adaptive->adjacent+level(u+1,v+1)+level(u+1,v-1)+level(u-1,v+1)+
+                  level(u+2,v)+level(u,v+2)+level(u-1,v+2)+level(u+2,v-1);
+              adaptive->outerMass=level(u+2,v+1)+level(u+1,v+2);
+              adaptive->meanLevel=mass/(nonzero+1);
+              adaptive->guideMass=adaptive->guided ? adaptive->guide[idx] : 0;
+            }
+          }
           if (adaptive->ranked) {
             const int major=u>v ? ec : er,minor=u>v ? er : ec;
             const int distance=min(3,run);
@@ -1233,6 +1284,10 @@ struct Pic {
       levels[idx] = uint8_t(min(model ? 5 : 3, m));
       if (adaptive && adaptive->projected) {
         rowEnergy[v]+=min(7,m); colEnergy[u]+=min(7,m);
+        if (adaptive->gradient) {
+          magnitudes[idx]=uint8_t(min(64,m));
+          mass+=min(2047,m);
+        }
       }
     }
     if (prev) copy_n(levels,bw*bh,prev);
@@ -2688,17 +2743,23 @@ struct Pic {
 #include "region_lambda.inc"
 #include "long64.inc"
 #include "macro_residual.inc"
+#include "surface.inc"
+#include "color_field.inc"
   void run() {
     const bool deltaQ=lumaExperiment && (experiment & X_AQ);
     const int baseQ=q,defaultLambda=rdLambdaQ8;
     if (deltaQ) aqMap.assign(size_t(W/64)*(H/64),0);
     buildModeList();
+    if (surfaceMode==3) startField();
+    else if (surfaceMode) startSurface();
     int nstripe = (W + 63) / 64;
     line.assign(nstripe, Fit{});
     if (flags & 16)
       for (int x = 0; x < W; x += 64) lineHeader(x);
     for (int y = 0; y < H; y += 64)
       for (int x = 0; x < W; x += 64) {
+        size_t start=io.pos;
+        if (surfaceMode==3 ? emitField(x,y) : surfaceMode && emitSurface(x,y)) continue;
         if (regional) rdLambdaQ8=regionLambda(x,y,defaultLambda);
         if (deltaQ) setAq(x,y,baseQ);
         if (macroEnabled(x,y)) macroTrial(x,y);
@@ -2707,6 +2768,7 @@ struct Pic {
           if ((flags & 16) && line[x / 64].on) geomUsed++;
           normalTile(x, y);
         }
+        if (colorAudit.is_open()) colorAudit<<x<<','<<y<<",64,0,"<<io.pos-start<<','<<int(modeMap[mapIdx(W,x,y)])<<'\n';
       }
     q=baseQ;
     rdLambdaQ8=defaultLambda;

@@ -77,10 +77,30 @@
     return {t>=0 ? t : l,int(t>=0)+int(l>=0),t>=0 && l>=0 ? 1+int(t==l) : 0};
   }
 
+#include "joint_mrl.inc"
   int mrlModelCode(int id,const ExtraRefs& refs) {
     if (!(experiment & X_MRL_MODEL)) return truncCode(CX_N_MRL,extraDirsLegacy,id);
     const auto near=extraMrlPeer(refs);
     if (near.id>=0 && io.bit(CX_N_MRL_PEER+near.state,id==near.id)) return near.id;
+    if (io.jointTemplate) {
+      const int coded=jointMrl(io,refs,near,id);
+      if (io.mirror) {
+        io.mirror->bucket=B_MODE;
+        ck(io.mirror->jointTemplate && jointMrl(*io.mirror,refs,near,coded)==coded);
+      }
+      return coded;
+    }
+    AC* out=io.mirror && io.mirror->jointTemplate?io.mirror:nullptr;
+    if (out) io.mirror=nullptr;
+    const int coded=mrlTuple(id,refs,near);
+    if (out) {
+      io.mirror=out;
+      out->bucket=B_MODE;
+      ck(jointMrl(*out,refs,near,coded)==coded);
+    }
+    return coded;
+  }
+  int mrlTuple(int id,const ExtraRefs& refs,const MrlPeer& near) {
     constexpr int sl=int(sizeof(extraSlopes)/sizeof(*extraSlopes));
     auto v=extraDirOf(id);
     const auto base=near.id>=0 ? extraDirOf(near.id) : ExtraDir{};

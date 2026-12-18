@@ -36,6 +36,9 @@ constexpr int p1Contour=p1Ranked+2, p2Contour=p2Ranked+2;
 constexpr int p1Template=p1Contour+4, p2Template=p2Contour+4;
 constexpr int p1Motif=p1Template+4, p2Motif=p2Template+4;
 constexpr int p1Sparse=191, p2Sparse=192;
+// Reserved step=3 layouts. Both imply joint CfL and the count-based
+// continuation model. No external predictor or initial counts are needed.
+constexpr int p1Context=61, p2Context=62, p1JointTemplate=57, p1MotionTemplate=53, p1Gradient=49, p1Phase=51, p1Color=55;
 constexpr int flags = 31493, qm = 2, tools = 111;
 
 int cells(int n) { return (n + 63) / 64; }
@@ -135,6 +138,12 @@ V packFrame(int w, int h, int nx, int ny, const vector<Job>& jobs,int rich=0,int
   if (signMode==1) out[4]=uint8_t(n==1 ? p1Contour : p2Contour);
   if (signMode==2) out[4]=uint8_t(n==1 ? p1Template : p2Template);
   if (signMode==3) out[4]=uint8_t(n==1 ? p1Motif : p2Motif);
+  if (signMode==10) { ck(n==1);out[4]=p1Color; }
+  if (signMode==9) { ck(n==1);out[4]=p1Phase; }
+  if (signMode==8) { ck(n==1);out[4]=p1Gradient; }
+  if (signMode==7) { ck(n==1);out[4]=p1MotionTemplate; }
+  if (signMode==6) { ck(n==1);out[4]=p1JointTemplate; }
+  if (signMode==5) out[4]=uint8_t(n==1 ? p1Context : p2Context);
   if (signMode==4) out[4]=uint8_t(n==1 ? p1Sparse : p2Sparse);
   if (lift) out[3]='L';
   putLE(out, w, 2); putLE(out, h, 2);
@@ -152,7 +161,7 @@ V packFrame(int w, int h, int nx, int ny, const vector<Job>& jobs,int rich=0,int
 vector<Job> unpackFrame(const V& in, int w, int h) {
   ck(in.size() >= envelope && (!memcmp(in.data(), "IC3S", 4) || !memcmp(in.data(), "IC3L", 4)));
   const bool knownLayout = in[4]>=1 && in[4]<=240 && ((in[4]-1)&63)<48;
-  ck((knownLayout || in[4]==p1Cascade || in[4]==p1Projected || in[4]==p1Boundary || in[4]==p1Ranked || in[4]==p2Ranked || in[4]==p1Contour || in[4]==p2Contour || in[4]==p1Template || in[4]==p2Template || in[4]==p1Motif || in[4]==p2Motif || in[4]==p1Sparse || in[4]==p2Sparse) && in[5] == 10 && (in[6]&1)==1 && (in[7]&1)==1);
+  ck((knownLayout || in[4]==p1Color || in[4]==p1Phase || in[4]==p1Gradient || in[4]==p1MotionTemplate || in[4]==p1JointTemplate || in[4]==p1Cascade || in[4]==p1Projected || in[4]==p1Boundary || in[4]==p1Ranked || in[4]==p2Ranked || in[4]==p1Contour || in[4]==p2Contour || in[4]==p1Template || in[4]==p2Template || in[4]==p1Motif || in[4]==p2Motif || in[4]==p1Sparse || in[4]==p2Sparse || in[4]==p1Context || in[4]==p2Context) && in[5] == 10 && (in[6]&1)==1 && (in[7]&1)==1);
   const size_t ny = getLE(in, 12, 4), nu = getLE(in, 16, 4), nv = getLE(in, 20, 4);
   ck(envelope + ny + nu + nv == in.size() && ny > 0 && nu > 0 && nv > 0);
   ck(~crc32part(crc32part(~0u, in, 0, 24), in, envelope, in.size()) == getLE(in, 24, 4));
@@ -221,9 +230,9 @@ int quantizer(int q, int component, bool finerChroma) {
 #include "cfl.inc"
 // IXR1 (8 bytes) is inside the normal ICR1 CRC and outside optional legacy
 // ICF1. Syntax is determined from the packet, not the encoder environment.
-static V packExperiment(V body,int flags) {
+static V packExperiment(V body,int flags,int mesh=0) {
   const uint32_t f=uint32_t(flags);
-  V out{'I','X','R','1',uint8_t(f),uint8_t(f>>8),uint8_t(f>>16),uint8_t(f>>24)};
+  V out{'I','X','R',uint8_t(mesh==4?'L':mesh?'6'+mesh:'1'),uint8_t(f),uint8_t(f>>8),uint8_t(f>>16),uint8_t(f>>24)};
   append(out,body);
   return out;
 }
@@ -246,22 +255,32 @@ static vector<uint16_t> blockChroma420(const uint8_t* raw,int w,int h) {
   return u;
 }
 #include "encode.inc"
+#include "compact_header.inc"
 
-struct PostOnly { int wanted; int base=0; V body; vector<Job> jobs; };
-V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const char* audit=nullptr, int recode=0, V* recoded=nullptr, PostOnly* post=nullptr,int recodeRich=0,bool recodeCarry=false,int recodeSpectral=0,int recodeExtra=0,int recodeCDF=0,int recodeStep=0) {
+struct PostOnly { int wanted; int base=0; int mesh=0; V body; vector<Job> jobs; };
+#include "color_finish.inc"
+V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const char* audit=nullptr, int recode=0, V* recoded=nullptr, PostOnly* post=nullptr,int recodeRich=0,bool recodeCarry=false,int recodeSpectral=0,int recodeExtra=0,int recodeCDF=0,int recodeStep=0,array<V,3>* target=nullptr) {
   if (packet.size()>=4 && !memcmp(packet.data(),"ICL1",4)) return unpackLossless(packet,layout,icc);
+  // ICRM..P carry the same finish modes as ICRE..H, with causal AC mixing.
+  // ICRQ is the mixed form of single-tile ICR5.
+  const bool mixed=isCompactHeader(packet) && packet[3]>='M';
+  V expanded;
+  if (isCompactHeader(packet)) expanded=compactPacket(packet,false);
+  const V& source=expanded.empty()?packet:expanded;
   FilterTable table{};
   PatchFilter bank;
-  bank.cross=packet.size()>=4 && !memcmp(packet.data(),"ICR4",4);
-  const bool patchY=packet.size()>=4 && !memcmp(packet.data(),"ICR3",4);
+  bank.cross=source.size()>=4 && !memcmp(source.data(),"ICR4",4);
+  const bool patchY=source.size()>=4 && !memcmp(source.data(),"ICR3",4);
   auto* patch=(bank.cross || patchY) ? &bank : nullptr;
-  const bool filtered=patch || (packet.size()>=4 && !memcmp(packet.data(),"ICR1",4));
+  const bool filtered=patch || (source.size()>=4 && !memcmp(source.data(),"ICR1",4));
   V inner;
-  if (filtered) inner=readFiltered(packet,table,patch);
-  const V& wrapped=filtered ? inner : packet;
+  if (filtered) inner=readFiltered(source,table,patch);
+  const V& wrapped=filtered ? inner : source;
   V experimental;
   int experiment=0;
-  if (wrapped.size()>=8 && !memcmp(wrapped.data(),"IXR1",4)) {
+  const int mesh=wrapped.size()>=8 && !memcmp(wrapped.data(),"IXR",3) && (wrapped[3]=='7' || wrapped[3]=='8' || wrapped[3]=='9') ? int(wrapped[3]-'6') : 0;
+  const bool lean=wrapped.size()>=8 && !memcmp(wrapped.data(),"IXRL",4);
+  if (lean || mesh || (wrapped.size()>=8 && !memcmp(wrapped.data(),"IXR1",4))) {
     const uint32_t f=getLE(wrapped,4,4);
     experiment=int(f&0x7fffffffu) | ((f&0x80000000u)?X_RECT_WIDE:0);
     ck(experiment!=0 && validNext(experiment) && (!(experiment & X_EXPLICIT) || (experiment & X_BLOCK)));
@@ -308,7 +327,7 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
     constexpr int postFlags=X_TILE|X_DEBLOCK|X_WIENER|X_RU|X_MIX_BANK|X_SEAM_LAST;
     const int coreFlags=experiment & ~postFlags;
     ck(filtered && !cfl && (coreFlags & ~(X_MACRO|X_LONG64|X_RECT_WIDE|X_STX))==58929);
-    post->base=coreFlags;
+    post->base=coreFlags;post->mesh=lean?4:mesh;
   }
   if (recodeRich) ck((recodeRich>=1 && recodeRich<=3) && recoded && filtered && experiment && !cfl && !recode && !post && !(experiment & (X_DQ|X_TAIL)));
   ck(!recoded || recodeRich || (!experiment && recode && !(recode & ~(X_REPEAT | X_LINECODE))));
@@ -324,11 +343,22 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
   const int nC=(int(jobs.size())-nY)/2;
   // Preserve ICT2 sizes and Q. Y carries probabilities in tile order;
   // chroma starts fresh for each tile after its guide plane is available.
-  const bool sparse=stream[4]==p1Sparse || stream[4]==p2Sparse;
+  const bool phaseColor=stream[4]==p1Color;
+  const bool phaseTemplate=phaseColor || stream[4]==p1Phase;
+  ck(!phaseColor || !recoded || recodeCDF>=14);
+  const bool gradient=phaseTemplate || stream[4]==p1Gradient;
+  ck(!phaseTemplate || !recoded || recodeCDF>=13);
+  const bool motionTemplate=gradient || stream[4]==p1MotionTemplate;
+  ck(!gradient || !recoded || recodeCDF>=12);
+  const bool jointTemplate=motionTemplate || stream[4]==p1JointTemplate;
+  ck(!jointTemplate || !recoded || recodeCDF>=(motionTemplate?11:10));
+  ck(recodeCDF<10 || (nY==1 && nC==1));
+  const bool continuation=jointTemplate || stream[4]==p1Context || stream[4]==p2Context;
+  const bool sparse=continuation || stream[4]==p1Sparse || stream[4]==p2Sparse;
   const bool motif=sparse || stream[4]==p1Motif || stream[4]==p2Motif;
   const bool templateMRL=motif || stream[4]==p1Template || stream[4]==p2Template;
   const bool signTV=templateMRL || stream[4]==p1Contour || stream[4]==p2Contour;
-  const bool tiledRank=stream[4]==p2Sparse || stream[4]==p2Motif || stream[4]==p2Ranked || stream[4]==p2Contour || stream[4]==p2Template;
+  const bool tiledRank=stream[4]==p2Context || stream[4]==p2Sparse || stream[4]==p2Motif || stream[4]==p2Ranked || stream[4]==p2Contour || stream[4]==p2Template;
   const bool tileRecode=recoded && recodeStep==3 && recodeCDF>=4 && stream[4]==130 &&
                         stream[6]==1 && stream[7]==17;
   if (tiledRank || tileRecode) {
@@ -341,7 +371,8 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
   ck(!cross || (!cfl && (experiment & X_BLOCK)));
   const int richDecoder=stream[6]>>6,detail=(stream[6]>>4)&1,wideKernel=(stream[6]>>5)&1;
   const int qweight=(stream[6]>>3)&1;
-  const int sampled=(stream[7]>>3)&1,lowWide=signTV ? 0 : ((stream[4]-1)>>1)&1,cdfMode=((stream[4]-1)>>2)&3,stepMode=((stream[4]-1)>>4)&3,warpLuma=((stream[4]-1)>>6)&1,jointCfL=(stream[4]-1)>>7;
+  const int sampled=(stream[7]>>3)&1,lowWide=signTV ? 0 : ((stream[4]-1)>>1)&1,cdfMode=((stream[4]-1)>>2)&3,stepMode=((stream[4]-1)>>4)&3,warpLuma=((stream[4]-1)>>6)&1,jointCfL=continuation || ((stream[4]-1)>>7);
+  ck(!(mesh || lean) || (jointCfL && nY==1 && nC==1 && !lift));
   ck(!jointCfL || (!cfl && (experiment & X_BLOCK)));
   const bool ranked=stream[4]==p1Ranked || tiledRank || signTV;
   const bool boundary=stream[4]==p1Boundary || ranked;
@@ -436,6 +467,8 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
     }
     if (!luma && ((cross && job.component==2) || ((extraAC|recodeExtra)&1))) p.io.p.resize(NCTX_R18+47,2048);
     if (!luma && jointCfL) {p.jointCfL=true;p.io.p.resize(NCTX_R18+102,2048);}
+    if (luma && lean) { p.leanMode=true; p.io.p.resize(NCTX_R18+192,2048); }
+    if (mesh) { p.surfaceMode=mesh; p.io.p.resize(NCTX_R18+192,2048); }
     if (richDecoder && luma) {
       p.io.stepSyntax=stepMode;
       p.io.enableRich(richDecoder); p.io.enableSpectral(spectral);
@@ -443,7 +476,8 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
       p.io.projected=projected; p.io.boundary=boundary; p.io.ranked=ranked; p.io.signTV=signTV;
       p.io.templateMRL=templateMRL;
       p.io.motif=motif;
-      p.io.sparse=sparse;
+      p.io.sparse=sparse; p.io.continuation=continuation; p.io.jointTemplate=jointTemplate;
+      p.io.motionTemplate=motionTemplate; p.io.gradient=gradient; p.io.phaseTemplate=phaseTemplate; p.io.phaseColor=phaseColor;
       if (cdfMode || ranked) p.io.enableCountCDF(projected ? 1 : cdfMode);
       if (carry) seed.start(p.io);
     } else if (!luma && (extraAC&1)) {
@@ -452,7 +486,8 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
       p.io.projected=projected; p.io.boundary=boundary; p.io.ranked=ranked; p.io.signTV=signTV;
       p.io.templateMRL=templateMRL;
       p.io.motif=motif;
-      p.io.sparse=sparse;
+      p.io.sparse=sparse; p.io.continuation=continuation; p.io.jointTemplate=jointTemplate;
+      p.io.motionTemplate=motionTemplate; p.io.gradient=gradient; p.io.phaseTemplate=phaseTemplate; p.io.phaseColor=phaseColor;
       if (cdfMode || ranked) p.io.enableCountCDF(projected ? 1 : cdfMode);
       if (extraAC&2) {
         p.io.enableTwin();
@@ -471,7 +506,13 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
       mirror->signTV=recodeStep==3 && recodeCDF>=5;
       mirror->templateMRL=recodeStep==3 && recodeCDF>=6;
       mirror->motif=recodeStep==3 && recodeCDF>=7;
-      mirror->sparse=recodeStep==3 && recodeCDF==8;
+      mirror->sparse=recodeStep==3 && recodeCDF>=8;
+      mirror->continuation=recodeStep==3 && recodeCDF>=9;
+      mirror->jointTemplate=recodeStep==3 && recodeCDF>=10;
+      mirror->motionTemplate=recodeStep==3 && recodeCDF>=11;
+      mirror->gradient=recodeStep==3 && recodeCDF>=12;
+      mirror->phaseTemplate=recodeStep==3 && recodeCDF>=13;
+      mirror->phaseColor=recodeStep==3 && recodeCDF==14;
       if (recodeCDF) mirror->enableCountCDF(mirror->projected ? 1 : recodeCDF);
       if (luma && recodeCarry) outSeed.start(*mirror);
       if (job.component==2 && recodeExtra==3) uvSeed.start(*mirror,4);
@@ -493,7 +534,23 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
 
     std::unique_ptr<NtTrace> trace;
     if (audit) { trace=std::make_unique<NtTrace>(); p.io.ntTrace=trace.get(); }
+    if (audit) p.colorAudit.open(string(audit)+"."+to_string(&job-jobs.data())+".csv");
+    unique_ptr<ColorMix> mix;
+    unique_ptr<AC> encoder;
+    if (mixed || target) {
+      ck((mesh==3 || mesh==0) && nY==1 && nC==1);
+      mix=make_unique<ColorMix>(int(p.io.p.size()));
+      p.io.mixAdjust=mix.get();
+      if (target) {
+        encoder=make_unique<AC>(true,V{},1);
+        p.io.calibratedOut=encoder.get();
+      }
+    }
     p.run();
+    if (target) {
+      encoder->flushEnc();
+      (*target)[job.component]=std::move(encoder->b);
+    }
     if (luma && carry) seed.receive(p.io);
     if (luma && recodeCarry) outSeed.receive(*mirror);
     if (job.component==1 && extraAC==3) uvSeed.receive(p.io);
@@ -529,7 +586,7 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
   } else if (recoded) {
     V out=packFrame(w,h,!(stream[4]&1) ? stream[28] : 1,!(stream[4]&1) ? stream[29] : 1,jobs,0,detail,wideKernel,cross,linked,0,profile,qweight,0,0,sampled,lowWide);
     if (cfl) out=packCfl(out,gains,cfl);
-    out=packExperiment(std::move(out),recode);
+    out=packExperiment(std::move(out),recode,lean?4:mesh);
     *recoded=filtered ? filterStream(out,table,patch) : std::move(out);
   }
   if (post) {
@@ -581,6 +638,10 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
     else if (compact) compactSeams(recon,w,h,jobs,q,nullptr,control);
     else if (select) selectedSeams(recon,w,h,jobs,q,nullptr,control,entropy);
     else finalSeams(recon,w,h,jobs,q,nullptr,control);
+  }
+  if (isCompactHeader(packet)) {
+    int mode=packet[3]=='L' || packet[3]>='Q' ? 0 : packet[3]-(mixed?'M':'E');
+    if (mode>0) finishColor(recon,w,h,mode);
   }
   return recon;
 }
@@ -652,7 +713,7 @@ void retunePost(char** a,const std::string& op) {
     post.body=packSeams(post.body,g,guide>=14?guide-2:guide>=12?4:guide);
   }
   if (flag & X_RU) post.body=packRU(post.body,ru);
-  const V stream=filterStream(packExperiment(std::move(post.body),post.base|flag),table,adaptive?&patch:nullptr);
+  const V stream=filterStream(packExperiment(std::move(post.body),post.base|flag,post.mesh),table,adaptive?&patch:nullptr);
   saveFile(a[6],stream);
   saveFile(a[7],out);
 }
@@ -710,14 +771,51 @@ int main(int argc, char** argv) {
     else if (argc == 10 && (command == "retune-post" || command == "retune-alf" ||
                            command == "retune-cc" || command == "retune-joint" ||
                            command == "retune-fine")) retunePost(argv+2,command);
+    else if (argc==5 && command=="mesh-test") {
+      const int w=stoi(argv[2]),h=stoi(argv[3]);
+      ck(w>0 && h>0 && w<=65535 && h<=65535 && I(w)*h<=50000000);
+      const V raw=readRaster(argv[4],pictureSize(w,h));
+      size_t offset=0;
+      for (int k=0;k<3;++k) {
+        const int a=k?(w+1)/2:w,b=k?(h+1)/2:h;
+        Pic p(a,b,10,96,0,0,true,{});
+        p.surfaceMode=1;p.src.resize(size_t(p.W)*p.H);
+        for (int j=0;j<b;++j,offset+=2*a)
+          for (int x=0;x<a;++x) p.src[size_t(j)*p.W+x]=raw[offset+2*x]+256*int(raw[offset+2*x+1]);
+        cout<<p.planSurface()<<' '<<(a/128)*(b/128)<<' ';
+      }
+      cout<<'\n';
+    }
     else if ((argc == 5 || argc == 8) && (command == "region-test" || command == "region-test-s"))
       regionTest(argc,argv+2,command=="region-test-s");
     else if (argc == 7 && command == "recode-coeffs") recodeCoeffs(argv+2);
+    else if (argc == 4 && command == "compact-header") saveFile(argv[3],compactHeader(loadFile(argv[2])));
     else if (argc == 5 && command == "dec") decode(argv + 2);
     else if (argc == 6 && command == "recode-lines") {
       InkLayout layout{}; V icc, recoded;
       decodeFrame(loadFile(argv[4]),stoi(argv[2]),layout,icc,nullptr,stoi(argv[3]),&recoded);
       saveFile(argv[5],recoded);
+    }
+    else if (argc == 7 && command == "color-finish") {
+      int w=stoi(argv[2]),h=stoi(argv[3]),mode=stoi(argv[4]);
+      pictureSize(w,h);
+      V frame=loadFile(argv[5]);
+      ck(mode>=1 && mode<=3 && frame.size()==2*(size_t(w)*h+2*size_t((w+1)/2)*((h+1)/2)));
+      finishColor(frame,w,h,mode);
+      saveFile(argv[6],frame);
+    }
+    else if (argc == 4 && command == "color-mix") {
+      V src=loadFile(argv[2]),icc;
+      InkLayout layout{};
+      ck(isCompactHeader(src) && (src[3]=='5' || src[3]=='L' || (src[3]>='E' && src[3]<='H')));
+      array<V,3> tiles;
+      decodeFrame(src,1,layout,icc,nullptr,0,nullptr,nullptr,0,false,0,0,0,0,&tiles);
+      auto expanded=compactPacket(src,false);
+      auto out=compactPacket(expanded,true,0,&tiles);
+      auto alt=compactPacket(expanded,true,1,&tiles);
+      if (alt.size()<out.size()) out=std::move(alt);
+      out[3]=src[3]=='5' ? 'Q' : src[3]=='L' ? 'R' : uint8_t(src[3]-'E'+'M');
+      saveFile(argv[3],out.size()<src.size()?out:src);
     }
     else if (argc == 6 && command == "audit") {
       InkLayout layout{}; V icc;

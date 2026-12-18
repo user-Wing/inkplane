@@ -1,0 +1,133 @@
+"""Native 3840x2160 10-bit 4:2:0 payloads. The enclosing image supplies the preset."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+from . import lift
+from .policy import COMMON, COLOR_TUNES, color_policy
+
+BUILD = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1] / "build"
+PRESETS = ("p1-ties", "p2-mix", "p2-pipe")
+FRAME = 3840 * 2160 * 3
+
+
+def _run(work, name, *args, options=None, stdin=None):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("INK_", "INKPLANE_", "IPC1_"))}
+    env.update(options or {})
+    return subprocess.check_output([BUILD / ("ipl-" + name + ".exe"), *map(str, args)],
+                                   input=stdin, cwd=work, env=env)
+
+
+def _pipe(work, q, preset, device):
+    opts = dict(COMMON, INKPLANE_SPEED_UV_GRID="2", INKPLANE_SPEED_BUDGET="4",
+                INK_X_REFINE="0", INK_X_REVERSE_QUANT="3", INK_X_PART="1",
+                INK_P2_PATCH="1", INK_P2_FINISH="1", INK_P2_ENTROPY="1",
+                INK_LINE_UV_Q="145", INK_X_MASK=str(int(COMMON["INK_X_MASK"]) & ~0xe000),
+                INK_ROUTE="1091", INK_WIDE_BANK="2", INK_PRICE="1", INK_FINISH="9",
+                INK_FINE_UV="4", INK_UNDO="1", INK_EOB="1", INK_PERIOD="2",
+                INK_PHASE_UV="2", INK_FINE_GUARD="18", INK_SHAPE_Q="1")
+    if preset == "p2-pipe":
+        opts.update(INK_MODELS="10", INK_TAPE="1", INK_FUSED="1")
+    if device == "auto":
+        devices = ("d3d12-linalg", "d3d12", "vulkan", "d3d11", "cpu")
+    else:
+        devices = (device,)
+    row = f"3840 2160 {q} 4 2 p2 source packet -\n".encode()
+    for backend in devices:
+        matrix = "1" if backend == "d3d12-linalg" else "0"
+        api = "d3d12" if matrix == "1" else backend
+        opts.update(INK_D3D12_LINALG=matrix, INK_X_MATRIX_MRL=matrix,
+                    INK_PIPE="2" if device == "auto" else "1")
+        try:
+            profile = json.loads(_run(work, "pipe", "batch-fine", api, "-", options=opts, stdin=row))
+            return (work / "packet").read_bytes(), dict(device=backend, cuda=profile.get("cuda"))
+        except subprocess.CalledProcessError:
+            if backend == devices[-1]:
+                raise
+
+
+def _ties(work, q, device):
+    policy = color_policy((work / "source").read_bytes(), 3840, 2160)
+    opts = dict(COMMON, INK_X_SURFACE="3", INK_FIELD_LIMIT="256", INK_FIELD_MASK="0",
+                INK_X_REVERSE_QUANT="3")
+    opts.update(COLOR_TUNES.get(policy, {}))
+    if policy == "angle":
+        opts["INK_FIELD_MASK"] = "31"
+        del opts["INK_X_REVERSE_QUANT"]
+    opts.update(INK_LINE_UV_Q="170", INK_X_LAMBDA_Y="28", INK_X_LAMBDA_UV="52", INK_X_PART="1",
+                INK_TOP_DIR="2", INK_POOL="2", INK_DEEP="5", INK_BLOCK_TOOLS="4615", INK_TIE_GUARD="1")
+    header = lift.prepare(work / "source", work / "lift")
+    commands = {"cpu": "enc-fine", "d3d11": "enc-fine-d3d11", "d3d12": "enc-fine-d3d12"}
+    if device != "auto" and device not in commands:
+        raise ValueError("P1-Ties supports auto, d3d12, d3d11 or cpu")
+    for backend in (("d3d12", "d3d11", "cpu") if device == "auto" else (device,)):
+        try:
+            _run(work, "ties", commands[backend], 3840, 2160, q, 1, 1, "p2",
+                 "lift" if header else "source", "base", "-", options=opts)
+            break
+        except subprocess.CalledProcessError:
+            if backend == "cpu" or device != "auto":
+                raise
+    _run(work, "ties", "recode-coeffs", 1, 25, "base", "cdf", "rec")
+    _run(work, "ties", "retune-post", 1, 285605888, 80, 14, "cdf", "lift" if header else "source", "post", "rec")
+    _run(work, "ties", "recode-coeffs", 1, 39, "post", "phase", "rec")
+    _run(work, "ties", "compact-header", "phase", "short")
+    packet = (work / "short").read_bytes()
+    if packet[:4] != b"ICRE":
+        raise ValueError("Unexpected P1 entropy format")
+    packet = b"ICRH" + packet[4:]
+    (work / "short").write_bytes(packet)
+    _run(work, "ties", "color-mix", "short", "mixed")
+    inner = b"IMH3" + min(packet, (work / "mixed").read_bytes(), key=len)
+    _restore(work, header + inner, 1)
+    _run(work, "edge", "decoded", "source", 0, "params")
+    coeff = (work / "params").read_bytes()
+    return b"IER1" + bytes(28) + coeff[28:] + header + inner, dict(device=backend, policy=policy)
+
+
+def _restore(work, packet, workers):
+    inner, radius, coeff, mask = lift.inspect_packet(packet)
+    if inner[:4] != b"IMH3" or inner[4:8] not in (b"ICRH", b"ICRP"):
+        raise ValueError("Invalid P1 payload")
+    (work / "inner").write_bytes(inner)
+    _run(work, "ties", "dec", workers, "inner", "decoded")
+    if radius:
+        image = lift.read(work / "decoded")
+        (work / "decoded").write_bytes(lift.apply(image, lift.bias(image, radius, coeff), mask, 1))
+
+
+def encode(source, q, preset, device="auto"):
+    if preset not in PRESETS or not 1 <= q <= 512 or source.stat().st_size != FRAME:
+        raise ValueError("Expected a UHD preset, Q in 1..512 and one yuv420p10le frame")
+    data = source.read_bytes()
+    if np.frombuffer(data, "<u2").max() > 1023:
+        raise ValueError("10-bit sample out of range")
+    with TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        (work / "source").write_bytes(data)
+        if preset == "p1-ties":
+            return _ties(work, q, device)
+        return _pipe(work, q, preset, device)
+
+
+def decode(packet, workers=4):
+    if not 1 <= workers <= 32 or not 8 <= len(packet) <= 256 << 20:
+        raise ValueError("Invalid packet size or worker count")
+    with TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        if packet[:4] == b"IER1":
+            _restore(work, packet[60:], workers)
+            (work / "params").write_bytes(packet[4:60])
+            _run(work, "edge", "decoded", "params", "output")
+        else:
+            (work / "packet").write_bytes(packet)
+            _run(work, "pipe", "dec", workers, "packet", "output")
+        data = (work / "output").read_bytes()
+        if len(data) != FRAME or np.frombuffer(data, "<u2").max() > 1023:
+            raise ValueError("Invalid reconstructed frame")
+        return data

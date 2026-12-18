@@ -1,3 +1,21 @@
+  bool leanMode=false;
+  // Tile-local top line, 1/64th pixel angle, replicated ends.
+  int leanPixel(int x,int y,int i,int j,int slope) const {
+    const int t=(j+1)*slope;
+    const int left=t>>6,frac=t-64*left;
+    const int u=x+i+left;
+    return ((64-frac)*ref(clampi(u,0,w-1),y-1)+frac*ref(clampi(u+1,0,w-1),y-1)+32)>>6;
+  }
+  bool leanReady(int x,int y) const {
+    if (!leanMode || !topReady(y) || !y) return false;
+    int lo=mx,hi=0;
+    for (int i=0;i<64;++i) {
+      const int v=ref(x+i,y-1);
+      lo=min(lo,v);hi=max(hi,v);
+    }
+    return hi-lo>=16;
+  }
+
   // Wide, smooth non-line Y areas can do better than four independent 32
   // trees. Send a low-resolution *residual*, not a downsampled frame. Recreate
   // all 64x64 samples with a causal predictor plus an interpolated DCT plane.
@@ -62,11 +80,29 @@
   };
   bool wideKernel=false;
   int kernelSearch=0;
+  int leanFit(int x,int y) const {
+    int pick=0;I best=INT64_MAX;
+    auto test=[&](int k) {
+      if (abs(k)>48) return;
+      I cost=0;
+      for (int j=3;j<64 && cost<best;j+=8) for (int i=1;i<64;i+=3) {
+        const int d=leanPixel(x,y,i,j,k)-src[size_t(y+j)*W+x+i];
+        cost+=I(d)*d;
+      }
+      if (cost<best) {pick=k;best=cost;}
+    };
+    for (int k=-48;k<=48;k+=4) test(k);
+    const int middle=pick;
+    for (int k=middle-3;k<=middle+3;++k) if (k!=middle) test(k);
+    return pick;
+  }
   void macroCoeffs(int x,int y,int n,int type,bool large,int axis,bool optimize,int kernel,int weighted,bool idif,bool project,int warp) {
     const int bw=axis==1?n/2:n,bh=axis==2?n/2:n,sx=64/bw,sy=64/bh;
     const auto* zz=scanOf(bw,bh);
     int pre[64*64],co[32*32]{},sq[32*32],out[64*64];
-    macroPalette(x,y,n,type,pre);
+    if (type>=32) {
+      for (int j=0;j<64;++j) for (int i=0;i<64;++i) pre[64*j+i]=leanPixel(x,y,i,j,type-80);
+    } else macroPalette(x,y,n,type,pre);
     static const LumaWarp lu;
     const int knee=clamp(q/4,12,72);
     int warped[64*64];
@@ -233,7 +269,9 @@
         if (use) {
           if (macroLow && io.bit(NCTX_R18+76+nbrCtx(x,y),side==8)) side=8;
           else side=16*(1+io.bit(CX_R14_MACRO+3,side==32));
-          if (macroProfile && io.bit(NCTX_R18+48+int(side==32),type>=5))
+          if (leanReady(x,y) && io.bit(NCTX_R18+107,type>=32))
+            type=80+stepBoundedSigned(io,enc?type-80:0,-48,48,NCTX_R18+108);
+          else if (macroProfile && io.bit(NCTX_R18+48+int(side==32),type>=5))
             type=5+truncCode(NCTX_R18+50,14,type-5);
           else if (coarseGuide && io.bit(NCTX_R18+9+(side==32),type==4)) type=4;
           else type=truncCode(CX_R14_MACRO+4,4,type);
@@ -271,6 +309,16 @@
     emit(false,16,0);
     double score=rdObjective(blockSse(x,y,64),io.rdBits()-rate);
     win.snapshot(x,y,64,true,base.state.pos/8);
+    if (leanReady(x,y)) {
+      const int slope=leanFit(x,y);
+      if (slope) for (int side:{16,32}) for (int axis:{0,2}) {
+        if (axis && !(experiment & X_RECT_WIDE)) continue;
+        base.restore(x,y,64);
+        emit(true,side,80+slope,false,axis);
+        const double c=rdObjective(blockSse(x,y,64),io.rdBits()-rate);
+        if (c<score) {score=c;win.snapshot(x,y,64,true,base.state.pos/8);}
+      }
+    }
     double macroBest=1.e30,sampledBest=1.e30;
     int sampledSide=16,sampledPred=0,sampledAxis=0;
     int bestSide=16,bestPred=0,bestAxis=0,bestWeight=0;

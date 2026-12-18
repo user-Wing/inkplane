@@ -1,0 +1,426 @@
+static V readRaster(const char* path, size_t bytes) {
+  ifstream file(path, ios::binary | ios::ate);
+  ck(file && file.tellg() == streamoff(bytes));
+  V input(bytes);
+  file.seekg(0);
+  ck(bool(file.read(reinterpret_cast<char*>(input.data()), bytes)));
+  return input;
+}
+
+static void splitRgbFile(char** arg) {
+  const int w=stoi(arg[0]), h=stoi(arg[1]);
+  V native(pictureSize(w,h));
+  V rgb=readRaster(arg[2],size_t(w)*h*4);
+  splitRgb(rgb.data(),w,h,native.data());
+  saveFile(arg[3],native);
+}
+
+static thread_local double batchWarmMs = 0;
+
+void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bool rgbInput = false,
+            const uint8_t* pixels = nullptr, const RgbViewport* viewport = nullptr, V* packet = nullptr,
+            std::ostream& log = std::cout) {
+  const auto start = FrameClock::now();
+  const double cpuStart = processCpuMs();
+  const int w = stoi(arg[0]), h = stoi(arg[1]);
+  const std::string mode=arg[5], rate=arg[2];
+  const int preset=mode=="p1" ? 1 : mode=="p2" ? 2 : mode=="p3" ? 3 : 0;
+  const bool useCrf=rate.rfind("crf",0)==0;
+  const int crf=useCrf ? stoi(rate.substr(3)) : -1;
+  if (useCrf && (!preset || crf<0 || crf>63 || rate!="crf"+std::to_string(crf)))
+    throw runtime_error("CRF requires p1, p2 or p3 and an integer in [0,63]");
+  int q=useCrf ? 1 : stoi(rate);
+  const int workers = stoi(arg[3]), grid = stoi(arg[4]), speed = preset ? 8 : stoi(mode);
+  ck(workers >= 1 && workers <= 32 && grid >= 1 && grid <= 4 && speed >= 0 && speed <= 8 && q >= 1 && q <= 512);
+  if ((rgbInput || backend != "cpu") && speed < 7) throw runtime_error("RGBX or Direct3D source analysis requires speed 7 or 8");
+  if (speed == 8 && backend == "cpu" && crf!=0) throw runtime_error("Speed 8 requires Direct3D fine line analysis");
+  const size_t size = crf==0 ? pictureSize(w,h,1u<<29) : pictureSize(w,h);
+  const size_t inputBytes = viewport ? size_t(viewport->w)*viewport->h*4 : rgbInput ? size_t(w)*h*4 : size;
+  if (crf==0) ck(inputBytes<=992u*1024*1024);
+  V input;
+  if (!pixels) { input = readRaster(arg[6],inputBytes); pixels = input.data(); }
+  const double inputMs = msSince(start);
+  const bool writeRecon = strcmp(arg[8], "-") != 0;
+  if (crf==0) {
+    if (viewport && (viewport->w!=uint32_t(w) || viewport->h!=uint32_t(h) || viewport->correction))
+      throw runtime_error("Lossless encoding requires the original raster and color profile");
+    InkLayout layout=rgbInput ? InkLayout{w,h,"rgb0",2,1,13,0,0} : yuvLayout(w,h);
+    if (viewport && viewport->alpha) strcpy_s(layout.format,"rgba");
+    V stream=packLossless(pixels,inputBytes,layout,nullptr,0,preset);
+    if (packet) *packet=std::move(stream); else saveFile(arg[7],stream);
+    if (writeRecon) saveFile(arg[8],V(pixels,pixels+inputBytes));
+    log << "{\"preset\":" << preset << ",\"crf\":0,\"lossless\":true}\n";
+    return;
+  }
+  if (useCrf) q=frameQuantizer(preset,crf,pixels,viewport ? viewport->w : w,viewport ? viewport->h : h,
+                               rgbInput,viewport && viewport->alpha);
+  const double rateMs=msSince(start)-inputMs;
+  const bool restore=preset==1 || preset==2;
+  const int experiment=lineOption("INK_X_MASK",0,0,2147483647) |
+                     (lineOption("INK_X_WIDE_RECT",0,0,1) ? X_RECT_WIDE : 0);
+  ck(validNext(experiment));
+  const bool lift=lineOption("INK_X_STEP_LIFT",0,0,1)!=0;
+  const int kernelSearch=lineOption("INK_X_WIDE_KERNEL",0,0,3);
+  ck(!kernelSearch || (experiment & (X_MACRO|X_LONG64|X_RECT_WIDE))==(X_MACRO|X_LONG64|X_RECT_WIDE));
+  const int detail=lineOption("INK_X_MACRO_DETAIL",0,0,1);
+  ck(!detail || (experiment & X_MACRO));
+  ck(!(experiment & X_EXPLICIT) || (experiment & X_BLOCK));
+  const int cfl=lineOption("INK_LINE_CFL",0,0,32);
+  ck(!lift || (experiment && !cfl));
+  const int wavelet=lineOption("INK_X_LIFT53",0,0,2);
+  const int linked=lineOption("INK_X_LINK_TILES",0,0,1);
+  ck(!linked || (!wavelet && !cfl && (experiment & X_BLOCK) && !(flags & 64)));
+  ck(!wavelet || (experiment && !cfl && restore));
+  const int lowWide=lineOption("INK_X_MACRO_LOW",0,0,1);
+  ck(!lowWide || (!wavelet && (experiment & X_MACRO)));
+  const int sampled=lineOption("INK_X_MACRO_IDIF",0,0,1),project=lineOption("INK_X_RAIL_PROJECT",0,0,2);
+  const int warpLuma=lineOption("INK_X_MACRO_WARP",0,0,3);
+  ck(!(sampled || project || warpLuma) || (!wavelet && (experiment & X_MACRO)));
+  ck(!warpLuma || !project);
+  const int qweight=lineOption("INK_X_MACRO_QM",0,0,1);
+  ck(!qweight || (!wavelet && (experiment & X_MACRO)));
+  const int profileMode=lineOption("INK_X_MACRO_PROFILE",0,0,1);
+  ck(!profileMode || ((experiment & X_MACRO) && !wavelet));
+  const int coarseCell=lineOption("INK_X_COARSE_PRED",0,0,64);
+  ck(!coarseCell || ((coarseCell==32 || coarseCell==64) && !cfl && (experiment & X_MACRO)));
+  ck(!cfl || ((cfl==16 || cfl==32) && backend!="cpu"));
+  const int bonus[]={lineOption("INK_LINE_Y",0,-256,256),lineOption("INK_LINE_U",0,-256,256),
+                     lineOption("INK_LINE_V",0,-256,256)};
+  const int uvPercent=lineOption("INK_LINE_UV_Q",100,50,250);
+  const auto planeQ=[&](int i) {
+    int base=quantizer(q,i,finerChroma);
+    return i ? clamp((base*uvPercent+50)/100,1,512) : base;
+  };
+  ck(!(cfl && (experiment & X_BLOCK)));
+  const int cross=lineOption("INK_X_CROSS_CHROMA",0,0,1),jointCfL=lineOption("INK_X_JOINT_CFL",0,0,1);
+  const int mesh=jointCfL && grid==1 ? lineOption("INK_X_SURFACE",0,0,3) : 0;
+  const bool lean=jointCfL && grid==1 && !mesh && lineOption("INK_X_LEAN",0,0,1);
+  ck(!(cross || jointCfL) || (experiment & X_BLOCK));
+  vector<uint16_t> cflY,cflU;
+  V gains,decorrelated,recon(writeRecon || restore || cfl || boundaryFilterOn(experiment) || (experiment & X_BLOCK) ? size : 0);
+  const int nx = min(grid, cells(w)), ny = min(grid, cells(h));
+  const int uvGrid=min({lineOption("INKPLANE_SPEED_UV_GRID",1,1,4),cells((w+1)/2),cells((h+1)/2)});
+  const int nC=uvGrid*uvGrid;
+  ck(nC==1 || ((experiment & X_BLOCK) && !cfl));
+  auto jobs=jobsFor(w,h,nx,ny,uvGrid);
+  const auto prep = FrameClock::now();
+  std::unique_ptr<Activity> activity;
+  FrontTimes front;
+  V converted(rgbInput ? size : 0);
+  const auto* src = rgbInput ? converted.data() : pixels;
+#ifdef IPL_CUDA
+  const int dev=lineOption("INK_MRL_DEVICE",0,0,4);
+  const int cp=lineOption("INK_COPY",0,0,3);
+  std::future<hot::Prior> ahead;
+  if (dev==3 && !rgbInput && grid==1 && !(w%64) && (experiment&X_MRL)
+      && !(experiment&(X_NEARDIR|X_IDIF|X_FARONLY|X_IBPONLY)) && !wavelet) {
+    const int yq=planeQ(0);
+    ahead=std::async(std::launch::async,[=]{
+      hot::Prior p;p.copyMode=cp;int H=(h+63)&~63;
+      std::vector<int> y(size_t(w)*H);
+      std::copy_n(reinterpret_cast<const uint16_t*>(src),size_t(w)*h,y.data());
+      for(int j=h;j<H;++j)std::copy_n(y.data()+(h-1)*w,w,y.data()+j*w);
+      p.prepare(y.data(),w,H,yq,3,lineOption("INK_MRL_POLICY",1,1,4));
+      return p;
+    });
+  }
+#endif
+  CoarseGuide guideGrid;
+  V coarseWrap;
+  double splitRgbMs = 0;
+  if (speed >= 7) {
+    activity = std::make_unique<Activity>(w,h);
+    if (backend == "cpu") {
+      if (rgbInput) {
+        auto t = FrameClock::now();
+        splitRgb(pixels,w,h,converted.data());
+        splitRgbMs = msSince(t);
+      }
+      auto t = FrameClock::now();
+      analyzeCpu(src, *activity);
+      front.kernel = msSince(t);
+    } else {
+      activity->prepareFine({q,planeQ(1),planeQ(2)}, speed==8 && preset!=1 && preset!=2);
+      front = analyzeD3d(backend, pixels, inputBytes, *activity, rgbInput ? converted.data() : nullptr, viewport);
+    }
+  }
+  const double prepMs = msSince(prep);
+  ck(!profileMode || !coarseCell);
+  if (coarseCell) coarseWrap=makeCoarse(src,w,h,coarseCell,planeQ(0),guideGrid);
+  const bool profile = Pic::envOn("INKPLANE_PROFILE");
+  struct JobTime {
+    double split, encode, recon, sampledFit;
+    size_t fits, fitSamples, pruned, flat, noise, gpuLookups, gpuCandidates, stepUsed;
+  };
+  std::vector<JobTime> times(jobs.size());
+#ifdef INK_STAGE_PROFILE
+  StageSampler sampler(jobs.size());
+#endif
+  auto poolStart = FrameClock::now();
+  auto encodeJob=[&](Job& job) {
+    const bool luma = job.component == 0;
+    const auto& r = job.rect;
+    auto& time = times[&job-jobs.data()];
+    Pic p(r.w, r.h, 10, planeQ(job.component), flags, qm, true, {}, tools, luma ? 5 : 0);
+    p.rd = p.partRd = p.pixelRdoq = p.extraRailSlope = true;
+    p.trial = 3; p.rdMinLeaf = 4; p.rdLambdaQ8 = 48; p.stepMode = 2; p.residualSearch = luma;
+    if (luma && speed > 0) p.quantSearch = speed >= 3 ? 2 : 1;
+    if (luma && speed == 2) { p.rdMinLeaf = 8; p.stepMode = 1; }
+    if (luma && speed >= 4) { p.stepMode = 1; p.extraRailSlope = false; }
+    if (luma && speed == 5) p.proposeRail = false;
+    if (luma && speed == 6) p.stepMode = 0;
+    if (activity) {
+      auto layout = activity->planes[job.component];
+      p.activity = {activity->data.data()+layout.cell+(r.y/8)*layout.cols()+r.x/8, int(layout.cols()),
+                    (r.w+7)/8, (r.h+7)/8};
+      if (!luma) { p.quantSearch = 1; p.extraRailSlope = false; }
+      p.preset = preset;
+      p.fastPartition = speed == 8 && preset!=1;
+      if (p.fastPartition) {
+        p.proposeRect = preset==2;
+        if (!luma) p.quantSearch = 2;
+      }
+      if (!activity->fine.empty()) {
+        p.stepMode = 2;
+        p.fineFrame = activity.get(); p.finePlane = job.component; p.gpuX = r.x; p.gpuY = r.y;
+      }
+    }
+    p.stepLift=luma && lift;
+    p.lineBonus=bonus[job.component];
+    p.deadZone=lineOption("INK_LINE_DZ",75,50,150);
+    p.setExperiment(experiment);
+    p.detailMode=luma && detail;
+    p.kernelSearch=luma?kernelSearch:0;
+    p.wideKernel=p.kernelSearch!=0;
+    if (p.wideKernel || p.detailMode) p.io.p.resize(NCTX_R18+(p.wideKernel?9:2),2048);
+    if (luma && coarseCell) {
+      p.coarseGuide=&guideGrid; p.coarseX=r.x; p.coarseY=r.y;
+      p.io.p.resize(NCTX_R18+11,2048);
+    }
+    p.lumaExperiment=luma && (experiment & X_NEW);
+    p.boundaryMap=luma && (experiment & X_DEBLOCK);
+    if (p.boundaryMap) p.lfEdges.assign(p.modeMap.size(),0);
+    vector<uint16_t> localY,localU;
+    if (!luma && (experiment & X_BLOCK)) {
+      if (nC>1) localY=cropGuide(cflY,(w+1)/2,r);
+      p.lumaQ3=nC>1 ? &localY : &cflY;
+    }
+    if (cross && job.component==2) {
+      if (nC>1) localU=cropGuide(cflU,(w+1)/2,r);
+      p.chromaUQ3=nC>1 ? &localU : &cflU;
+      p.io.p.resize(NCTX_R18+47,2048);
+    }
+    if (!luma && jointCfL) {p.jointCfL=true;p.io.p.resize(NCTX_R18+102,2048);}
+    if (luma && lean) { p.leanMode=true; p.io.p.resize(NCTX_R18+192,2048); }
+    if (mesh) { p.surfaceMode=mesh; p.io.p.resize(NCTX_R18+192,2048); }
+    p.relaxPartition=lineOption("INK_X_PART",0,0,1)!=0;
+    if (luma) p.greedyQuant=lineOption("INK_X_REVERSE_QUANT",0,0,3);
+    if (luma && linked) {
+      p.linkedFrame=recon.data(); p.linkedSource=src; p.linkedStride=w;
+      p.linkedX=r.x; p.linkedY=r.y;
+    }
+    if (luma && profileMode) { p.macroProfile=true; p.io.p.resize(NCTX_R18+64,2048); }
+    if (luma && qweight) {p.macroQWeight=true;p.io.p.resize(NCTX_R18+72,2048);}
+    if (luma && sampled) {p.macroIDIF=true;p.io.p.resize(NCTX_R18+76,2048);}
+    if (luma && lowWide) {p.macroLow=true;p.io.p.resize(NCTX_R18+79,2048);}
+    if (luma && warpLuma) {p.macroWarp=true;p.warpSearch=warpLuma;p.io.p.resize(NCTX_R18+85,2048);}
+    if (luma) p.railProject=project;
+    if (luma) p.gridRd=lineOption("INK_X_GRID_RD",0,0,96);
+    if (luma) p.msRd=lineOption("INK_X_MS_RD",0,0,224);
+    if (luma) p.aqMode=lineOption("INK_X_AQ",1,1,5);
+    p.regional=luma && lineOption("INK_X_REGIONAL",0,0,1);
+    if (p.aqMode==5 || p.regional) {
+      p.aqChromaStride=(w+1)/2;
+      const size_t pos=2*(size_t(r.y/2)*p.aqChromaStride+r.x/2);
+      p.aqChroma[0]=src+sourcePos(w,h,jobs[nx*ny],0)+pos;
+      p.aqChroma[1]=src+sourcePos(w,h,jobs[nx*ny+nC],0)+pos;
+    }
+    if (luma) p.edgeRd=lineOption("INK_X_EDGE_RD",0,0,192);
+    else {
+      p.edgeRd=lineOption("INK_X_UV_EDGE_RD",0,0,192);
+      p.edgeRdThreshold=24;
+    }
+    p.refineLine=lineOption("INK_X_REFINE",0,0,1)!=0;
+    p.speedBudget=lineOption("INKPLANE_SPEED_BUDGET",0,0,3);
+    if (p.speedBudget>=2) {
+      p.rdMinLeaf=8;
+      p.proposeRect=false;
+    }
+    if (p.speedBudget==3) {
+      p.rdMinLeaf=luma?16:8;
+      if (!luma) p.pixelRdoq=false;
+    }
+    p.rdLambdaQ8=luma ? lineOption("INK_X_LAMBDA_Y",48,16,240) : lineOption("INK_X_LAMBDA_UV",48,16,240);
+    const int txSearch=lineOption("INK_X_TX",0,0,3);
+    p.searchTx=(txSearch & 1)!=0;
+    p.searchRailTx=(txSearch & 2)!=0;
+    p.profile = profile;
+    int stride = luma ? w : (w+1)/2;
+    auto offset = sourcePos(w,h,job,0);
+    auto t = FrameClock::now();
+    p.inputPlane10((decorrelated.empty() ? src : decorrelated.data())+offset,stride);
+    time.split = msSince(t);
+    t = FrameClock::now();
+    {
+#ifdef INK_STAGE_PROFILE
+      ActiveJob active(sampler.jobs[&job-jobs.data()]);
+#endif
+#ifdef IPL_CUDA
+      int gpuMode=dev;p.priorDir.copyMode=cp;
+      if (luma && ahead.valid()) {
+        auto startWait=hot::Clock::now();
+        p.priorDir=ahead.get();
+        FILE* log=fopen("overlap.log","a");
+        if(log){fprintf(log,"%.6f\n",hot::ms(startWait));fclose(log);}
+      } else if (luma && gpuMode && (experiment & X_MRL) && !(experiment & (X_NEARDIR|X_IDIF|X_FARONLY|X_IBPONLY)))
+        p.priorDir.prepare(p.src.data(),p.W,p.H,p.q,gpuMode,lineOption("INK_MRL_POLICY",1,1,4));
+#endif
+      if (!luma || wavelet!=1) p.run();
+#ifdef IPL_CUDA
+      if (luma) p.priorDir.finish();
+#endif
+    }
+    if (p.boundaryMap) { job.edgeW=p.W/4+1; job.edges=std::move(p.lfEdges); }
+    time.encode = msSince(t);
+    time.fits = p.stepFits; time.fitSamples = p.fitSamples; time.sampledFit = p.fitSampleMs;
+    time.pruned = p.stepPruned; time.flat = p.flatLeaves; time.noise = p.noiseTrials;
+    time.gpuLookups = p.fineLookups; time.gpuCandidates = p.fineCandidates;
+    time.stepUsed = p.stepCounts[1] + p.stepCounts[4];
+    t = FrameClock::now();
+    if (!luma && nC>1) {
+      job.compactQ=planeQ(job.component);
+      job.bitstream=std::move(p.io.b);
+    } else if (!luma || wavelet!=1) job.bitstream=wrap(p,nullptr,flags,p.io.b);
+    bool useWave=false;
+    V waveRec;
+    if (luma && wavelet) {
+      const auto* here=(decorrelated.empty()?src:decorrelated.data())+offset;
+      auto waveStream=liftTile(r.w,r.h,planeQ(0),here,stride,waveRec);
+      useWave=(wavelet==1);
+      if (!useWave) {
+        const I we=p.multiLoss(0,0,r.w,r.h,[&](int x,int y) {
+          return I(readSample(waveRec.data(),y*r.w+x)-readSample(here,y*stride+x));
+        });
+        useWave=p.rdObjective(we,8.*waveStream.size())<
+                p.rdObjective(p.blockSse(0,0,r.w,r.h),8.*job.bitstream.size());
+      }
+      if (useWave) {
+        job.bitstream=std::move(waveStream);
+        fill(job.edges.begin(),job.edges.end(),0);
+      }
+    }
+    if (!recon.empty()) {
+      if (useWave) putPlane(recon,w,h,job,waveRec);
+      else p.outputPlane10(recon.data()+offset,stride);
+    }
+    time.recon = msSince(t);
+  };
+  if (cfl) {
+    const auto off=size_t(2)*w*h;
+    runJobs(jobs,workers,encodeJob,0,nx*ny);
+    decorrelated.assign(src,src+size);
+    cflPlanes(recon.data(),decorrelated.data()+off,w,h,cfl,gains,q,src+off);
+    // Refit the GPU line proposals on the chroma signal the coder will actually see.
+    analyzeD3d(backend,decorrelated.data(),size,*activity,nullptr,nullptr);
+    runJobs(jobs,workers,encodeJob,nx*ny,2);
+    cflPlanes(recon.data(),recon.data()+off,w,h,cfl,gains,0);
+  } else if (experiment & X_BLOCK) {
+    runJobs(jobs,linked?1:workers,encodeJob,0,nx*ny);
+    cflY=blockLuma420(recon.data(),w,h);
+    if (cross) {
+      runJobs(jobs,workers,encodeJob,nx*ny,nC);
+      cflU=blockChroma420(recon.data(),w,h);
+      runJobs(jobs,workers,encodeJob,nx*ny+nC,nC);
+    } else runJobs(jobs,workers,encodeJob,nx*ny,2*nC);
+  } else runJobs(jobs,workers,encodeJob);
+  const double poolMs = msSince(poolStart);
+#ifdef INK_STAGE_PROFILE
+  sampler.finish();
+#endif
+  auto t = FrameClock::now();
+  V stream=packFrame(w,h,nx,ny,jobs,0,detail,int(kernelSearch!=0),cross,linked,0,profileMode,qweight,0,0,sampled,lowWide,0,0,int(warpLuma!=0),jointCfL,uvGrid,lift);
+  if (cfl && std::any_of(gains.begin(),gains.end(),[](uint8_t x){return x!=0;}))
+    stream=packCfl(stream,gains,cfl);
+  if (coarseCell) { append(coarseWrap,stream); stream=std::move(coarseWrap); }
+  const auto filterStart=FrameClock::now();
+  const int guide=(experiment & X_TILE) && nx*ny>1 ? lineOption("INK_X_SEAM_GUIDE",0,0,17) : 0;
+  const bool last=experiment & X_SEAM_LAST;
+  ck((!last || (guide && restore)) && (guide<2 || last) && (guide<4 || (experiment & X_DEBLOCK)));
+  if (guide && !last) stream=packSeams(stream,guidedSeams(recon,w,h,jobs,planeQ(0),src,{}));
+  reduceEdges(recon,w,h,jobs,planeQ(0),experiment & (guide ? ~X_TILE : ~0));
+  if (restore) {
+    const int fw=lineOption("INK_X_FILTER_GRAD",0,0,128);
+    auto table=preset==1 ? fitFilter<7>(recon,src,w,h,fw) : fitFilter<21>(recon,src,w,h,fw);
+    if (preset==2)
+      for (auto& plane:table) for (auto& row:plane) for (int& c:row) c=c*3/4;
+    const YBank legacy=table[0];
+    if (experiment & X_WIENER) fitOrientedY(recon,src,w,h,table,fw);
+    RUInfo ru;
+    if (experiment & X_RU) {
+      ru=fitRU(recon,src,w,h,table[0],planeQ(0),fw,experiment & X_MIX_BANK ? &legacy : nullptr);
+    }
+    if (writeRecon || last) recon=experiment & X_RU ? applyRU(recon,w,h,table,ru,experiment & X_MIX_BANK) : experiment & X_WIENER ? orientedRestore(recon,w,h,table,workers) : applyFilter(recon,w,h,table,workers);
+    if (last) {
+      V g;
+      if (guide>=14) g=phaseGuard(recon,w,h,jobs,planeQ(0),src,{},guide==15,workers);
+    else if (guide==10) g=guardGridLong(recon,w,h,jobs,planeQ(0),src,{});
+    else if (guide>=4) g=guardGrid(recon,w,h,jobs,planeQ(0),src,{});
+      if (guide==5 || guide==7 || guide==9) append(g,classOffset(recon,w,h,planeQ(0),src,{}));
+      if ((guide==6 || guide==7)) append(g,guardContours(recon,w,h,jobs,planeQ(0),src,{}));
+      if (guide==17) append(g,focusContours(recon,w,h,jobs,planeQ(0),src,{}));
+    const auto payload=guide>=16 ? compactFine(recon,w,h,jobs,planeQ(0),src,{}) : guide>=12 ? selectedSeams(recon,w,h,jobs,planeQ(0),src,{},true,guide==13?28:8) :
+        guide>=10 ? compactFine(recon,w,h,jobs,planeQ(0),src,{}) :
+        guide>=8 ? compactSeams(recon,w,h,jobs,planeQ(0),src,{}) :
+        guide>=2 ? selectedSeams(recon,w,h,jobs,planeQ(0),src,{},guide>=3) : finalSeams(recon,w,h,jobs,planeQ(0),src,{});
+      append(g,payload);
+      stream=packSeams(stream,g,guide>=14?guide-2:guide>=12?4:guide);
+    }
+    if (experiment & X_RU) stream=packRU(stream,ru);
+    if (experiment) stream=packExperiment(std::move(stream),experiment,lean?4:mesh);
+    stream=filterStream(stream,table);
+  } else if (experiment) {
+    ck(!(experiment & X_RU));
+    stream=packExperiment(std::move(stream),experiment,lean?4:mesh);
+  }
+  const double filterMs=restore ? msSince(filterStart) : 0;
+  if (packet) *packet=std::move(stream); else saveFile(arg[7],stream);
+  if (writeRecon) saveFile(arg[8], recon);
+  const double outputMs = msSince(t), frameMs = msSince(start);
+  const bool wide = residualAvx512();
+  log << "{\"device\":" << std::quoted(front.device) << ",\"backend\":" << std::quoted(backend)
+            << ",\"preset\":" << preset << ",\"crf\":" << crf << ",\"q\":" << q
+            << ",\"rate_ms\":" << rateMs << ",\"restoration_ms\":" << filterMs
+            << ",\"process_cpu_ms\":" << processCpuMs()-cpuStart << ",\"batch_warm_ms\":" << batchWarmMs
+            << ",\"simd\":" << std::quoted(wide ? "AVX-512" : "AVX2") << ",\"frame_ms\":" << frameMs
+            << ",\"input_ms\":" << inputMs << ",\"analysis_ms\":" << prepMs << ",\"init_ms\":" << front.init
+            << ",\"upload_ms\":" << front.upload << ",\"kernel_ms\":" << front.kernel << ",\"wait_read_ms\":" << front.read
+            << ",\"submit_ms\":" << front.submit << ",\"fence_ms\":" << front.wait << ",\"unpack_ms\":" << front.unpack
+            << ",\"copy_in_gpu_ms\":" << front.copyIn << ",\"copy_out_gpu_ms\":" << front.copyOut
+            << ",\"gpu_queue_wait_ms\":" << front.queueWait << ",\"coeff_ms\":" << front.coefficients << ",\"color_gpu_ms\":" << front.color
+            << ",\"resize_x_gpu_ms\":" << front.horizontal << ",\"resize_y_pad_gpu_ms\":" << front.vertical
+            << ",\"resize_gpu_ms\":" << front.horizontal+front.vertical
+            << ",\"fine_gpu_ms\":" << front.fit << ",\"fine_read_bytes\":" << (activity ? activity->fine.size()*sizeof(FineLine) : 0)
+            << ",\"rgb_input\":" << int(rgbInput) << ",\"cpu_rgb_split_ms\":" << splitRgbMs
+            << ",\"read_bytes\":" << (backend == "cpu" ? 0 : activity->readBytes(rgbInput))
+            << ",\"pool_ms\":" << poolMs << ",\"write_ms\":" << outputMs << ",\"jobs\":[";
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    const auto& z = times[i];
+    if (i) log << ',';
+    log << "{\"plane\":" << jobs[i].component << ",\"split_ms\":" << z.split << ",\"encode_ms\":" << z.encode
+              << ",\"pack_recon_ms\":" << z.recon << ",\"step_fits\":" << z.fits << ",\"step_skipped\":" << z.pruned
+              << ",\"gpu_fit_lookups\":" << z.gpuLookups << ",\"gpu_candidates\":" << z.gpuCandidates
+              << ",\"cpu_fits\":" << z.fits-z.gpuLookups << ",\"step_used\":" << z.stepUsed
+              << ",\"flat_leaves\":" << z.flat << ",\"noise_shortcuts\":" << z.noise
+              << ",\"fit_samples\":" << z.fitSamples << ",\"fit_sample_ms\":" << z.sampledFit << '}';
+  }
+  log << "]";
+#ifdef INK_STAGE_PROFILE
+  const char* names[] = {"partition","prediction","forward","quant","coeff","inverse","state","recon","filter"};
+  log << ",\"samples\":" << sampler.samples << ",\"worker_phase_ms\":{";
+  for (size_t i=1; i<sampler.ms.size(); ++i)
+    log << (i==1 ? "" : ",") << std::quoted(names[i-1]) << ':' << sampler.ms[i];
+  log << "}";
+#endif
+  log << "}\n";
+  batchWarmMs = 0;
+}

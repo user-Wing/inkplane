@@ -93,6 +93,8 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   };
   ck(!(cfl && (experiment & X_BLOCK)));
   const int cross=lineOption("INK_X_CROSS_CHROMA",0,0,1),jointCfL=lineOption("INK_X_JOINT_CFL",0,0,1);
+  const int mesh=jointCfL && grid==1 ? lineOption("INK_X_SURFACE",0,0,3) : 0;
+  const bool lean=jointCfL && grid==1 && !mesh && lineOption("INK_X_LEAN",0,0,1);
   ck(!(cross || jointCfL) || (experiment & X_BLOCK));
   vector<uint16_t> cflY,cflU;
   V gains,decorrelated,recon(writeRecon || restore || cfl || boundaryFilterOn(experiment) || (experiment & X_BLOCK) ? size : 0);
@@ -192,6 +194,8 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
       p.io.p.resize(NCTX_R18+47,2048);
     }
     if (!luma && jointCfL) {p.jointCfL=true;p.io.p.resize(NCTX_R18+102,2048);}
+    if (luma && lean) { p.leanMode=true; p.io.p.resize(NCTX_R18+192,2048); }
+    if (mesh) { p.surfaceMode=mesh; p.io.p.resize(NCTX_R18+192,2048); }
     p.relaxPartition=lineOption("INK_X_PART",0,0,1)!=0;
     if (luma) p.greedyQuant=lineOption("INK_X_REVERSE_QUANT",0,0,3);
     if (luma && linked) {
@@ -342,11 +346,11 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
       stream=packSeams(stream,g,guide>=14?guide-2:guide>=12?4:guide);
     }
     if (experiment & X_RU) stream=packRU(stream,ru);
-    if (experiment) stream=packExperiment(std::move(stream),experiment);
+    if (experiment) stream=packExperiment(std::move(stream),experiment,lean?4:mesh);
     stream=filterStream(stream,table);
   } else if (experiment) {
     ck(!(experiment & X_RU));
-    stream=packExperiment(std::move(stream),experiment);
+    stream=packExperiment(std::move(stream),experiment,lean?4:mesh);
   }
   const double filterMs=restore ? msSince(filterStart) : 0;
   if (packet) *packet=std::move(stream); else saveFile(arg[7],stream);
