@@ -167,8 +167,26 @@ struct Block {
           }
         } else
 #endif
-        for (int y = -r; y <= (j == g ? 0 : r); ++y)
-          for (int dx = -r; dx <= (j == g && !y ? -1 : r); ++dx) x[n++] = p[y * w + dx] - ref;
+        {
+          // Copy complete rows first; on the current band stop before the centre.
+          const auto dc = _mm_set1_epi32(ref);
+          for (int y = -r; y < (j == g ? 0 : r + 1); ++y) {
+            auto q = p + y * w - r;
+            if (r == 2) {
+              _mm_storeu_si128((__m128i*)&x[n], _mm_sub_epi32(_mm_loadu_si128((const __m128i*)q), dc));
+              x[n + 4] = q[4] - ref;
+              n += 5;
+            } else {
+              x[n++] = q[0] - ref;
+              x[n++] = q[1] - ref;
+              x[n++] = q[2] - ref;
+            }
+          }
+          if (j == g) {
+            if (r == 2) x[n++] = p[-2] - ref;
+            x[n++] = p[-1] - ref;
+          }
+        }
         if (!j) {
           const int l = p[-1], t = p[-w], tl = p[-w - 1];
           x[n++] = clamp(l + t - tl, min(l, t), max(l, t)) - ref;
@@ -183,10 +201,34 @@ struct Block {
   }
 
   using Filter = array<Row, 3>;
+  static I projection(const Row& coef, const Row& x, int n) {
+#ifdef IPL_RUNTIME
+    if (cpu::caps().width < cpu::avx2) {
+      I sum=1024;
+      for (int k=0;k<n;++k) sum+=I(coef[k])*x[k];
+      return sum;
+    }
+    return projectionWide(coef,x,n);
+  }
+  __declspec(noinline) static I projectionWide(const Row& coef, const Row& x, int n) {
+#endif
+    // Signed 32-bit taps and features both need a full 64-bit product.
+    auto even = _mm256_setzero_si256(), odd = even;
+    int k = 0;
+    for (; k + 8 <= n; k += 8) {
+      auto a = _mm256_loadu_si256((const __m256i*)&coef[k]);
+      auto b = _mm256_loadu_si256((const __m256i*)&x[k]);
+      even = _mm256_add_epi64(even, _mm256_mul_epi32(a, b));
+      odd = _mm256_add_epi64(odd, _mm256_mul_epi32(_mm256_srli_epi64(a, 32), _mm256_srli_epi64(b, 32)));
+    }
+    auto pairs = _mm256_add_epi64(even, odd);
+    auto halves = _mm_add_epi64(_mm256_castsi256_si128(pairs), _mm256_extracti128_si256(pairs, 1));
+    I sum = 1024 + _mm_cvtsi128_si64(_mm_add_epi64(halves, _mm_srli_si128(halves, 8)));
+    for (; k < n; ++k) sum += I(coef[k]) * x[k];
+    return sum;
+  }
   static int predict(const Row& coef, const Row& x, int n) {
-    I sum = 1024;
-    for (int k = 0; k < n; ++k) sum += I(coef[k]) * x[k];
-    return int(sum >> 11);
+    return int(projection(coef, x, n) >> 11);
   }
 
 #ifdef IPL_RUNTIME
@@ -294,18 +336,41 @@ struct Block {
         _mm256_storeu_ps(row+j,_mm256_fmadd_ps(a,_mm256_load_ps(v+j),_mm256_loadu_ps(row+j)));
     }
   }
-  static void solve(const float* gram, int stride, int unit, int n, Filter& weights) {
+  static void solve(const float* gram, int stride, int unit, int n, Filter& weights, bool packed = false) {
     const int m = n + 3;
     // Eliminate shared predictors once, then use earlier channels as extra taps.
-    vector<double> matrix(gram, gram + m * stride);
+    // LinAlg stores the upper triangle in groups of four columns. Expand only
+    // the entries this system will use, directly into the elimination buffer.
+    unique_ptr<double[]> matrix(new double[m * stride]);
+    for (int k = 0; k < m; ++k) {
+      const int first = packed ? k & ~3 : 0;
+      for (int j = k; j < m; ++j) matrix[k * stride + j] = gram[j - first];
+      gram += stride - first;
+    }
     for (int k = 0; k < m; ++k) {
       auto* row = &matrix[k * stride];
       row[k] += 32 * unit;
       if (!(row[k] > 0) || !isfinite(row[k])) return;
       const double inv = 1.0 / max(1., row[k]);
       for (int j = k + 1; j < m; ++j) row[j] *= inv;
-      for (int t = k + 1; t < m; ++t)
-        for (int j = t; j < m; ++j) matrix[t * stride + j] -= row[t] * row[j] * row[k];
+#ifdef IPL_RUNTIME
+      if (cpu::caps().width < cpu::avx2) {
+        for (int t=k+1;t<m;++t)
+          for (int j=t;j<m;++j) matrix[t*stride+j]-=row[t]*row[j]*row[k];
+        continue;
+      }
+#endif
+      const auto diag = _mm256_set1_pd(row[k]);
+      for (int t = k + 1; t < m; ++t) {
+        auto* dst = &matrix[t * stride];
+        const auto x = _mm256_set1_pd(row[t]);
+        int j = t;
+        for (; j + 4 <= m; j += 4) {
+          auto a = _mm256_mul_pd(x, _mm256_loadu_pd(row + j));
+          _mm256_storeu_pd(dst + j, _mm256_sub_pd(_mm256_loadu_pd(dst + j), _mm256_mul_pd(a, diag)));
+        }
+        for (; j < m; ++j) dst[j] -= row[t] * row[j] * row[k];
+      }
     }
     for (int c = 0; c < 3; ++c) {
       double coef[capacity];
@@ -404,11 +469,7 @@ struct Block {
             }
             int& above = history[3 * x + c];
             const int avg = (3 * left[c] + 3 * above + 2 * history[3 * x + c + 3] + 4) >> 3;
-            int level = avg;
-            if (g) level = (2 * level + activity[3 * i + c] + 1) / 3;
-            if (c) level = (3 * level + green + 2) / 4;
-            int ctx = 16 * k + clamp(magnitude(level) - (bits == 8 ? 0 : 2 * (bits - 12)), 0, 15);
-            int legacy = ctx & 15;
+            int ctx, legacy = 0;
             // Blend log amplitudes. Left/top activity belongs to the current band,
             // right/bottom to the previously decoded band.
             if (preset == 1 && n) {
@@ -432,6 +493,12 @@ struct Block {
                 if (!c) greenAvg = local;
                 ctx = 16 * k + ilbLevel(k, local, guide, correction, edge, mag(green), mag(red), greenAvg);
               }
+            } else {
+              int level = avg;
+              if (g) level = (2 * level + activity[3 * i + c] + 1) / 3;
+              if (c) level = (3 * level + green + 2) / 4;
+              legacy = clamp(magnitude(level) - (bits == 8 ? 0 : 2 * (bits - 12)), 0, 15);
+              ctx = 16 * k + legacy;
             }
             int e;
             if constexpr (encode) {
@@ -460,27 +527,30 @@ struct Block {
   vector<Filter> bank(V& packet, size_t& pos) const {
     vector<Filter> filters(4 * classes());
     if (preset == 3 || w <= 4 || h <= 4) return filters;
-    vector<vector<int>> indices(filters.size());
     int lengths[4];
     for (int g = 0; g < 4; ++g) {
       Row v;
       int base[3];
       lengths[g] = features(g, 2 * w + 2, v, base);
-      if constexpr (encode) {
+    }
+    if constexpr (encode) {
+      // One index list for the coarse band, one shared by all detail bands.
+      vector<vector<int>> indices(2 * classes());
+      vector<Job> jobs(filters.size());
+      runJobs(jobs, 2, [&](Job& j) {
+        const int g = int(&j - jobs.data());
         for (int y = 2; y < h - 2; ++y)
           for (int x = 2; x < w - 2; ++x) {
             const int i = y * w + x;
             indices[group(g, i)].push_back(i);
           }
-      }
-    }
-    if constexpr (encode) {
-      vector<Job> jobs(filters.size());
+      }, 0, 2);
       runJobs(
           jobs, 32,
           [&](Job& j) {
-            const int id = int(&j - jobs.data()), g = id / classes();
-            fit(g, filters[id], lengths[g], indices[id]);
+            // Start the longest stencils first.
+            const int id = int(jobs.size() - 1 - (&j - jobs.data())), g = id / classes();
+            fit(g, filters[id], lengths[g], indices[g ? classes() + id % classes() : id]);
           },
           0, int(jobs.size()));
     }
@@ -500,7 +570,7 @@ struct Block {
   }
 
   template <bool encode>
-  void process(uint16_t* data, int stride, Rect rect, V& packet, vector<uint32_t>& symbols,
+  void process(uint16_t* data, int stride, Rect rect, AnsReader* reader, vector<uint32_t>& symbols,
                const vector<Model>& models, Counts* counts, const Filter* filters, const uint8_t* priors) {
     if constexpr (encode) {
       symbols.resize(w * h * (preset == 3 ? 3 : 12));
@@ -525,17 +595,18 @@ struct Block {
       else
         walk<true>(filters, add);
     } else {
-      ck(packet.size() >= 4);
-      AnsReader ans(packet, 0);
+      auto ans = *reader;  // Keep each hot rANS state on its worker's stack.
       auto read = [&](int ctx, unsigned) {
         const auto& m = models[ctx];
         ck(m.cdf.back() == scale);
         const int s = m.symbol[ans.get(scaleBits)];
         ans.advance(m.cdf[s], m.cdf[s + 1] - m.cdf[s], scaleBits);
-        const int n = tailBits(s);
-        const unsigned tail = ans.get(n);
-        if (n) ans.advance(tail, 1, n);
-        return unpack(s, tail, n, false);
+        if (s < 16) return unsigned(s);
+        const int n = (s >> 3) - 1;
+        const unsigned value = ((8u | (s & 7)) << n) | ans.get(n);
+        ans.state >>= n;
+        ans.renormalize();
+        return value;
       };
       if (preset == 3)
         direct<false>(data, stride, rect, read);
@@ -574,26 +645,27 @@ bool supportsGpu(int w, int h, int bits, int preset) {
 }
 
 V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backend backend,
-            void (*release)(), decltype(losslessGpu)* encodeGpu, mmax::Trainer train) {
+            void (*release)(), decltype(losslessGpu)* encodeGpu, mmax::Trainer train, vector<Block::Filter>& filters) {
   const bool neural = preset == 4;
   future<void> cleanup;
   const bool calibrated = preset == 1 && bits == 16;
   V table;
-  vector<Block::Filter> filters;
+  bool reusable = true;
   vector<uint32_t> gpuSymbols;
   const bool supported = supportsGpu(w, h, bits, preset);
-  if (supported && (backend == Backend::GPU || (backend == Backend::Auto && w * h >= 1000000))) {
+  if (filters.empty() && supported && (backend == Backend::GPU || (backend == Backend::Auto && w * h >= 1000000))) {
     static_assert(Block::capacity == ilb::capacity);
     filters.resize(128);
     vector<Job> systems(128);
-    const auto solve = [&](const float* gram, int* coef) {
+    const auto solve = [&](const float* gram, int* coef, bool packed) {
       runJobs(
           systems, 32,
           [&](Job& job) {
-            const int id = int(&job - systems.data()), g = id / 32, d = ilb::pitch[g];
+            const int id = 127 - int(&job - systems.data()), g = id / 32, d = ilb::pitch[g];
             auto& f = filters[id];
-            const auto* matrix = gram + g * 32 * Block::capacity * Block::capacity + (id % 32) * d * d;
-            Block::solve(matrix, d, 64, ilb::taps[g], f);
+            const int count = packed ? d * (d + 4) / 2 : d * d;
+            const auto* matrix = gram + g * 32 * Block::capacity * Block::capacity + (id % 32) * count;
+            Block::solve(matrix, d, 64, ilb::taps[g], f, packed);
             for (int j = 0; j < Block::capacity; ++j)
               for (int c = 0; c < 3; ++c) coef[(id * Block::capacity + j) * 3 + c] = f[c][j];
           },
@@ -621,6 +693,8 @@ V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backen
       }
       encodeGpu(upload.empty() ? raw.data() : upload.data(), pw * nx, ph * ny, bits,
                 emit ? nx : 0, emit ? ny : 0, solve, gpuSymbols);
+      // mmax fits the whole picture. Padding inside L1 tiles changes its samples.
+      reusable = (nx == 1 || pw == tw) && (ny == 1 || ph == th);
     } catch (const runtime_error& e) {
       if (backend == Backend::GPU) throw;
       cerr << "GPU unavailable, using CPU: " << e.what() << '\n';
@@ -628,18 +702,17 @@ V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backen
       gpuSymbols.clear();
     }
     if (!neural && release) cleanup = async(launch::async, release);
-    // Block::bank omits the filter table when the half-grid has no interior.
-    if (!filters.empty() && w > 8 && h > 8) {
-      for (int id = 0; id < 128; ++id)
-        for (int c = 0; c < 3; ++c)
-          for (int j = 0; j < int(ilb::taps[id / 32]) + c; ++j) putLE(table, filters[id][c][j], 2);
-    }
   }
   if (filters.empty() && preset != 3) {
     Block all({0, 0, w, h}, bits, preset);
     all.pixels<false>(reinterpret_cast<uint16_t*>(raw.data()), w, {0, 0, w, h});
     size_t pos = 0;
     filters = all.bank<true>(table, pos);
+  } else if (!filters.empty() && w > 8 && h > 8) {
+    // GPU or reused L1 bank. Tiny images omit the table (see Block::bank).
+    for (int id = 0; id < 128; ++id)
+      for (int c = 0; c < 3; ++c)
+        for (int j = 0; j < int(ilb::taps[id / 32]) + c; ++j) putLE(table, filters[id][c][j], 2);
   }
   const size_t priorOffset = table.size();
   if (neural) {
@@ -681,15 +754,19 @@ V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backen
   }
   vector<vector<uint32_t>> streams(jobs.size());
   const int contextsPerModel = preset == 3 ? 24 : 192;
-  vector<vector<Counts>> counts(jobs.size(), vector<Counts>(calibrated ? 384 : contextsPerModel));
+  // Histogram slices need not follow the (often much smaller) number of rANS streams.
+  vector<Job> slices(min<size_t>(32, (gpuSymbols.size() + 524287) / 524288));
+  auto& work = gpuSymbols.empty() ? jobs : slices;
+  vector<vector<Counts>> counts(work.size(), vector<Counts>(calibrated ? 384 : contextsPerModel));
   auto legacyContext = [](uint32_t symbol) { return ((symbol >> 24) & 0xf0) | ((symbol >> 12) & 15); };
   runJobs(
-      jobs, 32,
+      work, 32,
       [&](Job& job) {
+        const size_t k = &job - work.data();
         if (!gpuSymbols.empty()) {
-          const size_t k = &job - jobs.data(), size = gpuSymbols.size() / jobs.size();
-          auto* p = gpuSymbols.data() + size * k;
-          for (size_t i = 0; i < size; i++) {
+          const size_t end = gpuSymbols.size() * (k + 1) / work.size();
+          const auto* p = gpuSymbols.data();
+          for (size_t i = gpuSymbols.size() * k / work.size(); i < end; i++) {
             const unsigned ctx = p[i] >> 24, s = (p[i] >> 16) & 255;
             ck(ctx < 192 && s < alphabet);
             ++counts[k][ctx][s];
@@ -700,11 +777,11 @@ V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backen
         Block b(job.rect, bits, preset);
         b.calibrated = calibrated;
         if (preset != 3) b.pixels<false>(reinterpret_cast<uint16_t*>(raw.data()), w, job.rect);
-        const int k = int(&job - jobs.data());
-        b.process<true>(reinterpret_cast<uint16_t*>(raw.data()), w, job.rect, job.bitstream, streams[k], {},
+        b.process<true>(reinterpret_cast<uint16_t*>(raw.data()), w, job.rect, nullptr, streams[k], {},
                         counts[k].data(), filters.data(), neural ? table.data() + priorOffset : nullptr);
       },
-      0, int(jobs.size()));
+      0, int(work.size()));
+  if (!reusable) filters.clear();
   auto& merged = counts.front();
   for (size_t k = 0; k < merged.size(); ++k)
     for (size_t t = 1; t < counts.size(); ++t)
@@ -819,7 +896,7 @@ V packDense(V& raw, int w, int h, int bits, int preset, vector<Job> jobs, Backen
 
 V packBlocks(V raw, int w, int h, int bits, int preset, Backend backend = Backend::Auto,
              void (*release)() = nullptr, decltype(losslessGpu)* encodeGpu = losslessGpu,
-             mmax::Trainer train = nullptr) {
+             mmax::Trainer train = nullptr, bool* skippedFit = nullptr) {
   const bool search = preset == 4;
 #ifdef IPL_RUNTIME
   if (search && !cpu::caps().neural) preset = 1;
@@ -838,11 +915,40 @@ V packBlocks(V raw, int w, int h, int bits, int preset, Backend backend = Backen
     if (!indexed.empty() && indexed.size() < packet.size()) packet.swap(indexed);
     return raster::choose(move(packet), raw, w, h, bits, thorough);
   };
-  if (thorough) {
-    indexed = palette::pack(raw, w, h, bits);
-    if (canGrid420(raw, w, h, bits)) {
+  vector<Block::Filter> filters;
+  V regular;
+  if (preset != 3) {
+    const bool grid420 = canGrid420(raw, w, h, bits);
+    if (grid420 && preset == 2) return finish(packGrid420(raw, w, h));
+    const bool compareL1 = preset == 4 && (bits != 16 || w * h >= 1000000);
+    // The palette only reads the input, so it can run alongside independent
+    // grid coding, the L2 fast candidate or mmax's regular GPU/CPU fit.
+    const auto policy = grid420 || preset == 2 || compareL1 ? launch::async : launch::deferred;
+    auto paletteTask = async(policy, [&] { return palette::pack(raw, w, h, bits); });
+    auto fast = [&] {
+      return packDense(raw, w, h, bits, 3, grid(w, h, bits, 3), Backend::CPU, nullptr, nullptr, nullptr, filters);
+    };
+    if (grid420) {
+      if (skippedFit) *skippedFit = true;
       if (release) release();
-      return finish(packGrid420(raw, w, h));
+      auto packet = packGrid420(raw, w, h);
+      indexed = paletteTask.get();
+      return finish(move(packet));
+    }
+    if (preset == 2) regular = fast();
+    if (compareL1)
+      regular = packDense(raw, w, h, bits, 1, grid(w, h, bits, 1), backend, nullptr, encodeGpu, nullptr, filters);
+    indexed = paletteTask.get();
+
+    // A dictionary can lose to prediction even when colors repeat. Only skip
+    // L1/L2 fitting on large RGB16 images at <=10 bpp and half the actual L3 size.
+    const bool compact = bits == 16 && w * h >= 1000000 && !indexed.empty() && indexed.size() * 8 <= 10u * w * h;
+    if (preset == 1 && compact) regular = fast();
+    if ((compact && preset != 4 && indexed.size() * 2 <= regular.size()) ||
+        (bits != 8 && compareL1 && !indexed.empty() && indexed.size() <= regular.size())) {
+      if (skippedFit) *skippedFit = !compareL1;
+      if (release) release();
+      return finish(move(regular));
     }
   }
   // Repeated colors can also be clipped channels with noisy, poorly predicted
@@ -856,15 +962,7 @@ V packBlocks(V raw, int w, int h, int bits, int preset, Backend backend = Backen
       return spatial::process<true>(raw, {}, w, h, 15, spatialMode+2);
     });
   }
-  V regular;
-  if (preset == 4 && (bits != 16 || w * h >= 1000000)) {
-    regular = packDense(raw, w, h, bits, 1, grid(w, h, bits, 1), backend, nullptr, encodeGpu, nullptr);
-    if (bits != 8 && !indexed.empty() && indexed.size() <= regular.size()) {
-      if (release) release();
-      return finish(move(regular));
-    }
-  }
-  auto packet = packDense(raw, w, h, bits, preset, move(jobs), backend, release, encodeGpu, train);
+  auto packet = packDense(raw, w, h, bits, preset, move(jobs), backend, release, encodeGpu, train, filters);
   if (!regular.empty() && regular.size() <= packet.size()) packet.swap(regular);
   if (enhanced.valid()) {
     auto compare = [&](V candidate) {
@@ -893,7 +991,7 @@ V unpackBlocks(const V& packet, int workers) {
   if (packet[2] == 'R') return raster::unpack(packet);
   ck(packet.size() >= 18);
   if (packet[2] == 'P') return palette::unpack(packet);
-  if (packet[2] == 'G') return unpackGrid420(packet);
+  if (packet[2] == 'G') return unpackGrid420(packet, workers);
   const int w = getLE(packet, 4, 2), h = getLE(packet, 6, 2), bits = packet[8], preset = packet[9];
   const bool neural = preset == 4;
   const bool calibrated = packet[3] == '2';
@@ -927,11 +1025,13 @@ V unpackBlocks(const V& packet, int workers) {
   }
   ck(pos == table.size());
   pos = 18 + len;
-  for (auto& j : jobs) {
+  vector<AnsReader> readers;
+  readers.reserve(jobs.size());
+  for (size_t k = 0; k < jobs.size(); ++k) {
     const size_t n = getLE(packet, pos, 4);
     pos += 4;
-    ck(n <= packet.size() - pos);
-    j.bitstream.assign(packet.begin() + pos, packet.begin() + pos + n);
+    ck(n >= 4 && n <= packet.size() - pos);
+    readers.emplace_back(packet, pos, pos + n);
     pos += n;
   }
   ck(pos == packet.size());
@@ -942,7 +1042,7 @@ V unpackBlocks(const V& packet, int workers) {
         Block b(job.rect, bits, preset);
         b.calibrated = calibrated;
         vector<uint32_t> unused;
-        b.process<false>(reinterpret_cast<uint16_t*>(raw.data()), w, job.rect, job.bitstream, unused, models,
+        b.process<false>(reinterpret_cast<uint16_t*>(raw.data()), w, job.rect, &readers[&job - jobs.data()], unused, models,
                          nullptr, filters.data(), neural ? table.data() + priorOffset : nullptr);
         if (preset != 3) b.pixels<true>(reinterpret_cast<uint16_t*>(raw.data()), w, job.rect);
       },

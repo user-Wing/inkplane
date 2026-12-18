@@ -34,6 +34,50 @@ static void solvePatch(const I (&sums)[classes][K][K+1],array<array<int,K>,class
   }
 }
 
+static int patchStripes(int w,int h,int workers) {
+  return min({h,max(1,workers),(w*h+65535)/65536});
+}
+
+template<class Work>
+static void patchRows(int h,int n,Work work) {
+  if (n<=1) { work(0,0,h); return; }
+  vector<Job> jobs(n);
+  runJobs(jobs,n,[&](Job& job) {
+    const int i=int(&job-jobs.data());
+    work(i,h*i/n,h*(i+1)/n);
+  },0,n);
+}
+
+// Each stripe accumulates integer products privately. Merge before the
+// floating-point solve so the coefficients do not depend on task order.
+template<size_t classes,size_t K,class Work>
+static void fitPatchRows(int w,int h,array<array<int,K>,classes>& coeff,Work work) {
+  static_assert(K%4==0);
+  struct Stats { I sums[classes][K][K+1]{}; };
+  const int n=patchStripes(w,h,32);
+  vector<Stats> partial(n);
+  patchRows(h,n,[&](int id,int first,int last) {
+    work(first,last,[&](int c,const int* f,int d,int wt) {
+      auto& sums=partial[id].sums[c];
+      for (int j=0;j<int(K);++j) {
+        const int a=wt*f[j];
+        sums[j][K]+=I(a)*d;
+        const auto scale=_mm256_set1_epi32(a);
+        // The unused upper triangle can absorb the remainder of each vector.
+        for (int i=0;i<=j;i+=4) {
+          const auto x=_mm256_cvtepi32_epi64(_mm_loadu_si128((const __m128i*)(f+i)));
+          auto* p=(__m256i*)(sums[j]+i);
+          _mm256_storeu_si256(p,_mm256_add_epi64(_mm256_loadu_si256(p),_mm256_mul_epi32(scale,x)));
+        }
+      }
+    });
+  });
+  auto& sums=partial[0].sums;
+  for (int i=1;i<n;++i) for (size_t c=0;c<classes;++c)
+    for (size_t j=0;j<K;++j) for (size_t k=0;k<=K;++k) sums[c][j][k]+=partial[i].sums[c][j][k];
+  solvePatch(sums,coeff);
+}
+
 // Aligned 2x2 luma means use the same centred grid as the 4:2:0 samples.
 struct ChromaFilter {
   static constexpr int K=16,classes=4;
@@ -41,12 +85,23 @@ struct ChromaFilter {
   static V down(const V& raw,int w,int h) {
     const int cw=(w+1)/2,ch=(h+1)/2;
     V y2(size_t(2)*cw*ch);
-    for (int j=0;j<ch;++j) for (int i=0;i<cw;++i) {
-      const int k=2*(j*cw+i);
-      int v=2;
-      for (int y=2*j;y<=2*j+1;++y) for (int x=2*i;x<=2*i+1;++x)
-        v+=readSample(raw.data(),min(y,h-1)*w+min(x,w-1));
-      y2[k]=uint8_t(v>>2); y2[k+1]=uint8_t(v>>10);
+    for (int j=0;j<ch;++j) {
+      const auto* a=raw.data()+4*j*w;
+      const auto* b=2*j+1<h ? a+2*w : a;
+      auto* dst=y2.data()+2*j*cw;
+      int i=0;
+      for (;2*i+16<=w;i+=8) {
+        const auto v=_mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(a+4*i)),
+                                      _mm256_loadu_si256((const __m256i*)(b+4*i)));
+        const auto pairs=_mm256_madd_epi16(v,_mm256_set1_epi16(1));
+        const auto avg=_mm256_srli_epi32(_mm256_add_epi32(pairs,_mm256_set1_epi32(2)),2);
+        _mm_storeu_si128((__m128i*)(dst+2*i),_mm_packus_epi32(_mm256_castsi256_si128(avg),_mm256_extracti128_si256(avg,1)));
+      }
+      for (;i<cw;++i) {
+        const int x=2*i,r=min(x+1,w-1);
+        const int v=readSample(a,x)+readSample(a,r)+readSample(b,x)+readSample(b,r)+2;
+        dst[2*i]=uint8_t(v>>2); dst[2*i+1]=uint8_t(v>>10);
+      }
     }
     return y2;
   }
@@ -54,12 +109,13 @@ struct ChromaFilter {
     const int k=y*w+x,c=readSample(uv,k),p=readSample(luma,k);
     const auto pos=[&](int i,int j){return clamp(y+j,0,h-1)*w+clamp(x+i,0,w-1);};
     int sum=0,ys=0,yy=0,cy=0,close=0,nearby=0;
-    const int dx[]={1,0,1,1},dy[]={0,1,1,-1};
+    const int left=x?-1:0,right=x+1<w?1:0,up=y?-w:0,down=y+1<h?w:0;
+    const int delta[]={left,right,up,down,left+up,right+down,left+down,right+up};
     int range=0;
     for (int d=0;d<4;++d) {
       f[d]=f[d+4]=f[d+8]=0;
-      for (int s:{-1,1}) {
-        const int a=pos(s*dx[d],s*dy[d]);
+      for (int s=0;s<2;++s) {
+        const int a=k+delta[2*d+s];
         const int z=readSample(uv,a)-c,l=readSample(luma,a)-p;
         range=max(range,abs(z));
         f[d]+=z;f[d+4]+=clamp(z,-12,12);
@@ -79,26 +135,22 @@ struct ChromaFilter {
     return int(range>6)+int(range>20)+int(range>64);
   }
   void fit(const uint8_t* uv,const uint8_t* luma,const uint8_t* src,int w,int h) {
-    I sums[classes][K][K+1]{};
-    for (int y=0;y<h;++y) for (int x=(5-y*w%5)%5;x<w;x+=5) {
-      int f[K];
-      const int c=taps(uv,luma,w,h,x,y,f);
-      const int k=y*w+x,s=readSample(src,k),d=s-readSample(uv,k);
-      const int edge=max(x?abs(s-readSample(src,k-1)):0,y?abs(s-readSample(src,k-w)):0);
-      for (int j=0;j<K;++j) {
-        const I a=I(edge>=24?48:32)*f[j];
-        sums[c][j][K]+=a*d;
-        for (int i=0;i<=j;++i) sums[c][j][i]+=a*f[i];
+    fitPatchRows(w,h,coeff,[&](int first,int last,auto add) {
+      for (int y=first;y<last;++y) for (int x=(5-y*w%5)%5;x<w;x+=5) {
+        int f[K];
+        const int c=taps(uv,luma,w,h,x,y,f);
+        const int k=y*w+x,s=readSample(src,k),d=s-readSample(uv,k);
+        const int edge=max(x?abs(s-readSample(src,k-1)):0,y?abs(s-readSample(src,k-w)):0);
+        add(c,f,d,edge>=24?48:32);
       }
-    }
-    solvePatch(sums,coeff);
+    });
   }
   void apply(const uint8_t* uv,const uint8_t* luma,uint8_t* dst,int w,int h,int workers) const {
-    restoreRows(h,workers,[&](int first,int last) {
+    patchRows(h,patchStripes(w,h,workers),[&](int,int first,int last) {
       for (int y=first;y<last;++y) for (int x=0;x<w;++x) {
-        int f[K],sum=0;
+        int f[K];
         const auto& a=coeff[taps(uv,luma,w,h,x,y,f)];
-        for (int j=0;j<K;++j) sum+=a[j]*f[j];
+        const int sum=dotDct10(a.data(),f,K);
         const int k=y*w+x,v=clamp(readSample(uv,k)+rnd(sum,128),0,1023);
         dst[2*k]=uint8_t(v);dst[2*k+1]=uint8_t(v>>8);
       }
@@ -114,26 +166,22 @@ struct PatchFilter {
   static constexpr int K=20, classes=16;
   array<array<int,K>,classes> coeff{};
   static int taps(const V& raw,int w,int h,int x,int y,int* f,int& lo,int& hi) {
-    int t[5][5];
+    int t[25];
     const int p=readSample(raw.data(),y*w+x);
+    const int xs[]={max(x-2,0),max(x-1,0),x,min(x+1,w-1),min(x+2,w-1)};
     lo=hi=0;
     for (int j=-2;j<=2;++j) {
       const auto* row=raw.data()+size_t(2)*w*clamp(y+j,0,h-1);
-      for (int i=-2;i<=2;++i) {
-        const int z=readSample(row,clamp(x+i,0,w-1))-p;
-        t[2+j][2+i]=z;
-        if (abs(i)<=1 && abs(j)<=1) {lo=min(lo,z);hi=max(hi,z);}
-      }
+      for (int i=0;i<5;++i) t[5*(2+j)+i]=readSample(row,xs[i])-p;
     }
     int xx=0,xy=0,yy=0;
     for (int j=1;j<=3;++j) for (int i=1;i<=3;++i) {
-      const int dx=t[j][i+1]-t[j][i-1],dy=t[j+1][i]-t[j-1][i];
+      const int k=j*5+i,dx=t[k+1]-t[k-1],dy=t[k+5]-t[k-5];
+      lo=min(lo,t[k]);hi=max(hi,t[k]);
       xx+=dx*dx;xy+=dx*dy;yy+=dy*dy;
     }
-    const auto at=[&](int i,int j) {
-      if (xy<0) j=-j;
-      return xx>=yy ? t[2+j][2+i] : t[2+i][2+j];
-    };
+    const int sx=xx>=yy?1:5,sy=(xx>=yy?5:1)*(xy<0?-1:1);
+    const auto at=[&](int i,int j) {return t[12+i*sx+j*sy];};
     const auto clip=[](int v,int n){return clamp(v,-n,n);};
     const int dx[]={1,0,1,1,2,0,2,1,2,1},dy[]={0,1,1,-1,0,2,-1,-2,1,2};
     for (int k=0;k<10;++k) {
@@ -162,65 +210,66 @@ struct PatchFilter {
     return (range<=18?0:range<=48?1:range<=128?2:3)+4*coherent+8*peak;
   }
   void fit(const V& raw,const uint8_t* src,int w,int h,int weight,bool fine) {
-    I sums[classes][K][K+1]{};
-    const auto add=[&](int x,int y,int wt) {
-      int f[K],lo,hi;
-      const int c=taps(raw,w,h,x,y,f,lo,hi);
-      const int k=y*w+x,d=readSample(src,k)-readSample(raw.data(),k);
-      for (int j=0;j<K;++j) {
-        const I a=I(wt)*f[j];
-        sums[c][j][K]+=a*d;
-        for (int i=0;i<=j;++i) sums[c][j][i]+=a*f[i];
+    fitPatchRows(w,h,coeff,[&](int first,int last,auto accumulate) {
+      const auto add=[&](int x,int y,int wt) {
+        int f[K],lo,hi;
+        const int c=taps(raw,w,h,x,y,f,lo,hi);
+        const int k=y*w+x,d=readSample(src,k)-readSample(raw.data(),k);
+        accumulate(c,f,d,wt);
+      };
+      for (int y=first;y<last;++y) for (int x=(13-y*w%13)%13;x<w;x+=13) {
+        const int k=y*w+x,s=readSample(src,k);
+        const int edge=max(x?abs(s-readSample(src,k-1)):0,y?abs(s-readSample(src,k-w)):0);
+        add(x,y,32+(edge>=48 ? weight : 0));
       }
-    };
-    for (int y=0;y<h;++y) for (int x=(13-y*w%13)%13;x<w;x+=13) {
-      const int k=y*w+x,s=readSample(src,k);
-      const int edge=max(x?abs(s-readSample(src,k-1)):0,y?abs(s-readSample(src,k-w)):0);
-      add(x,y,32+(edge>=48 ? weight : 0));
-    }
-    // Include both flanks of an opposed pair so the fitted correction
-    // also accounts for ringing outside the putative stroke.
-    if (fine) for (int y=1;y+4<h;++y) for (int x=1;x+4<w;++x) {
-      const int k=y*w+x;
-      for (int step:{1,w}) {
-        const int s=readSample(src,k),a=readSample(src,k+step)-s;
-        if (abs(a)<48) continue;
-        for (int length=1;length<=3;++length) {
-          const int b=readSample(src,k+(length+1)*step);
-          const int z=readSample(src,k+length*step)-b;
-          if ((z<0)!=(a<0) || abs(z)<48 || 2*abs(s-b)>min(abs(a),abs(z))) continue;
-          for (int j=0;j<=length+1;++j) {
-            const int pos=k+j*step;
-            add(pos%w,pos/w,(j>0 && j<=length)?8:4);
+      // Include both flanks of an opposed pair so the fitted correction
+      // also accounts for ringing outside the putative stroke.
+      if (fine) for (int y=max(first,1);y<min(last,h-4);++y) for (int x=1;x+4<w;++x) {
+        const int k=y*w+x;
+        const int s=readSample(src,k);
+        for (int step:{1,w}) {
+          const int a=readSample(src,k+step)-s;
+          if (abs(a)<48) continue;
+          for (int length=1;length<=3;++length) {
+            const int b=readSample(src,k+(length+1)*step);
+            const int z=readSample(src,k+length*step)-b;
+            if ((z<0)!=(a<0) || abs(z)<48 || 2*abs(s-b)>min(abs(a),abs(z))) continue;
+            for (int j=0;j<=length+1;++j) {
+              add(x+(step==1?j:0),y+(step==1?0:j),(j>0 && j<=length)?8:4);
+            }
+            break;
           }
-          break;
         }
       }
-    }
-    solvePatch(sums,coeff);
+    });
   }
   // Same luma, identical table lengths. All rate and luma terms cancel.
   // Keep the original table if either chroma plane or its edges regress.
   void chooseChroma(const V& raw,const V& src,V& out,int w,int h,const FilterTable& table) {
-    const V legacy=applyFilter(raw,w,h,table,1,1);
+    const V legacy=applyFilter(raw,w,h,table,8,1);
     const int cw=(w+1)/2,ch=(h+1)/2;
     for (int p=0;p<2;++p) {
       const int off=w*h+p*cw*ch;
-      I pixels=0,edges=0;
-      for (int y=0;y<ch;++y) for (int x=0;x<cw;++x) {
-        const int k=off+y*cw+x;
-        const int s=readSample(src.data(),k);
-        const int a=readSample(out.data(),k)-s,b=readSample(legacy.data(),k)-s;
-        pixels+=a*a-b*b;
-        const auto delta=[&](int j) {
-          const int t=readSample(src.data(),j);
-          if (abs(s-t)<24) return 0;
-          const int u=a+t-readSample(out.data(),j),v=b+t-readSample(legacy.data(),j);
-          return u*u-v*v;
-        };
-        if (x) edges+=delta(k-1);
-        if (y) edges+=delta(k-cw);
-      }
+      atomic<I> pixels{0},edges{0};
+      patchRows(ch,patchStripes(cw,ch,32),[&](int,int first,int last) {
+        I pixelDiff=0,edgeDiff=0;
+        for (int y=first;y<last;++y) for (int x=0;x<cw;++x) {
+          const int k=off+y*cw+x;
+          const int s=readSample(src.data(),k);
+          const int a=readSample(out.data(),k)-s,b=readSample(legacy.data(),k)-s;
+          pixelDiff+=a*a-b*b;
+          const auto delta=[&](int j) {
+            const int t=readSample(src.data(),j);
+            if (abs(s-t)<24) return 0;
+            const int u=a+t-readSample(out.data(),j),v=b+t-readSample(legacy.data(),j);
+            return u*u-v*v;
+          };
+          if (x) edgeDiff+=delta(k-1);
+          if (y) edgeDiff+=delta(k-cw);
+        }
+        pixels+=pixelDiff;
+        edges+=edgeDiff;
+      });
       if (pixels>0 || edges>0) {
         cross=false;
         copy(legacy.begin()+2*w*h,legacy.end(),out.begin()+2*w*h);
@@ -238,11 +287,11 @@ struct PatchFilter {
         cc[p].apply(raw.data()+off,luma.data(),out.data()+off,cw,ch,workers);
       }
     }
-    restoreRows(h,workers,[&](int first,int last) {
+    patchRows(h,patchStripes(w,h,workers),[&](int,int first,int last) {
       for (int y=first;y<last;++y) for (int x=0;x<w;++x) {
-        int f[K],lo,hi,sum=0;
+        int f[K],lo,hi;
         const auto& a=coeff[taps(raw,w,h,x,y,f,lo,hi)];
-        for (int j=0;j<K;++j) sum+=a[j]*f[j];
+        const int sum=dotDct10(a.data(),f,16)+dotDct10(a.data()+16,f+16,4);
         const int extra=min(8,(hi-lo)/10),k=y*w+x;
         const int v=clamp(readSample(raw.data(),k)+clamp(rnd(sum,128),lo-extra,hi+extra),0,1023);
         out[2*k]=uint8_t(v);

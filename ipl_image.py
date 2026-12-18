@@ -1,6 +1,8 @@
 """Encode images or a directory, or decode one IPL with external FFmpeg and InkPlane."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -9,11 +11,13 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Lock
 from time import perf_counter
 
 import numpy as np
 
 import fusion
+from inkplane import FineBatch
 from ffmpeg_path import find_ffmpeg
 from image_io import FFMPEG, read_image, write_image
 import ipl_frame
@@ -43,8 +47,8 @@ def options(argv):
                        help="find or verify external ffmpeg.exe and ffprobe.exe")
     p.add_argument("-progressive", action="store_true")
     p.add_argument("-preview", action="store_true")
-    p.add_argument("-thumbnail", type=Path, metavar="FILE.png", help="write a small PNG alongside the decoded image")
-    p.add_argument("-f", choices=["rawvideo"], help="native planar input or output")
+    p.add_argument("-thumbnail", type=Path, metavar="FILE", help="write a bounded .png or raw RGBA8 .rgba preview")
+    p.add_argument("-f", choices=["rawvideo", "rgba64le"], help="native planar I/O or RGBA16 decode, use - for stdout")
     p.add_argument("-s", "-video_size", help="raw frame size, e.g. 3840x2160")
     replace = p.add_mutually_exclusive_group()
     replace.add_argument("-y", action="store_true", help="overwrite an existing destination")
@@ -54,13 +58,14 @@ def options(argv):
         return opt
     if not opt.source or not opt.output or not (opt.source.is_file() or opt.source.is_dir()):
         p.error("expected -i INPUT and OUTPUT")
+    opt.pipe = bool(opt.f) and opt.output == Path("-")
     opt.source, opt.output = opt.source.resolve(), opt.output.resolve()
     opt.folder = opt.source.is_dir()
     if opt.source == opt.output or (opt.output.exists() and opt.output.samefile(opt.source)):
         p.error("input and output must differ")
     if opt.folder and (opt.f or opt.s or (opt.output.exists() and not opt.output.is_dir())):
         p.error("directory encoding requires image inputs and an output directory")
-    if not opt.folder and opt.output.exists() and not opt.y:
+    if not opt.folder and not opt.pipe and opt.output.exists() and not opt.y:
         p.error("output exists, use -y to replace")
     if not opt.folder and not opt.output.parent.is_dir():
         p.error("output directory does not exist")
@@ -69,8 +74,8 @@ def options(argv):
         p.error("-batch-state requires an existing directory and an encoding job")
     if opt.thumbnail:
         opt.thumbnail = opt.thumbnail.resolve()
-        if opt.encode or opt.f or opt.thumbnail.suffix.lower() != ".png":
-            p.error("-thumbnail requires image decoding and a PNG thumbnail path")
+        if opt.encode or opt.f == "rawvideo" or opt.thumbnail.suffix.lower() not in (".png", ".rgba"):
+            p.error("-thumbnail requires image decoding and a .png or .rgba thumbnail path")
         if opt.thumbnail in (opt.source, opt.output) or not opt.thumbnail.parent.is_dir():
             p.error("thumbnail must have a separate path in an existing directory")
         if opt.thumbnail.exists() and (not opt.y or opt.thumbnail.samefile(opt.source)):
@@ -82,11 +87,13 @@ def options(argv):
     if opt.preview:
         p.error("-preview is a decoder option")
     if opt.s or opt.f:
-        if not (opt.f and opt.s and opt.pix_fmt and re.fullmatch(r"[0-9]+x[0-9]+", opt.s)):
+        if not (opt.f == "rawvideo" and opt.s and opt.pix_fmt and re.fullmatch(r"[0-9]+x[0-9]+", opt.s)):
             p.error("raw input requires -f rawvideo -s WxH -pix_fmt FORMAT")
         opt.w, opt.h = map(int, opt.s.split("x"))
         if not 1 <= min(opt.w, opt.h) <= max(opt.w, opt.h) <= 262144:
             p.error("invalid raw frame dimensions")
+    if opt.mode == "traditional" and opt.preset == "p1":
+        opt.preset = "p1-fast"
     if opt.preset:
         family = next(m for m, names in PRESETS.items() if opt.preset in names)
         if opt.mode and opt.mode != family:
@@ -162,7 +169,7 @@ def legacy(session, opt, dest, work):
     if opt.preview:
         args.append("--preview")
     core(session, *args)
-    if opt.f:
+    if opt.f == "rawvideo":
         if md["rgb"]:
             raise ValueError("Legacy RGB stream has no native planar samples")
         raw.replace(dest)
@@ -188,7 +195,7 @@ def legacy(session, opt, dest, work):
 
 
 def thumbnail(rgba, target, w, h, alpha):
-    # Average one output row at a time. The GUI never has to open the huge PNG.
+    # Average one output row at a time to bound memory on large images.
     scale = min(1, 1680 / w, 1080 / h)
     tw, th = max(1, round(w*scale)), max(1, round(h*scale))
     pixels = np.memmap(rgba, "<u2", "r", shape=(h, w, 4))
@@ -200,9 +207,13 @@ def thumbnail(rgba, target, w, h, alpha):
         sums = np.add.reduceat(row, x[:-1], axis=0)
         count = (np.diff(x) * (bottom-top)).astype(np.uint64)[:, None]
         small[i] = (sums + count//2) // count
-    raw = rgba.with_name("thumbnail.rgba")
-    small.tofile(raw)
-    write_image(raw, target, tw, th, alpha)
+    if target.suffix == ".rgba":
+        (small >> 8).astype("u1").tofile(target)
+    else:
+        raw = rgba.with_name("thumbnail.rgba")
+        small.tofile(raw)
+        write_image(raw, target, tw, th, alpha)
+    return tw, th
 
 
 def jpeg_archive(opt, target):
@@ -236,10 +247,23 @@ def process(opt, session, work):
         elif opt.pix_fmt is not None:
             if opt.f:
                 w, h, src = opt.w, opt.h, opt.source
+            elif opt.mode in ("neural", "fusion"):
+                with ThreadPoolExecutor(1) as pool:
+                    ready = pool.submit(session.start, None)
+                    w, h = read_image(opt.source, rgba)
+                    ready.result()
+                src = rgba
             else:
                 w, h = read_image(opt.source, rgba)
                 src = rgba
-            info = ipl_frame.encode(src, target, w, h, opt, bool(opt.f), session)
+            while True:
+                try:
+                    info = ipl_frame.encode(src, target, w, h, opt, bool(opt.f), session)
+                    break
+                except fusion.TensorWorkerError:
+                    if session.requested:
+                        raise
+                    session.drop_failed()
             info.update(pix_fmt=opt.pix_fmt, depth=opt.depth, colorspace=opt.colorspace)
         info.update(mode=opt.mode, preset=opt.preset, crf=opt.crf)
     else:
@@ -247,22 +271,35 @@ def process(opt, session, work):
         with opt.source.open("rb") as stream:
             magic = stream.read(4)
         if magic == ipl_frame.MAGIC:
-            info = ipl_frame.decode(opt.source, dst, bool(opt.f), opt.preview, session)
+            info = ipl_frame.decode(opt.source, dst, opt.f == "rawvideo", opt.preview, session)
         else:
             info = legacy(session, opt, dst, work)
-        if not opt.f:
+        if opt.f != "rawvideo":
+            rgba = dst
             depth = info["depth"] if info.get("colorspace") == "rgb" else 16
             if depth == 8 and info["alpha"]:
                 a = np.memmap(rgba, "<u2", "r").reshape(-1, 4)[:, 3]
                 if any(np.any(a[i:i+1048576] % 257) for i in range(0, a.size, 1048576)):
                     depth = 16
                 del a
-            write_image(rgba, target, info["width"], info["height"], info["alpha"], depth)
+            if opt.f == "rgba64le":
+                info.update(format=opt.f, png_depth=8 if depth == 8 else 16, source_bytes=opt.source.stat().st_size)
+            else:
+                write_image(rgba, target, info["width"], info["height"], info["alpha"], depth)
             if opt.thumbnail:
-                thumb = work/"thumbnail.png"
-                thumbnail(rgba, thumb, info["width"], info["height"], info["alpha"])
+                thumb = work/("thumbnail" + opt.thumbnail.suffix.lower())
+                tw, th = thumbnail(rgba, thumb, info["width"], info["height"], info["alpha"])
+                info.update(thumbnail_width=tw, thumbnail_height=th)
                 with opt.thumbnail.open("wb" if opt.y else "xb") as out, thumb.open("rb") as src:
                     shutil.copyfileobj(src, out)
+    if session.backend:
+        session.devices.add(session.backend)
+    if session.devices:
+        info["device"] = ",".join(sorted(session.devices))
+    if opt.pipe:
+        with target.open("rb") as src:
+            shutil.copyfileobj(src, sys.stdout.buffer, 1 << 20)
+        return dict(**info, bytes=target.stat().st_size, pipe=True)
     with TemporaryDirectory(dir=opt.output.parent) as folder:
         if target.drive != opt.output.drive:
             target = Path(shutil.copyfile(target, Path(folder)/"result"))
@@ -270,15 +307,12 @@ def process(opt, session, work):
             target.replace(opt.output)
         else:
             target.rename(opt.output)
-    if session.backend:
-        session.devices.add(session.backend)
-    if session.devices:
-        info["device"] = ",".join(sorted(session.devices))
     return dict(**info, bytes=opt.output.stat().st_size)
 
 
 def run_one(opt):
     session = fusion.Session(None if opt.device == "auto" else opt.device, batch=opt.batch_state)
+    session.fine_batch = getattr(opt, "fine_batch", None)
     session.devices = set()
     try:
         if opt.devices:
@@ -288,7 +322,7 @@ def run_one(opt):
                 return dict(linalg=True, devices=list(fusion.WORKERS))
             except RuntimeError as error:
                 return dict(linalg=False, reason=str(error), devices=list(fusion.WORKERS))
-        parent = opt.output.parent if native_path(opt.output.parent) else None
+        parent = opt.output.parent if not opt.pipe and native_path(opt.output.parent) else None
         with TemporaryDirectory(prefix="ipl-image-", dir=parent) as temp:
             return process(opt, session, Path(temp))
     finally:
@@ -314,15 +348,16 @@ def folder_jobs(source, output):
             yield file, output / base.relative_to(source) / dest
 
 
-def run_folder(opt):
+def encode_files(opt, files, batch):
     done = skipped = failed = size = 0
     devices = set()
-    for src, dst in folder_jobs(opt.source, opt.output):
+    for src, dst in files:
         if dst.is_file() and not opt.y:
             skipped += 1
             continue
         job = argparse.Namespace(**vars(opt))
         job.source, job.output = src, dst
+        job.fine_batch = batch
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
             info = run_one(job)
@@ -333,6 +368,40 @@ def run_folder(opt):
         size += info["bytes"]
         devices.update(info["device"].split(","))
         done += 1
+    return done, skipped, failed, size, devices
+
+
+def run_folder(opt):
+    files = folder_jobs(opt.source, opt.output)
+    # Only tiled 420p10 benefits from overlapping independent images. Keep
+    # a bounded number of live rasters and one native pipe per worker.
+    workers = 1
+    if (opt.preset in ("p1-fast", "p2") and opt.pix_fmt == "yuv420" and opt.depth == 10
+            and opt.device in ("auto", "d3d12-linalg", "d3d12")):
+        workers = min(3 if opt.preset == "p2" else 2, max(1, (os.cpu_count() or 1) // 10))
+    if workers == 1:
+        with closing(FineBatch()) as batch:
+            done, skipped, failed, size, devices = encode_files(opt, files, batch)
+    else:
+        lock = Lock()
+
+        def take_files():
+            while True:
+                with lock:
+                    pair = next(files, None)
+                if pair is None:
+                    return
+                yield pair
+
+        def worker():
+            with closing(FineBatch()) as batch:
+                return encode_files(opt, take_files(), batch)
+
+        with ThreadPoolExecutor(workers) as pool:
+            tasks = [pool.submit(worker) for _ in range(workers)]
+            totals = list(zip(*(task.result() for task in tasks)))
+        done, skipped, failed, size = map(sum, totals[:4])
+        devices = set().union(*totals[4])
     if not (done + skipped + failed):
         raise ValueError("No supported images in the input directory")
     return dict(encoded=done, skipped=skipped, failed=failed, bytes=size, device=",".join(sorted(devices)))
@@ -357,7 +426,7 @@ if __name__ == "__main__":
     sys.stderr.reconfigure(encoding="utf-8")
     try:
         result = main()
-        print(json.dumps(result))
+        print(json.dumps(result), file=sys.stderr if result.get("pipe") else sys.stdout)
         if result.get("failed"):
             raise SystemExit(1)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:

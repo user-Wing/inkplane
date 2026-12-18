@@ -1,4 +1,6 @@
 """Native component grids. SDR sRGB / D65, full range, centred chroma."""
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 
 GRIDS = {"yuv400": None, "yuv420": (2, 2), "yuv422": (2, 1), "yuv444": (1, 1)}
@@ -54,14 +56,41 @@ def _up(a, axis, size):
     return rows[:size].swapaxes(axis, 0)
 
 
+def _linear_table():
+    c = np.arange(65536, dtype=np.float32) / 65535
+    return np.where(c <= .04045, c / 12.92, ((c + .055) / 1.055) ** 2.4)
+
+
+_LINEAR = _linear_table()
+
+
+def parallel_rgb(rgb, fmt, bits, space):
+    h, w = rgb.shape[:2]
+    if h*w < 512*1024:
+        return from_rgb(rgb, fmt, bits, space)
+    # Even stripe boundaries keep every chroma pair on the same worker.
+    rows = max(16, (65536//w) & ~1)
+    out = [np.empty(shape, dtype(bits)) for shape in shapes(w, h, fmt)]
+
+    def convert(y):
+        planes = from_rgb(rgb[y:y+rows], fmt, bits, space)
+        for i, plane in enumerate(planes):
+            top = y//2 if i and fmt == "yuv420" else y
+            out[i][top:top+len(plane)] = plane
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        list(pool.map(convert, range(0, h, rows)))
+    return out
+
+
 def from_rgb(rgb, fmt, bits, space):
-    c = rgb.astype(np.float32) / 65535
     if space == "ipt":
-        c = np.where(c <= .04045, c / 12.92, ((c + .055) / 1.055) ** 2.4)
+        c = _LINEAR[rgb]
         lms = c @ LMS.T
         ipt = (lms ** .43) @ IPT.T
         y, u, v = ipt[..., 0], ipt[..., 1] / 2, ipt[..., 2] / 2
     else:
+        c = rgb.astype(np.float32) / 65535
         r, g, b = c[..., 0], c[..., 1], c[..., 2]
         y = .2126*r + .7152*g + .0722*b
         u, v = (b-y)/1.8556, (r-y)/1.5748

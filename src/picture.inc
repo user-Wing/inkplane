@@ -66,8 +66,13 @@
   }
 
   bool forceFastQuad(int x, int y, int n) const {
-    if (!fastPartition || n < 16 || preset==2) return false;
+    if (!fastPartition || n < 16 || (preset==2 && speedBudget<4)) return false;
     const auto s = activity.block(x,y,n,n);
+    if (speedBudget>=4) {
+      if (n==32) return s.high-s.low > (speedBudget==5 ? 4 : 6)*q;
+      return speedBudget==5 && s.high-s.low>4*q && s.noise>q/3 &&
+             (!fineFrame || !stepExtent(x,y,n,n) || !fineFrame->lineAt(finePlane,gpuX+x,gpuY+y,n,n).levels);
+    }
     return s.high-s.low > 4*q && (n==32 || !fineFrame || !stepExtent(x,y,n,n) ||
         !fineFrame->lineAt(finePlane,gpuX+x,gpuY+y,n,n).levels);
   }

@@ -292,7 +292,7 @@ export component InkPlane inherits Window {
                                 Caption { text: "预设"; }
                                 ComboBox {
                                     enabled: !root.busy && self.model.length > 1;
-                                    model: root.mode == 0 ? ["P1"] : root.mode == 1 ? ["P1-GS", "P2"]
+                                    model: root.mode == 0 ? ["P1"] : root.mode == 1 ? ["P1", "P2", "P1-GS", "P2-TC"]
                                         : root.mode == 2 ? ["N17"] : ["L1", "L2", "L3", "MMAX"];
                                     current-index <=> root.preset;
                                 }
@@ -499,7 +499,7 @@ export component InkPlane inherits Window {
                         }
                         Text {
                             color: #234970; font-size: 14px;
-                            text: root.ffmpeg != "" ? root.ffmpeg : "InkPlane 使用外部 FFmpeg 读取图片和导出 PNG，不内置 FFmpeg。";
+                            text: root.ffmpeg != "" ? root.ffmpeg : "读取源图和部分融合码流需要外部 FFmpeg。预览和另存 PNG 直接使用解码像素。";
                             wrap: char-wrap; overflow: elide;
                             vertical-stretch: 1; vertical-alignment: center;
                         }
@@ -513,7 +513,7 @@ export component InkPlane inherits Window {
             background: #ffffff;
             private property <bool> pending: root.settings ? root.checking : root.busy;
             private property <bool> warn: root.settings ? root.ffmpeg-error
-                : root.failed || (!root.checking && root.ffmpeg == "" && root.status == "");
+                : root.failed || (!root.decoding && !root.checking && root.ffmpeg == "" && root.status == "");
             Rectangle { y: 0px; height: 1px; background: #e1e8f0; }
             HorizontalLayout {
                 padding-left: 24px;
@@ -534,8 +534,8 @@ export component InkPlane inherits Window {
                     horizontal-stretch: 1;
                     vertical-alignment: center;
                     text: root.settings ? root.ffmpeg-note : root.status != "" ? root.status
-                        : root.checking ? "正在检测外部 FFmpeg…" : root.ffmpeg == "" ? "未找到可用的 FFmpeg 和 FFprobe，请前往设置"
-                        : root.decoding ? "等待打开 IPL 文件" : root.availability;
+                        : root.decoding ? "等待打开 IPL 文件" : root.checking ? "正在检测外部 FFmpeg…" : root.ffmpeg == "" ? "未找到可用的 FFmpeg 和 FFprobe，请前往设置"
+                        : root.availability;
                     color: footer.warn ? #b23c37 : #425d77;
                     wrap: word-wrap;
                     overflow: elide;

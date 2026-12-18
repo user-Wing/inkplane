@@ -13,6 +13,10 @@ void validate(const V& color, int w, int h) {
   lossless::checkFrame(w, h, 16, 0);
   if (lossless::blockMagic(color) || is(color, "ILL1")) {
     ck(color.size() >= 12 && getLE(color, 4, 2) == unsigned(w) && getLE(color, 6, 2) == unsigned(h));
+#ifndef IPL_ILB_ONLY
+  } else if (isCompactHeader(color)) {
+    validate(compactPacket(color, false), w, h);
+#endif
   } else if (neural(color)) {
     size_t pos = 0, bytes = color.size();
     if (is(color, "IPN1") || is(color, "IPJ1") || is(color, "IPJ2")) {
@@ -31,7 +35,8 @@ void validate(const V& color, int w, int h) {
     } else ck(w == 3840 && h == 2160);
     ck(bytes >= 428 && bytes <= (128u << 20) &&
        (!memcmp(color.data() + pos, "N17L", 4) || !memcmp(color.data() + pos, "N17B", 4) ||
-        !memcmp(color.data() + pos, "N17F", 4)));
+        !memcmp(color.data() + pos, "N17F", 4) ||
+        (pos && (!memcmp(color.data() + pos, "N17R", 4) || !memcmp(color.data() + pos, "N17C", 4)))));
     const uint32_t z = getLE(color, pos + 4, 4), step = z >> 22;
     ck(!step || (step >= 25 && step <= 800));
     ck(bytes == 428ull + (z & ((1u << 22) - 1)) + getLE(color, pos + 8, 4));
@@ -46,7 +51,7 @@ void validate(const V& color, int w, int h) {
       // ICR3/4 use 16 classes of 20 signed luma taps. Chroma stays 128 bytes.
       pos = 12 + (patch ? 16 * 20 : 4 * 8 * 2) + 2 * 4 * 8 * 2;
       ck(color.size() >= pos && getLE(color, 4, 4) == color.size() - 12);
-      if (at("IXR1")) pos += 8;
+      if (at("IXR1") || at("IXR7") || at("IXR8")) pos += 8;
       if (at("IRU1")) pos += 8ull + getLE(color, pos + 4, 4);
       if (at("ISF", 3)) pos += 8ull + getLE(color, pos + 4, 4);
       if (at("IPG1")) pos += 8ull + getLE(color, pos + 4, 4);

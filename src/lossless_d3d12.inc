@@ -28,8 +28,8 @@ static DeviceSession& losslessDevice12() {
   return gpu12;
 }
 
-void warmLosslessD3d12() {
-  std::lock_guard<std::mutex> guard(queueLock);
+static void ensureLosslessQueue12() {
+  if (gpu12.queue) return;
   // A missing delay-loaded DLL would raise a loader exception before the
   // normal HRESULT fallback. Keep a reference until the first device exists.
   HMODULE runtime = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -38,12 +38,17 @@ void warmLosslessD3d12() {
   prepareQueue12(losslessDevice12());
 }
 
-void losslessGpu(const uint8_t* src, int width, int height, int bits, int nx, int ny, const SolveLossless& solveDense,
+void warmLosslessD3d12() {
+  std::lock_guard<std::mutex> guard(queueLock);
+  ensureLosslessQueue12();
+}
+
+void losslessGpu(const uint8_t* src, int width, int height, int bits, int nx, int ny, const SolveLossless& solve,
                    std::vector<uint32_t>& outSymbols) {
   std::lock_guard<std::mutex> guard(queueLock);
   using namespace ilb;
-  auto& s = losslessDevice12();
-  prepareQueue12(s);
+  ensureLosslessQueue12();
+  auto& s = gpu12;
 
   auto& cache = s.lossless;
   auto pipeline = [&](ComPtr<ID3D12PipelineState>& p, auto& code) {
@@ -163,22 +168,7 @@ void losslessGpu(const uint8_t* src, int width, int height, int bits, int nx, in
   void* read = nullptr;
   check(staging->Map(0, nullptr, &read), "map lossless staging");
 
-  // Keep the common solver's original pitches. Only its upper triangle is read.
-  auto solve = [&](const float* gram, int* coef) {
-    if (!cache.matrix) return solveDense(gram, coef);
-    auto& dense = cache.dense;
-    dense.resize(matrix);
-    for (UINT b = 0; b < 4; ++b) {
-      const UINT d = pitch[b], base = b * (matrix / 4);
-      const float* packed = gram + base;
-      for (UINT r = 0; r < classes * d; ++r) {
-        const UINT first = (r % d) & ~3u;
-        memcpy(dense.data() + base + r * d + first, packed, (d - first) * sizeof(float));
-        packed += d - first;
-      }
-    }
-    solveDense(dense.data(), coef);
-  };
+  const bool packedGram = cache.matrix;
 #include "lossless_dispatch.inc"
   upload->Unmap(0, nullptr);
   staging->Unmap(0, &empty);

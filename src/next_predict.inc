@@ -76,7 +76,24 @@
     // Split the shortlist into far/near-far and different-axis blend, plus an
     // AC-only score so a one-coefficient mean fix won't eliminate a direction.
     const int stride=max(r.w,r.h)>=16 ? 4 : 2;
-    for (int id=0;id<extraDirs;++id) {
+    // Use the two best source-only SATD angles and their neighbours. A
+    // reconstructed predictor still competes on the actual coded bits.
+    unsigned angles=0;
+    if (activity.ranked) {
+      const int rows=min(activity.rows,(r.y+r.h+7)/8),cols=min(activity.cols,(r.x+r.w+7)/8);
+      for (int j=r.y/8;j<rows;++j) for (int i=r.x/8;i<cols;++i) {
+        const unsigned d=activity.cells[j*activity.stride+i].detail;
+        for (int shift:{10,26}) {
+          const unsigned k=(d>>shift)&31;
+          if (!k) continue;
+          const int axis=(k-1)/8, index=(k-1)%8+2;
+          angles|=7u<<(axis*11+index-1);
+        }
+      }
+    }
+    // One RD slot uses the near-edge blend group first.
+    for (int id=0;id<(speedBudget>=4 ? 22 : extraDirs);++id) {
+      if (angles && !(angles & (1u<<(id%22)))) continue;
       const auto a=extraDirOf(id);
       if (!extraMrlGroupOK(id) || !extraDirAllowed(r,a)) continue;
       I sum=0,sse=0,n=0;
@@ -269,6 +286,13 @@
     if (!enc) {
       if (select(false)) { emit(tool(0),0,{},nullptr,{}); return true; }
       return false;
+    }
+    if (speedBudget>=4 && activity.cells) {
+      const auto s=activity.block(x,y,bw,bh);
+      if (s.high-s.low<=q/2 || (speedBudget==5 && (s.line<s.noise || bw<16))) {
+        select(false);
+        return false;
+      }
     }
     auto& entry=extraTrials.entry;
     auto& winner=extraTrials.winner;

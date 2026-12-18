@@ -15,7 +15,7 @@
 #include "up.h"
 
 template<class Op> static bool matrixPass(const Op& p) {
-    return p.kernel==0 && p.args[4]==0 && p.args[2]%16==0 &&
+    return p.kernel==0 && !p.args[13] && p.args[4]==0 && p.args[2]%16==0 &&
            p.args[3]%64==0 && p.args[7]%64==0;
 }
 // Depthwise -> expand -> contract. Keep full-frame intermediates in BF16.

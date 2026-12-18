@@ -19,4 +19,5 @@ python tools\check_progressive.py || exit /b 1
 python inkplane.py enc --help >nul || exit /b 1
 call build-image.cmd || exit /b 1
 call gui\build.cmd || exit /b 1
+python tools\stage_dist.py || exit /b 1
 exit /b 0

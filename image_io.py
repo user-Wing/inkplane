@@ -7,6 +7,8 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
+import numpy as np
+
 from ffmpeg_path import FFmpeg
 from fusion import BUILD
 from large_png import write_png
@@ -80,9 +82,7 @@ def read_image(source: Path, out: Path, *, with_depth=False):
             # Direct swscale promotion can change both 8-bit colors and alpha.
             with raw.open("rb") as src, out.open("wb") as dst:
                 while chunk := src.read(1 << 20):
-                    row = bytearray(2 * len(chunk))
-                    row[::2] = row[1::2] = chunk
-                    dst.write(row)
+                    dst.write(np.multiply(np.frombuffer(chunk, "u1"), 257, dtype="<u2"))
         if out.stat().st_size != w * h * 8:
             raise ValueError("Decoded image does not match its declared dimensions")
         if source.suffix.lower() == ".avif" and len(streams) > 1 and streams[1]["pix_fmt"].startswith("gray"):

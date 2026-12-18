@@ -149,10 +149,28 @@ void depthwise(uint3 t : SV_DispatchThreadID) {
     output.Store((c*pixels+p)*4,asuint(bf16(acc)));
 }
 
+// Dynamic dispatches crop the exported periodic maps at the top left.
+// split and cout carry their original row stride and height for these passes.
+uint mask_address(uint channel,uint p) {
+    if (!split) return channel*width*height+p;
+    return (channel*cout+p/width)*split+p%width;
+}
+
 float mapped(IPL_INPUT source, uint map, uint channel, uint srcPixels) {
     if (map == 0xffffffff) return 0;
     uint within = channel % 320;
     uint srcChannel = (channel / 320) * 320 + map / srcPixels * 40 + within % 40;
+    if (split) {
+        uint oldStride = srcPixels==34560 ? 240 : srcPixels==8640 ? 120 : 60;
+        uint stride = width*oldStride/split;
+        uint rows = height*oldStride/split;
+        uint pos = map%srcPixels, x = pos%oldStride;
+        // The second half of rest2's channel groups consumes a sparse row
+        // followed by a dense row. The latter straddles two output rows.
+        if (split==120 && srcPixels==34560 && (flags&1) && within>=160 && x>=120 &&
+            ((pos/oldStride)&2)) x-=120-width;
+        return asfloat(source.Load(4*((srcChannel*rows+pos/oldStride)*stride+x)));
+    }
     return asfloat(source.Load(4 * (srcChannel * srcPixels + map % srcPixels)));
 }
 
@@ -160,10 +178,13 @@ float mapped(IPL_INPUT source, uint map, uint channel, uint srcPixels) {
 void permute(uint3 t : SV_DispatchThreadID) {
     uint pixels = width * height, p = t.x, c = t.y;
     if (p >= pixels) return;
-    uint addr = (c%320)/40*pixels+p;
+    uint addr = mask_address((c%320)/40,p);
     float v = mapped(input,constants.Load(base+addr*4),c,p0);
     if (flags & 1) {
-        precise float vAdd = v + mapped(aux,constants.Load(p2+addr*4),c,p1);
+        uint second=addr;
+        if (split==120 && c%320>=160 && ((p/width)&1)==0 && p%width>=width/2)
+            second+=(120-width)/2;
+        precise float vAdd = v + mapped(aux,constants.Load(p2+second*4),c,p1);
         v = vAdd;
     }
     output.Store((c*pixels+p)*4,asuint(v));
@@ -173,7 +194,7 @@ void permute(uint3 t : SV_DispatchThreadID) {
 void entropy_state(uint3 t : SV_DispatchThreadID) {
     uint pixels = width*height, p = t.x, c = t.y;
     if (p >= pixels) return;
-    uint slot = constants.Load(base + 4 * ((c/40)*pixels+p));
+    uint slot = constants.Load(base + 4 * mask_address(c/40,p));
     uint src = (slot * cin + c)*pixels+p;
     float scale = asfloat(input.Load(src*4)) * (p2 ? asfloat(p2) : 1.0);
     uint lo = 0, hi = 59;
@@ -192,7 +213,7 @@ void restore_y(uint3 t : SV_DispatchThreadID) {
     uint pixels = width*height, p = t.x, c = t.y;
     if (p >= pixels) return;
     uint folded = 320/p0, plane = c%folded;
-    uint selected = constants.Load(base+4*((plane/40)*pixels+p));
+    uint selected = constants.Load(base+4*mask_address(plane/40,p));
     uint addr = c*pixels+p;
     precise float residual = float(asint(aux.Load(4*(plane*pixels+p)))) * (p3 ? asfloat(p3) : 1.0);
     precise float value = residual + asfloat(input.Load(4*(320*pixels+addr)));
@@ -274,5 +295,17 @@ uint present16(uint i) {
 [numthreads(128,1,1)]
 void present_rgb16(uint3 t : SV_DispatchThreadID) {
     uint i=t.x+offset;
+    if (p1 && i<count) {
+        uint pair=0;
+        [unroll] for(uint j=0;j<2;++j) {
+            uint sampleIndex=min(2*i+j,p1*p2*p3-1), p=sampleIndex/p3;
+            uint at=((p/p1+(height-p2)/2)*width+p%p1+(width-p1)/2)*3;
+            uint value=p3==3 ? present16(at+sampleIndex%3)
+                             : (present16(at)+present16(at+1)+present16(at+2)+1)/3;
+            pair |= value<<(16*j);
+        }
+        output.Store(i*4,pair);
+        return;
+    }
     if (i<count) output.Store(i*4,present16(2*i)|(present16(2*i+1)<<16));
 }

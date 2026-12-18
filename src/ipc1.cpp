@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -62,14 +63,17 @@ static void ckImpl(bool ok, int line) {
 }
 #define ck(x) ckImpl((x), __LINE__)
 static V loadFile(const char* p) {
-  ifstream f(p, ios::binary);
-  ck(f.good());
-  return V(istreambuf_iterator<char>(f), {});
+  unique_ptr<FILE,decltype(&fclose)> f(fopen(p,"rb"),fclose);
+  ck(f && fseek(f.get(),0,SEEK_END)==0);
+  const long n=ftell(f.get());
+  ck(n>=0 && fseek(f.get(),0,SEEK_SET)==0);
+  V data(static_cast<size_t>(n));
+  ck(fread(data.data(),1,data.size(),f.get())==data.size());
+  return data;
 }
 static void saveFile(const char* p, const V& v) {
-  ofstream f(p, ios::binary);
-  f.write((const char*)v.data(), (streamsize)v.size());
-  ck(f.good());
+  unique_ptr<FILE,decltype(&fclose)> f(fopen(p,"wb"),fclose);
+  ck(f && fwrite(v.data(),1,v.size(),f.get())==v.size() && fflush(f.get())==0);
 }
 static void putLE(V& v, uint32_t a, int n) { while (n--) { v.push_back(uint8_t(a & 255)); a >>= 8; } }
 static uint32_t getLE(const V& v, size_t o, int n) {
@@ -146,6 +150,7 @@ struct AC {
   // A syntax-only recoder can mirror decoded binary values into another
   // arithmetic stream. Ordinary codec operation has no mirror.
   AC* mirror = nullptr;
+  AC* nextMirror = nullptr;  // Additional writers share only the decoded syntax.
   // Ideal binary symbol lengths in bits; excludes arithmetic termination/padding.
   array<double, NBUCKET> cost{};
   int bucket = B_OTHER;
@@ -161,11 +166,32 @@ struct AC {
     ++pos;
   }
   void emit(int v) { put(v); while (pending) { put(1 - v); --pending; } }
+  // The ranked tiled models emit the same coefficient events. Compute
+  // the most detailed context once and tap earlier priors for modes 29-33.
+  AC *rankedFirst=nullptr,*rankedEnd=nullptr;
+  int prior29=0,prior30=0,prior32=0,prior33=0;
   inline int bitCore(int c, int x, int chance=0) {
+    if (rankedFirst) {
+      for (AC* dst=rankedFirst;dst!=rankedEnd;dst=dst->nextMirror) {
+        dst->bucket=bucket;
+        const int pr=dst->sparse?prior33:dst->motif?prior32:dst->signTV?prior30:prior29;
+        dst->bitOne(c,x,pr?pr:chance);
+      }
+      prior29=prior30=prior32=prior33=0;
+    }
+    return bitOne(c,x,chance);
+  }
+  inline int bitOne(int c,int x,int chance) {
     const size_t ntBefore = pos;
     uint32_t pr = chance ? unsigned(chance) : unsigned(shared(c));
+    PriceTrial trial{};
+    if (continuation) pr=priceBefore(trial,c,pr,chance!=0);
+    Correction correction;
+    if (gradient && continuation) pr=correctBefore(correction,pr);
     uint32_t mid = lo + uint32_t(((uint64_t(hi) - lo + 1) * pr) >> 12) - 1;
     if (!enc) x = val > mid;
+    if (gradient && continuation) correctAfter(correction,x);
+    if (continuation) priceAfter(trial,c,x);
     if (measureCost) {
       // p[c] is the probability of a 0 bit: it sizes the [lo,mid] interval.
       unsigned px = x ? 4096 - pr : pr;
@@ -194,9 +220,9 @@ struct AC {
   }
   inline int bit(int c, int x = 0, int mirrorCtx = -1) {
     x = bitCore(c, x);
-    if (mirror) {
-      mirror->bucket = bucket;
-      mirror->bitCore(mirrorCtx < 0 ? c : mirrorCtx, x);
+    for (AC* dst=mirror;dst;dst=dst->nextMirror) {
+      dst->bucket = bucket;
+      dst->bitCore(mirrorCtx < 0 ? c : mirrorCtx, x);
     }
     return x;
   }
@@ -1121,6 +1147,9 @@ struct Pic {
     if (adaptive && adaptive->stepSyntax!=3) adaptive=nullptr;
     int run=0,state=0,nonzero=0;
     int rowEnergy[32]{},colEnergy[32]{};
+    uint8_t magnitudes[1024];
+    int mass=0;
+    if (adaptive && adaptive->gradient) fill_n(magnitudes,bw*bh,uint8_t(0));
     const int blockBand=(last<max(bw,bh)/2?0:last<max(bw,bh)?1:last<bw*bh/4?2:3);
     const bool model=modeledResidual();
     const int step = (flags & F_NEAR_COEFF) ? 1 : 2;
@@ -1161,6 +1190,35 @@ struct Pic {
           // frequency axis and the distance from the diagonal scan tail.
           const int er=min(7,rowEnergy[v]),ec=min(7,colEnergy[u]);
           const int lo=min(er,ec),hi=max(er,ec);
+          if (adaptive->continuation) {
+            // A point has broad support. A line continues along a narrow
+            // spectral ridge. Every tested neighbour precedes k in reverse.
+            const int a1=u*32/bw,b1=v*32/bh;
+            const int hi1=max(a1,b1),lo1=min(a1,b1);
+            const int sector=lo1==0 ? 0 : lo1*4<=hi1 ? 1 : lo1*2<=hi1 ? 2 : 3;
+            const int leg=hi1==0 ? 0 : 1+hi1/4;
+            adaptive->posCtx=sector+4*(leg+9*int(max(bw,bh)>=16));
+            const auto occupied=[&](int i,int j) {
+              return i>=0 && j>=0 && i<bw && j<bh && levels[j*bw+i]!=0;
+            };
+            const int cone=occupied(u+1,v+1)+occupied(u-1,v+2)+occupied(u+2,v-1);
+            const int same=occupied(u+1,v-1)+occupied(u-1,v+1);
+            const int local=occupied(u+1,v)+occupied(u,v+1);
+            adaptive->ridgeCtx=local+3*(same+2*(cone+4*min(2,run)));
+            if (adaptive->gradient) {
+              // Unvisited slots are zero even when recoding an existing
+              // stream whose entire coefficient array is already known.
+              const auto level=[&](int i,int j) {
+                return i>=0 && j>=0 && i<bw && j<bh ? int(magnitudes[j*bw+i]) : 0;
+              };
+              adaptive->adjacent=level(u+1,v)+level(u,v+1);
+              adaptive->localMass=adaptive->adjacent+level(u+1,v+1)+level(u+1,v-1)+level(u-1,v+1)+
+                  level(u+2,v)+level(u,v+2)+level(u-1,v+2)+level(u+2,v-1);
+              adaptive->outerMass=level(u+2,v+1)+level(u+1,v+2);
+              adaptive->meanLevel=mass/(nonzero+1);
+              adaptive->guideMass=adaptive->guided ? adaptive->guide[idx] : 0;
+            }
+          }
           if (adaptive->ranked) {
             const int major=u>v ? ec : er,minor=u>v ? er : ec;
             const int distance=min(3,run);
@@ -1233,6 +1291,10 @@ struct Pic {
       levels[idx] = uint8_t(min(model ? 5 : 3, m));
       if (adaptive && adaptive->projected) {
         rowEnergy[v]+=min(7,m); colEnergy[u]+=min(7,m);
+        if (adaptive->gradient) {
+          magnitudes[idx]=uint8_t(min(64,m));
+          mass+=min(2047,m);
+        }
       }
     }
     if (prev) copy_n(levels,bw*bh,prev);
@@ -1289,19 +1351,29 @@ struct Pic {
     // Cascade variants have independent EOB and sign traversals. Decode
     // the source levels first, then replay them without touching prediction
     // or the reconstruction. Both passes see the same top and left history.
-    if (io.stepSyntax==3 && io.mirror && io.mirror->motif) {
+    if (io.mirror && (io.mirror->nextMirror || (io.stepSyntax==3 && io.mirror->motif))) {
       ck(!enc && !dq);
       AC* dest=io.mirror;
       io.mirror=nullptr;
       const int any=codeCoeffs(bw,bh,g,co,qs,zz,dq,x,y,w,h,pred,large);
-      int levels[1024];
+      int levels[1024],copy[1024];
       for (int k=0;k<bw*bh;++k) {
         ck(qs[k]>0 && co[k]%qs[k]==0);
         levels[k]=co[k]/qs[k];
       }
-      swap(io,*dest); enc=true;
-      ck(any==codeCoeffs(bw,bh,g,levels,qs,zz,dq,x,y,w,h,pred,large));
-      swap(io,*dest); enc=false;
+      AC* last=dest;
+      while (last->nextMirror) last=last->nextMirror;
+      const bool tiledBatch=last!=dest && !last->jointTemplate;
+      if (tiledBatch) {last->rankedFirst=dest;last->rankedEnd=last;}
+      for (AC* dst=tiledBatch?last:dest;dst;dst=dst->nextMirror) {
+        // codeCoeffs overwrites quantized levels with dequantized values.
+        const bool more=dst->nextMirror!=nullptr;
+        if (more) copy_n(levels,bw*bh,copy);
+        swap(io,*dst); enc=true;
+        ck(any==codeCoeffs(bw,bh,g,more?copy:levels,qs,zz,dq,x,y,w,h,pred,large));
+        swap(io,*dst); enc=false;
+      }
+      if (tiledBatch) last->rankedFirst=last->rankedEnd=nullptr;
       io.mirror=dest;
       return any;
     }
@@ -1746,7 +1818,12 @@ struct Pic {
       if (err >= best) continue;
       for (int j = 1; j <= bh; ++j)
         err += abs(inner.left[j] - templatePixel(outer, templateDirs[k], bw + 1, bh + 1, 0, j));
-      if (err < best) { best = err; chosen = k; }
+      if (err < best) {
+        best = err; chosen = k;
+        // A disabled template trial still needs the selector's presence bit.
+        if (enc && !proposeTemplate && (flags & F_TEMPLATE_SELECT) &&
+            8 * best < 7 * dcErr && 2 * (dcErr - best) >= minGain2) break;
+      }
     }
     return 8 * best < 7 * dcErr && 2 * (dcErr - best) >= minGain2 ? chosen : -1;
   }
@@ -2487,7 +2564,7 @@ struct Pic {
     codeSplit(n, SPLIT_NONE);
     leaf(x, y, n);
     double best = rdObjective(blockSse(x, y, n), io.rdBits() - prior);
-    if (!relaxPartition && fastPartition && best <= double(n*n)*q*q/32) return;
+    if (!relaxPartition && fastPartition && best <= double(n*n)*q*q/(speedBudget==5 ? 14 : 32)) return;
     winner.snapshot(x, y, n, true, entry.state.pos / 8);
     entry.restore(x, y, n);
     codeSplit(n, SPLIT_QUAD);
@@ -2688,17 +2765,20 @@ struct Pic {
 #include "region_lambda.inc"
 #include "long64.inc"
 #include "macro_residual.inc"
+#include "surface.inc"
   void run() {
     const bool deltaQ=lumaExperiment && (experiment & X_AQ);
     const int baseQ=q,defaultLambda=rdLambdaQ8;
     if (deltaQ) aqMap.assign(size_t(W/64)*(H/64),0);
     buildModeList();
+    if (surfaceMode) startSurface();
     int nstripe = (W + 63) / 64;
     line.assign(nstripe, Fit{});
     if (flags & 16)
       for (int x = 0; x < W; x += 64) lineHeader(x);
     for (int y = 0; y < H; y += 64)
       for (int x = 0; x < W; x += 64) {
+        if (surfaceMode && emitSurface(x,y)) continue;
         if (regional) rdLambdaQ8=regionLambda(x,y,defaultLambda);
         if (deltaQ) setAq(x,y,baseQ);
         if (macroEnabled(x,y)) macroTrial(x,y);

@@ -11,7 +11,7 @@ from crf import quantizer
 from ipl_color import dtype, ipt420, read_planes, shapes, write_planes
 from ipl_info import inspect
 
-PRESETS = {"traditional": ("p1-gs", "p2"), "neural": ("n17",),
+PRESETS = {"traditional": ("p1-fast", "p2", "p1-gs", "p2-tc"), "neural": ("n17",),
            "fusion": ("p1",), "lossless": ("l1", "l2", "l3", "mmax")}
 
 
@@ -20,7 +20,7 @@ def core(session, *args):
         args = (*args, "--device", session.requested)
     if args[0] == "enc" and session.batch:
         args = (*args, "--batch-state", session.batch)
-    return inkplane.main(list(map(str, args)))
+    return inkplane.main(list(map(str, args)), fine_batch=getattr(session, "fine_batch", None))
 
 
 def check_size(packet, w, h, kind, allow_even=False):
@@ -37,6 +37,7 @@ def ipc(session, work, preset, dims, bits, plane=None, q=None, packet=None):
     src, dst = work/"plane.raw", work/"plane.ipc"
     exe = fusion.BUILD / "ipl-plane.exe"
     if plane is not None:
+        preset = {"p1-fast": "p1-gs", "p2-tc": "p2"}.get(preset, preset)
         plane.tofile(src)
         choice = session.requested or ("auto" if "d3d12-linalg" in session.choices() else "auto-vulkan")
         result = subprocess.check_output([exe, "enc", str(w), str(h), str(bits), str(q), preset,
@@ -53,48 +54,102 @@ def ipc(session, work, preset, dims, bits, plane=None, q=None, packet=None):
     return np.fromfile(src, dtype(bits)).reshape(h, w)
 
 
-def neural_groups(layout):
-    # Pack equal-height chroma planes side by side if they fit the model canvas.
-    if len(layout) > 1 and layout[1][1]*2 <= fusion.W:
-        return [(0,), (1, 2)]
-    return [(i,) for i in range(len(layout))]
+def neural_groups(layout, dynamic):
+    # Each record describes a canvas and the origin of each component on it.
+    h, w = layout[0]
+    groups = [(h, w, [(0, 0, 0)])]
+    if len(layout) == 1:
+        return groups
+    ch, cw = layout[1]
+    if 2*cw <= fusion.W:
+        groups.append((ch, 2*cw, [(1, 0, 0), (2, 0, cw)]))
+    else:
+        groups.extend((ch, cw, [(i, 0, 0)]) for i in (1, 2))
+    if not dynamic or w > fusion.W or h > fusion.H:
+        return groups
+
+    # Only join planes if this saves submissions without adding GPU tiles.
+    def cost(plan):
+        return sum(((r+255)//256)*((c+255)//256) for r, c, _ in plan), len(plan)
+
+    plans = [groups]
+    if h+ch <= fusion.H and 2*cw <= fusion.W:
+        plans.append([(h+ch, max(w, 2*cw), [(0, 0, 0), (1, h, 0), (2, h, cw)])])
+    if w+2*cw <= fusion.W:
+        plans.append([(h, w+2*cw, [(0, 0, 0), (1, 0, w), (2, 0, w+cw)])])
+    if w+cw <= fusion.W and ch*2 <= fusion.H:
+        plans.append([(max(h, 2*ch), w+cw, [(0, 0, 0), (1, 0, w), (2, ch, w)])])
+    return min(plans, key=cost)
 
 
-def neural_encode(session, work, planes, bits, q):
+def strip_layout(h, w):
+    # Fold long, thin components into parallel strips without resampling.
+    if h > fusion.H:
+        return 2048, w*((h+2047)//2048)
+    if w > fusion.W:
+        return h*((w+fusion.W-1)//fusion.W), fusion.W
+    return h, w
+
+
+def neural_encode(session, work, planes, bits, q, dynamic):
     raw, stream = work/"tensor.raw", work/"neural.ipl"
-    for group in neural_groups([p.shape for p in planes]):
+    for h, w, group in neural_groups([p.shape for p in planes], dynamic):
         # Scale each component independently. Feeding P/T into red/blue directly
         # makes the learned RGB prior suppress low-contrast chroma detail.
-        header, tensors = b"", []
-        for i in group:
+        header = b""
+        gray = np.zeros((h, w), "<u2")
+        for i, y, x in group:
             p = planes[i]
             lo, hi = int(p.min()), int(p.max())
             header += struct.pack("<HH", lo, hi)
-            tensors.append((p.astype(np.float32)-lo) * (65535/max(1,hi-lo)))
-        slab = np.concatenate(tensors, axis=1)
-        h, w = slab.shape
-        np.rint(slab).astype("<u2")[..., None].repeat(3, axis=2).tofile(raw)
-        folder = work / f"enc{group[0]}"
+            scaled = p.astype(np.float32)
+            scaled -= lo
+            scaled *= 65535/max(1,hi-lo)
+            gray[y:y+p.shape[0], x:x+p.shape[1]] = np.rint(scaled, out=scaled)
+        if dynamic:
+            rows, cols = strip_layout(h, w)
+            if h > rows:
+                gray = np.pad(gray, ((0, rows*cols//w-h), (0, 0)), mode="edge")
+                gray = gray.reshape(-1, rows, w).transpose(1, 0, 2).reshape(rows, cols)
+            elif w > cols:
+                gray = np.pad(gray, ((0, 0), (0, rows*cols//h-w)), mode="edge")
+                gray = gray.reshape(h, -1, cols).transpose(1, 0, 2).reshape(rows, cols)
+            yield header + session.tensor(f"encode:{q}", cols, rows, memoryview(np.ascontiguousarray(gray)).cast("B"))
+            continue
+        gray[..., None].repeat(3, axis=2).tofile(raw)
+        folder = work / f"enc{group[0][0]}"
         folder.mkdir()
         fusion.encode(session, raw, stream, folder, w, h, q, False, True, None)
         yield header + stream.read_bytes()
 
 
-def neural_decode(session, work, layout, bits, packets):
+def neural_decode(session, work, layout, bits, packets, dynamic):
     raw, stream = work/"tensor.raw", work/"neural.ipl"
     planes = []
-    for group in neural_groups(layout):
-        h, width = layout[group[0]]
-        w = width * len(group)
+    for h, w, group in neural_groups(layout, dynamic):
         blob = next(packets)
-        stream.write_bytes(blob[4*len(group):])
-        check_size(stream, w, h, "neural")
-        folder = work / f"dec{group[0]}"
-        folder.mkdir()
-        if not fusion.decode(session, stream, raw, folder, 1):
-            raise ValueError("Expected a neural tensor")
-        gray = np.fromfile(raw, "<u2").reshape(h, w, 3).mean(axis=2, dtype=np.float32)
-        for j, p in enumerate(np.split(gray, len(group), axis=1)):
+        payload = blob[4*len(group):]
+        if dynamic:
+            if payload[:4] not in fusion.GRAY_PROFILES:
+                raise ValueError("Expected a dynamic N17 tensor")
+            rows, cols = strip_layout(h, w)
+            data = session.tensor("decode", cols, rows, payload)
+            gray = np.frombuffer(data, "<u2", rows*cols).reshape(rows, cols).astype(np.float32)
+            if h > rows:
+                gray = gray.reshape(rows, -1, w).transpose(1, 0, 2).reshape(-1, w)
+            elif w > cols:
+                gray = gray.reshape(-1, h, cols).transpose(1, 0, 2).reshape(h, -1)
+        else:
+            stream.write_bytes(payload)
+            check_size(stream, w, h, "neural")
+            folder = work / f"dec{group[0][0]}"
+            folder.mkdir()
+            if not fusion.decode(session, stream, raw, folder, 1):
+                raise ValueError("Expected a neural tensor")
+            gray = np.fromfile(raw, "<u2").reshape(h, w, 3).mean(axis=2, dtype=np.float32)
+        for j, (i, y, x) in enumerate(group):
+            rows, cols = layout[i]
+            p = gray[y:y+rows, x:x+cols]
             lo, hi = struct.unpack_from("<HH", blob, j*4)
             if not lo <= hi < 1 << bits:
                 raise ValueError("Invalid neural component range")
@@ -140,7 +195,7 @@ def encode_tile(session, work, planes, opts):
         else:
             session.convert = ipt420 if opts.colorspace == "ipt" else fusion.convert
             fusion.encode(session, raw, stream, work, w, h, q, True, False,
-                          lambda diff: traditional(diff, work/"detail.ink", "p1-gs", 2*q))
+                          lambda diff: traditional(diff, work/"detail.ink", "p1-gs", 2*q), dynamic=opts.dynamic)
             yield stream.read_bytes()
         return
 
@@ -149,11 +204,11 @@ def encode_tile(session, work, planes, opts):
             yield ipc(session, work, preset, plane.shape, bits, plane, q)
         return
 
-    packets = list(neural_encode(session, work, planes, bits, q if q >= 25 else 100))
+    packets = list(neural_encode(session, work, planes, bits, q if q >= 25 else 100, opts.dynamic))
     yield from packets
     if preset == "p1":
         # Native-grid residuals are measured against the independently decoded base.
-        base = neural_decode(session, work, [p.shape for p in planes], bits, iter(packets))
+        base = neural_decode(session, work, [p.shape for p in planes], bits, iter(packets), opts.dynamic)
         rq = min(512, 2 * quantizer("p1-gs", opts.crf))
         for a, b in zip(planes, base):
             diff = a.astype(np.int32) - b + (1 << (bits-1))
@@ -187,7 +242,7 @@ def decode_tile(session, work, w, h, opts, packets):
         return planes
     if opts.mode == "traditional":
         return [ipc(session, work, opts.preset, size, bits, packet=next(packets)) for size in layout]
-    planes = neural_decode(session, work, layout, bits, packets)
+    planes = neural_decode(session, work, layout, bits, packets, opts.dynamic)
     if opts.mode == "fusion":
         for i, p in enumerate(planes):
             diff = ipc(session, work, "p1-gs", p.shape, bits, packet=next(packets))

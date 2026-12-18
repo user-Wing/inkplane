@@ -1,9 +1,9 @@
 static V readRaster(const char* path, size_t bytes) {
-  ifstream file(path, ios::binary | ios::ate);
-  ck(file && file.tellg() == streamoff(bytes));
+  unique_ptr<FILE, decltype(&fclose)> file(fopen(path,"rb"),fclose);
+  ck(file && fseek(file.get(),0,SEEK_END)==0 && ftell(file.get())==int64_t(bytes));
+  ck(fseek(file.get(),0,SEEK_SET)==0);
   V input(bytes);
-  file.seekg(0);
-  ck(bool(file.read(reinterpret_cast<char*>(input.data()), bytes)));
+  ck(fread(input.data(),1,bytes,file.get())==bytes);
   return input;
 }
 
@@ -92,17 +92,22 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   };
   ck(!(cfl && (experiment & X_BLOCK)));
   const int cross=lineOption("INK_X_CROSS_CHROMA",0,0,1),jointCfL=lineOption("INK_X_JOINT_CFL",0,0,1);
+  const int mesh=jointCfL && grid==1 ? lineOption("INK_X_SURFACE",0,0,2) : 0;
   ck(!(cross || jointCfL) || (experiment & X_BLOCK));
-  vector<uint16_t> cflY,cflU;
   V gains,decorrelated,recon(writeRecon || restore || cfl || boundaryFilterOn(experiment) || (experiment & X_BLOCK) ? size : 0);
   const int nx = min(grid, cells(w)), ny = min(grid, cells(h));
   const int uvGrid=min({lineOption("INKPLANE_SPEED_UV_GRID",1,1,4),cells((w+1)/2),cells((h+1)/2)});
   const int nC=uvGrid*uvGrid;
+  vector<vector<uint16_t>> cflY(nC);
   ck(nC==1 || ((experiment & X_BLOCK) && !cfl));
   auto jobs=jobsFor(w,h,nx,ny,uvGrid);
   const auto prep = FrameClock::now();
   std::unique_ptr<Activity> activity;
   FrontTimes front;
+  const int budget=lineOption("INKPLANE_SPEED_BUDGET",0,0,5);
+  const bool patchY=budget>=4 && restore && (experiment & X_WIENER) && !(experiment & (X_RU|X_SEAM_LAST));
+  double prepMs=0;
+  std::shared_future<void> analysis;
   V converted(rgbInput ? size : 0);
   const auto* src = rgbInput ? converted.data() : pixels;
   CoarseGuide guideGrid;
@@ -120,7 +125,18 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
       analyzeCpu(src, *activity);
       front.kernel = msSince(t);
     } else {
-      activity->prepareFine({q,planeQ(1),planeQ(2)}, speed==8 && preset!=1 && preset!=2);
+      activity->prepareFine({q,planeQ(1),planeQ(2)}, budget>=2 || (speed==8 && preset!=1 && preset!=2));
+      const bool overlap=backend=="d3d12" && !rgbInput && !viewport && !cfl && !coarseCell &&
+                         (experiment & X_BLOCK) && size_t(w)*h>=1024*1024;
+      // Retain Y only when the square-only grid saves more traffic than the extra upload.
+      activity->keepLuma=overlap && budget>=2 && restore && !patchY && (experiment & X_WIENER);
+      activity->rankIntra=overlap && (experiment & X_MRL) && lineOption("INK_X_MATRIX_MRL",0,0,1);
+      if (overlap) {
+        analysis=async(launch::async,[&] {
+          front=analyzeD3d(backend,pixels,inputBytes,*activity);
+          prepMs=msSince(prep);
+        }).share();
+      } else
 #ifdef IPL_VK_BACKEND
       if (backend == "vulkan") {
         ck(!rgbInput && !viewport && !cfl);
@@ -130,7 +146,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
       front = analyzeD3d(backend, pixels, inputBytes, *activity, rgbInput ? converted.data() : nullptr, viewport);
     }
   }
-  const double prepMs = msSince(prep);
+  if (!analysis.valid()) prepMs=msSince(prep);
   ck(!profileMode || !coarseCell);
   if (coarseCell) coarseWrap=makeCoarse(src,w,h,coarseCell,planeQ(0),guideGrid);
   const bool profile = Pic::envOn("INKPLANE_PROFILE");
@@ -158,7 +174,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     if (activity) {
       auto layout = activity->planes[job.component];
       p.activity = {activity->data.data()+layout.cell+(r.y/8)*layout.cols()+r.x/8, int(layout.cols()),
-                    (r.w+7)/8, (r.h+7)/8};
+                    (r.w+7)/8, (r.h+7)/8, luma && activity->rankIntra};
       if (!luma) { p.quantSearch = 1; p.extraRailSlope = false; }
       p.preset = preset;
       p.fastPartition = speed == 8 && preset!=1;
@@ -187,17 +203,15 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     p.lumaExperiment=luma && (experiment & X_NEW);
     p.boundaryMap=luma && (experiment & X_DEBLOCK);
     if (p.boundaryMap) p.lfEdges.assign(p.modeMap.size(),0);
-    vector<uint16_t> localY,localU;
-    if (!luma && (experiment & X_BLOCK)) {
-      if (nC>1) localY=cropGuide(cflY,(w+1)/2,r);
-      p.lumaQ3=nC>1 ? &localY : &cflY;
-    }
+    vector<uint16_t> localU;
+    if (!luma && (experiment & X_BLOCK)) p.lumaQ3=&cflY[(&job-jobs.data()-nx*ny)%nC];
     if (cross && job.component==2) {
-      if (nC>1) localU=cropGuide(cflU,(w+1)/2,r);
-      p.chromaUQ3=nC>1 ? &localU : &cflU;
+      localU=blockChroma420(recon.data(),w,h,r);
+      p.chromaUQ3=&localU;
       p.io.p.resize(NCTX_R18+47,2048);
     }
     if (!luma && jointCfL) {p.jointCfL=true;p.io.p.resize(NCTX_R18+102,2048);}
+    if (mesh) { p.surfaceMode=mesh; p.io.p.resize(NCTX_R18+192,2048); }
     p.relaxPartition=lineOption("INK_X_PART",0,0,1)!=0;
     if (luma) p.greedyQuant=lineOption("INK_X_REVERSE_QUANT",0,0,3);
     if (luma && linked) {
@@ -226,7 +240,12 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
       p.edgeRdThreshold=24;
     }
     p.refineLine=lineOption("INK_X_REFINE",0,0,1)!=0;
-    p.speedBudget=lineOption("INKPLANE_SPEED_BUDGET",0,0,3);
+    p.speedBudget=budget;
+    if (budget>=4) {
+      p.trial=budget==4?2:1;
+      p.proposeTemplate=false;
+      if (budget==5) p.proposeRail=false;
+    }
     if (p.speedBudget>=2) {
       p.rdMinLeaf=8;
       p.proposeRect=false;
@@ -244,6 +263,11 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     auto offset = sourcePos(w,h,job,0);
     auto t = FrameClock::now();
     p.inputPlane10((decorrelated.empty() ? src : decorrelated.data())+offset,stride);
+    if (luma && analysis.valid()) {
+      // The source-only IBC dictionary is independent of the GPU proposals.
+      if (experiment & X_IBC) p.ibcPrepare();
+      analysis.get();
+    }
     time.split = msSince(t);
     t = FrameClock::now();
     {
@@ -287,6 +311,24 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     }
     time.recon = msSince(t);
   };
+  const int guide=(experiment & X_TILE) && nx*ny>1 ? lineOption("INK_X_SEAM_GUIDE",0,0,17) : 0;
+  const bool last=experiment & X_SEAM_LAST;
+  ck((!last || (guide && restore)) && (guide<2 || last) && (guide<4 || (experiment & X_DEBLOCK)));
+  const int fw=restore ? lineOption("INK_X_FILTER_GRAD",0,0,128) : 0;
+  const bool oriented=restore && (experiment & X_WIENER);
+  V seams;
+  FilterTable directional{};
+  PatchFilter patch;
+  double lumaMs=0, chromaMs=0, chromaLeadMs=0;
+  const auto prepareLuma=[&] {
+    const auto startY=FrameClock::now();
+    if (guide && !last) seams=guidedSeams(recon,w,h,jobs,planeQ(0),src,{});
+    reduceEdges(recon,w,h,jobs,planeQ(0),experiment & (guide ? ~X_TILE : ~0),workers);
+    if (patchY) patch.fit(recon,src,w,h,fw,false);
+    else if (oriented) fitOrientedY(recon,src,w,h,directional,fw,nullptr,0,&front);
+    lumaMs=msSince(startY);
+  };
+  future<void> lumaTask;
   if (cfl) {
     const auto off=size_t(2)*w*h;
     runJobs(jobs,workers,encodeJob,0,nx*ny);
@@ -297,13 +339,50 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     runJobs(jobs,workers,encodeJob,nx*ny,2);
     cflPlanes(recon.data(),recon.data()+off,w,h,cfl,gains,0);
   } else if (experiment & X_BLOCK) {
-    runJobs(jobs,linked?1:workers,encodeJob,0,nx*ny);
-    cflY=blockLuma420(recon.data(),w,h);
-    if (cross) {
-      runJobs(jobs,workers,encodeJob,nx*ny,nC);
-      cflU=blockChroma420(recon.data(),w,h);
-      runJobs(jobs,workers,encodeJob,nx*ny+nC,nC);
-    } else runJobs(jobs,workers,encodeJob,nx*ny,2*nC);
+    const int nY=nx*ny;
+    const bool early=cross && !linked && nC>1 && nC<=nY && workers>=nY;
+    // Both grids are cut on 64-pixel boundaries, but they need not align.
+    // The last contributing Y job snapshots the tile's pre-filter guide.
+    vector<unsigned> needed(nC);
+    vector<FrameClock::time_point> started(nC);
+    vector<future<void>> pairs(nC);
+    atomic<unsigned> ready{0};
+    if (early) {
+      for (int i=0;i<nC;++i) {
+        const Rect uv=jobs[nY+i].rect;
+        for (int j=0;j<nY;++j) {
+          const Rect y=jobs[j].rect;
+          if (y.x<2*(uv.x+uv.w) && y.x+y.w>2*uv.x && y.y<2*(uv.y+uv.h) && y.y+y.h>2*uv.y)
+            needed[i]|=1u<<j;
+        }
+      }
+      runJobs(jobs,workers,[&](Job& job) {
+        encodeJob(job);
+        const unsigned bit=1u<<(&job-jobs.data());
+        const unsigned done=ready.fetch_or(bit)|bit;
+        for (int i=0;i<nC;++i) if ((needed[i]&bit) && (done&needed[i])==needed[i]) {
+          cflY[i]=blockLuma420(recon.data(),w,h,jobs[nY+i].rect);
+          started[i]=FrameClock::now();
+          pairs[i]=async(launch::async,[&,i] {
+            encodeJob(jobs[nY+i]);
+            encodeJob(jobs[nY+nC+i]);
+          });
+        }
+      },0,nY);
+    } else {
+      runJobs(jobs,linked?1:workers,encodeJob,0,nY);
+      for (int i=0;i<nC;++i) cflY[i]=blockLuma420(recon.data(),w,h,jobs[nY+i].rect);
+    }
+    // Chroma reads the immutable pre-filter guide, never the Y plane again.
+    if (oriented && (workers>1 || analysis.valid()) && size_t(w)*h>=1024*1024)
+      lumaTask=async(launch::async,prepareLuma);
+    const auto startUV=early ? *min_element(started.begin(),started.end()) : FrameClock::now();
+    if (early) {
+      chromaLeadMs=msSince(startUV);
+      for (auto& pair:pairs) pair.get();
+    } else if (cross) runChromaPairs(jobs,workers,nY,nC,encodeJob);
+    else runJobs(jobs,workers,encodeJob,nY,2*nC);
+    chromaMs=msSince(startUV);
   } else runJobs(jobs,workers,encodeJob);
   const double poolMs = msSince(poolStart);
 #ifdef INK_STAGE_PROFILE
@@ -315,23 +394,22 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     stream=packCfl(stream,gains,cfl);
   if (coarseCell) { append(coarseWrap,stream); stream=std::move(coarseWrap); }
   const auto filterStart=FrameClock::now();
-  const int guide=(experiment & X_TILE) && nx*ny>1 ? lineOption("INK_X_SEAM_GUIDE",0,0,17) : 0;
-  const bool last=experiment & X_SEAM_LAST;
-  ck((!last || (guide && restore)) && (guide<2 || last) && (guide<4 || (experiment & X_DEBLOCK)));
-  if (guide && !last) stream=packSeams(stream,guidedSeams(recon,w,h,jobs,planeQ(0),src,{}));
-  reduceEdges(recon,w,h,jobs,planeQ(0),experiment & (guide ? ~X_TILE : ~0));
+  const bool overlapY=lumaTask.valid();
+  if (overlapY) lumaTask.get(); else prepareLuma();
+  const double joinMs=overlapY ? msSince(filterStart) : 0;
+  if (guide && !last) stream=packSeams(stream,seams);
   if (restore) {
-    const int fw=lineOption("INK_X_FILTER_GRAD",0,0,128);
-    auto table=preset==1 ? fitFilter<7>(recon,src,w,h,fw) : fitFilter<21>(recon,src,w,h,fw);
+    const bool chromaOnly=oriented && !(experiment & X_MIX_BANK);
+    auto table=preset==1 ? fitFilter<7>(recon,src,w,h,fw,chromaOnly) : fitFilter<21>(recon,src,w,h,fw,chromaOnly);
     if (preset==2)
       for (auto& plane:table) for (auto& row:plane) for (int& c:row) c=c*3/4;
     const YBank legacy=table[0];
-    if (experiment & X_WIENER) fitOrientedY(recon,src,w,h,table,fw);
+    if (oriented) table[0]=directional[0];
     RUInfo ru;
     if (experiment & X_RU) {
       ru=fitRU(recon,src,w,h,table[0],planeQ(0),fw,experiment & X_MIX_BANK ? &legacy : nullptr);
     }
-    if (writeRecon || last) recon=experiment & X_RU ? applyRU(recon,w,h,table,ru,experiment & X_MIX_BANK) : experiment & X_WIENER ? orientedRestore(recon,w,h,table,workers) : applyFilter(recon,w,h,table,workers);
+    if (writeRecon || last) recon=patchY ? patch.apply(recon,w,h,table,workers) : experiment & X_RU ? applyRU(recon,w,h,table,ru,experiment & X_MIX_BANK) : experiment & X_WIENER ? orientedRestore(recon,w,h,table,workers) : applyFilter(recon,w,h,table,workers);
     if (last) {
       V g;
       if (guide>=14) g=phaseGuard(recon,w,h,jobs,planeQ(0),src,{},guide==15,workers);
@@ -348,11 +426,12 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
       stream=packSeams(stream,g,guide>=14?guide-2:guide>=12?4:guide);
     }
     if (experiment & X_RU) stream=packRU(stream,ru);
-    if (experiment) stream=packExperiment(std::move(stream),experiment);
-    stream=filterStream(stream,table);
+    if (experiment) stream=packExperiment(std::move(stream),experiment,mesh);
+    stream=filterStream(stream,table,patchY?&patch:nullptr);
+    if (budget>=4 && nx==4 && ny==4 && uvGrid==3) stream=compactHeader(stream);
   } else if (experiment) {
     ck(!(experiment & X_RU));
-    stream=packExperiment(std::move(stream),experiment);
+    stream=packExperiment(std::move(stream),experiment,mesh);
   }
   const double filterMs=restore ? msSince(filterStart) : 0;
   if (packet) *packet=std::move(stream); else saveFile(arg[7],stream);
@@ -371,9 +450,14 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
             << ",\"gpu_queue_wait_ms\":" << front.queueWait << ",\"coeff_ms\":" << front.coefficients << ",\"color_gpu_ms\":" << front.color
             << ",\"resize_x_gpu_ms\":" << front.horizontal << ",\"resize_y_pad_gpu_ms\":" << front.vertical
             << ",\"resize_gpu_ms\":" << front.horizontal+front.vertical
-            << ",\"fine_gpu_ms\":" << front.fit << ",\"fine_read_bytes\":" << (activity ? activity->fine.size()*sizeof(FineLine) : 0)
+            << ",\"fine_gpu_ms\":" << front.fit << ",\"fine_read_bytes\":" << (activity ? activity->fine.size()*sizeof(FinePair) : 0)
             << ",\"rgb_input\":" << int(rgbInput) << ",\"cpu_rgb_split_ms\":" << splitRgbMs
             << ",\"read_bytes\":" << (backend == "cpu" ? 0 : activity->readBytes(rgbInput))
+            << ",\"oriented_gpu_ms\":" << front.orientedGpu << ",\"oriented_fence_ms\":" << front.orientedWait
+            << ",\"intra_matrix_ms\":" << front.intraMatrix
+            << ",\"oriented_upload_bytes\":" << front.fitUploadBytes << ",\"oriented_read_bytes\":" << front.fitReadBytes
+            << ",\"luma_filter_ms\":" << lumaMs << ",\"chroma_ms\":" << chromaMs << ",\"luma_join_ms\":" << joinMs
+            << ",\"chroma_lead_ms\":" << chromaLeadMs
             << ",\"pool_ms\":" << poolMs << ",\"write_ms\":" << outputMs << ",\"jobs\":[";
   for (size_t i = 0; i < jobs.size(); ++i) {
     const auto& z = times[i];

@@ -15,13 +15,18 @@ use std::sync::{
 slint::slint! { #[edition = "1.19"] export { InkPlane } from "main.slint"; }
 
 mod batch;
+mod frame;
+use frame::Frame;
 mod settings;
 #[cfg(test)]
 mod tests;
 
 fn encoder_options(ui: &InkPlane) -> Vec<String> {
     let (mode, preset) = match ui.get_mode() {
-        1 => ("traditional", ["p1-gs", "p2"][ui.get_preset() as usize]),
+        1 => (
+            "traditional",
+            ["p1-fast", "p2", "p1-gs", "p2-tc"][ui.get_preset() as usize],
+        ),
         2 => ("neural", "n17"),
         3 => (
             "lossless",
@@ -86,12 +91,18 @@ fn check_devices(ui: &InkPlane) {
 
 fn codec(input: &Path, ffmpeg: &str) -> Command {
     let mut cmd = image_cli();
-    cmd.env("IPL_FFMPEG", ffmpeg);
+    if !ffmpeg.is_empty() {
+        cmd.env("IPL_FFMPEG", ffmpeg);
+    }
     cmd.arg("-i").arg(input);
     cmd
 }
 
-fn run_codec(mut cmd: Command) -> Result<String, String> {
+fn run_codec(cmd: Command) -> Result<String, String> {
+    run_data(cmd).map(|(text, _)| text)
+}
+
+fn run_data(mut cmd: Command) -> Result<(String, Value), String> {
     let started = std::time::Instant::now();
     let output = cmd
         .output()
@@ -110,30 +121,26 @@ fn run_codec(mut cmd: Command) -> Result<String, String> {
         .filter(|s| !s.is_empty())
         .map(|s| format!("  ·  {s}"))
         .unwrap_or_default();
-    Ok(format!(
+    let stats = format!(
         "{} × {}  ·  {:.1} KiB{}  ·  {:.2} 秒",
         data["width"],
         data["height"],
-        data["bytes"].as_f64().unwrap_or_default() / 1024.0,
+        data.get("source_bytes")
+            .unwrap_or(&data["bytes"])
+            .as_f64()
+            .unwrap_or_default()
+            / 1024.0,
         device,
         started.elapsed().as_secs_f64()
-    ))
+    );
+    Ok((stats, data))
 }
 
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
-fn preview(file: &Path) -> Option<Pixels> {
-    let img = image::open(file).ok()?.into_rgba8();
-    Some(Pixels::clone_from_slice(
-        img.as_raw(),
-        img.width(),
-        img.height(),
-    ))
-}
-
 enum Finished {
     Message(String),
-    Decoded(String, Option<Pixels>),
+    Decoded(String, Pixels, Frame),
 }
 
 fn status(ui: &InkPlane, text: &str, failed: bool) {
@@ -158,14 +165,11 @@ fn process(
             match result {
                 Err(error) => status(&ui, &error, true),
                 Ok(Finished::Message(text)) => status(&ui, &text, false),
-                Ok(Finished::Decoded(text, pixels)) => {
+                Ok(Finished::Decoded(text, pixels, frame)) => {
+                    bind_save(&ui, frame);
                     ui.set_ready(true);
-                    if let Some(pixels) = pixels {
-                        ui.set_preview(Image::from_rgba8(pixels));
-                        status(&ui, &text, false);
-                    } else {
-                        status(&ui, "解码成功，图片暂时无法预览，仍可另存为完整 PNG", false);
-                    }
+                    ui.set_preview(Image::from_rgba8(pixels));
+                    status(&ui, &text, false);
                 }
             }
         });
@@ -315,24 +319,13 @@ fn encode_folder(ui: &InkPlane, input: PathBuf, output: PathBuf, ffmpeg: String)
     });
 }
 
-fn decode(ui: &InkPlane, input: &Path, temp: PathBuf) {
+fn decode(ui: &InkPlane, input: &Path) {
     if !input.is_file() || !extension(input, "ipl") {
         status(ui, "请打开 .ipl 文件", true);
         return;
     }
     ui.set_page(1);
-    if ui.get_ffmpeg().is_empty() {
-        status(
-            ui,
-            if ui.get_checking() {
-                "正在检测 FFmpeg，完成后请重新打开文件"
-            } else {
-                "请先在设置中连接 FFmpeg 和 FFprobe"
-            },
-            true,
-        );
-        return;
-    }
+    ui.on_save_png(|| {});
     ui.set_ready(false);
     ui.set_preview(Image::default());
     ui.set_filename(
@@ -343,16 +336,42 @@ fn decode(ui: &InkPlane, input: &Path, temp: PathBuf) {
             .as_ref()
             .into(),
     );
-    // The full PNG may exceed the image crate's decode limit. Load only the bounded preview.
-    let thumbnail = temp.with_file_name("preview.png");
     let mut cmd = codec(input, &ui.get_ffmpeg());
-    cmd.args(["-y", "-thumbnail"]).arg(&thumbnail).arg(&temp);
     process(ui, "正在解码…", move || {
-        let stats = run_codec(cmd)?;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        cmd.args(["-f", "rgba64le", "-thumbnail"])
+            .arg(dir.path().join("preview.rgba"))
+            .arg(dir.path().join("frame.raw"));
+        let (stats, data) = run_data(cmd)?;
+        let (frame, pixels) =
+            Frame::load(dir, data).map_err(|e| format!("读取像素失败  ·  {e}"))?;
         Ok(Finished::Decoded(
             format!("解码完成  ·  {stats}"),
-            preview(&thumbnail),
+            pixels,
+            frame,
         ))
+    });
+}
+
+fn bind_save(ui: &InkPlane, frame: Frame) {
+    let weak = ui.as_weak();
+    let frame = Arc::new(frame);
+    ui.on_save_png(move || {
+        let ui = weak.unwrap();
+        let name = Path::new(ui.get_filename().as_str()).with_extension("png");
+        if let Some(file) = save_dialog(&ui, &name, "png") {
+            if !extension(&file, "png") {
+                status(&ui, "输出文件名须以 .png 结尾", true);
+                return;
+            }
+            let source = frame.clone();
+            process(&ui, "正在保存…", move || {
+                source
+                    .save(&file)
+                    .map_err(|err| format!("保存失败  ·  {err}"))?;
+                Ok(Finished::Message(format!("已保存  ·  {}", file.display())))
+            });
+        }
     });
 }
 
@@ -384,7 +403,7 @@ fn save_dialog(ui: &InkPlane, path: &Path, ext: &str) -> Option<PathBuf> {
         .flatten()
 }
 
-fn file_event(ui: &InkPlane, event: &WindowEvent, png: &Path) {
+fn file_event(ui: &InkPlane, event: &WindowEvent) {
     if !ui.get_busy() {
         match event {
             WindowEvent::HoveredFile(_) => ui.set_hovering(true),
@@ -396,7 +415,7 @@ fn file_event(ui: &InkPlane, event: &WindowEvent, png: &Path) {
                         ui.set_ffmpeg_input(file.to_string_lossy().as_ref().into());
                     }
                 } else if !file.is_dir() && (ui.get_page() == 1 || extension(file, "ipl")) {
-                    decode(ui, file, png.to_owned());
+                    decode(ui, file);
                 } else {
                     choose_input(ui, file);
                 }
@@ -412,10 +431,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .renderer_name("software".into())
         .select()?;
     let ui = InkPlane::new()?;
-    // Only the preview is resized. Save copies the full-resolution PNG from this private directory.
-    let dir = tempfile::tempdir()?;
-    let png = dir.path().join("image.png");
-
     let weak = ui.as_weak();
     ui.on_browse_input(move || {
         let ui = weak.unwrap();
@@ -467,7 +482,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.on_encode(move || encode(&weak.unwrap()));
 
     let weak = ui.as_weak();
-    let temp = png.clone();
     ui.on_browse_ipl(move || {
         let ui = weak.unwrap();
         if let Some(file) = ui
@@ -480,25 +494,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .flatten()
         {
-            decode(&ui, &file, temp.clone());
-        }
-    });
-
-    let weak = ui.as_weak();
-    let temp = png.clone();
-    ui.on_save_png(move || {
-        let ui = weak.unwrap();
-        let name = Path::new(ui.get_filename().as_str()).with_extension("png");
-        if let Some(file) = save_dialog(&ui, &name, "png") {
-            if !extension(&file, "png") {
-                status(&ui, "输出文件名须以 .png 结尾", true);
-                return;
-            }
-            let source = temp.clone();
-            process(&ui, "正在保存…", move || {
-                std::fs::copy(source, &file).map_err(|err| format!("保存失败  ·  {err}"))?;
-                Ok(Finished::Message(format!("已保存  ·  {}", file.display())))
-            });
+            decode(&ui, &file);
         }
     });
 
@@ -507,7 +503,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let Some(ui) = weak.upgrade() else {
             return EventResult::Propagate;
         };
-        file_event(&ui, event, &png);
+        file_event(&ui, event);
         EventResult::Propagate
     });
 

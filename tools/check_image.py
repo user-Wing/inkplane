@@ -1,5 +1,6 @@
 """Round-trip each native grid/depth through a built Windows image bridge."""
 import sys
+import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -62,6 +63,28 @@ class NativeImages(unittest.TestCase):
             self.assertEqual(image_io.read_image(thumb, raw), (1680, 33))
             self.assertEqual(image_io.read_image(full, raw), (1681, 33))
             self.assertEqual(raw.read_bytes(), pixels.tobytes())
+
+    def test_direct_rgba(self):
+        with TemporaryDirectory() as folder:
+            raw, src, frame, dst, thumb = [Path(folder)/name for name in
+                                          ("src", "src.png", "frame.ipl", "out.raw", "preview.rgba")]
+            rgba = np.random.default_rng(7).integers(0, 65536, (17, 23, 4), dtype="<u2")
+            rgba[0, 0, 3] = 0
+            rgba.tofile(raw)
+            image_io.write_image(raw, src, 23, 17, True)
+            ipl_image.main(["-i", str(src), "-mode", "lossless", "-device", "cpu", str(frame)])
+            with patch.object(ipl_image, "write_image", side_effect=AssertionError):
+                meta = ipl_image.main(["-i", str(frame), "-f", "rgba64le", "-thumbnail", str(thumb), str(dst)])
+            self.assertEqual((meta["thumbnail_width"], meta["thumbnail_height"]), (23, 17))
+            self.assertEqual(dst.read_bytes(), rgba.tobytes())
+            self.assertEqual(thumb.read_bytes(), (rgba >> 8).astype("u1").tobytes())
+            self.assertEqual(meta["png_depth"], 16)
+            self.assertEqual(meta["source_bytes"], frame.stat().st_size)
+            pipe = io.BytesIO()
+            with patch.object(sys, "stdout", SimpleNamespace(buffer=pipe)):
+                result = ipl_image.main(["-i", str(frame), "-f", "rgba64le", "-"])
+            self.assertTrue(result["pipe"])
+            self.assertEqual(pipe.getvalue(), rgba.tobytes())
 
     def test_color(self):
         rgb = np.array([[[65535, 0, 0], [65535, 65535, 65535], [0, 0, 0]]], "<u2")
@@ -148,6 +171,33 @@ class NativeImages(unittest.TestCase):
 
     def test_neural(self):
         self.check_mode("neural")
+
+    def test_neural_preview_after_long_strip(self):
+        # Reuse the worker so stale context values cannot hide behind a fresh allocation.
+        session = fusion.Session("d3d12-linalg")
+        session.devices = set()
+        self.addCleanup(session.close)
+        opt = SimpleNamespace(mode="neural", preset="n17", crf=36, pix_fmt="yuv420",
+                              depth=10, colorspace="ipt", progressive=True)
+        with TemporaryDirectory() as folder:
+            src, out, dst = [Path(folder)/n for n in ("src", "out.ipl", "dst")]
+            w, h = 262144, 3
+            rgb = np.empty((h, w, 4), "<u2")
+            rgb[..., 0] = np.linspace(4000, 58000, w, dtype="<u2")
+            rgb[..., 1] = np.linspace(5000, 54000, h, dtype="<u2")[:, None]
+            rgb[..., 2] = 33000
+            rgb[..., 3] = np.arange(w, dtype="<u2")
+            rgb.tofile(src)
+            meta = ipl_frame.encode(src, out, w, h, opt, False, session)
+            preview = out.with_name("preview.ipl")
+            preview.write_bytes(out.read_bytes()[:meta["preview_bytes"]])
+            info = ipl_frame.decode(preview, dst, True, True, session)
+            self.assertEqual((info["width"], info["height"], info["dynamic"]), (512, 1, True))
+            ipl_frame.decode(out, dst, False, False, session)
+            restored = np.fromfile(dst, "<u2").reshape(rgb.shape)
+            np.testing.assert_array_equal(rgb[..., 3], restored[..., 3])
+            ref = to_rgb(from_rgb(rgb[..., :3], "yuv420", 10, "ipt"), "yuv420", 10, "ipt")
+            self.assertLess(np.abs(restored[..., :3].astype(float)-ref).mean()/65535, .03)
 
     def test_fusion(self):
         self.check_mode("fusion")

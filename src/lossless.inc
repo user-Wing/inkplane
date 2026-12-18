@@ -35,14 +35,18 @@ struct AnsReader {
   size_t start, pos;
   uint32_t state;
 
-  AnsReader(const V& input, size_t offset)
-      : bytes(input), start(offset), pos(input.size() - 4),
+  AnsReader(const V& input, size_t offset) : AnsReader(input, offset, input.size()) {}
+  AnsReader(const V& input, size_t offset, size_t end)
+      : bytes(input), start(offset), pos(end - 4),
         state(getLE(input, pos, 4)) {
     ck(pos >= start && state >= ansFloor && state < (ansFloor << 8));
   }
   unsigned get(int bits) const { return state & ((1u << bits) - 1); }
   void advance(unsigned startValue, unsigned freq, int bits) {
     state = freq * (state >> bits) + get(bits) - startValue;
+    renormalize();
+  }
+  void renormalize() {
     while (state < ansFloor) {
       ck(pos > start);
       state = (state << 8) | bytes[--pos];
@@ -114,7 +118,7 @@ unsigned unpack(int symbol, unsigned tail, int n, bool signedTail) {
 }
 
 int zigzag(int error) { return error < 0 ? -2 * error - 1 : 2 * error; }
-int unzigzag(unsigned value) { return value & 1 ? -int(value / 2) - 1 : int(value / 2); }
+int unzigzag(unsigned value) { return int(value >> 1) ^ -int(value & 1); }
 
 int magnitude(int value) {
   const int log = logFloor(unsigned(value) + 1);

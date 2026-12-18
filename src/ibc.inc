@@ -94,23 +94,45 @@
     }
     return out;
   }
+  IbcPick legacyVector(AC& coder,int x,int y,int bw,int bh,IbcPick a,bool* fineBit=nullptr) const {
+    const bool above=y>=bh && (x<bw || coder.bit(CX_N_IBC,a.dy<=-bh));
+    const bool fine=(experiment & X_IBC_1PX) && coder.bit(CX_N_REFINE+int(above),((a.dx|a.dy)&3)!=0);
+    const int p=fine ? 1 : 4;
+    const int cx=fine ? CX_N_DIAG : CX_N_IBC_DX, cy=fine ? CX_N_DIAG+24 : CX_N_IBC_DY;
+    if (above) {
+      a.dy=-bh-p*stepBoundedUnsigned(coder,(-a.dy-bh)/p,(y-bh)/p,cy);
+      a.dx=p*stepBoundedSigned(coder,a.dx/p,-x/p,(w-x-bw)/p,cx);
+    } else {
+      ck(x>=bw);
+      a.dx=-bw-p*stepBoundedUnsigned(coder,(-a.dx-bw)/p,(x-bw)/p,cx);
+      a.dy=p*stepBoundedSigned(coder,a.dy/p,-y/p,(h-y-bh)/p,cy);
+    }
+    if (fineBit) *fineBit=fine;
+    return a;
+  }
+#include "template_ibc.inc"
   void extraIbc(int x,int y,int bw,int bh,int fallback,IbcPick a) {
     io.bucket=B_MODE;
     {
       NtPhaseScope tag(io.ntTrace,ntIbcMode);
-      const bool above=y>=bh && (x<bw || io.bit(CX_N_IBC,a.dy<=-bh));
-      const bool fine=(experiment & X_IBC_1PX) && io.bit(CX_N_REFINE+int(above),((a.dx|a.dy)&3)!=0);
-      const int p=fine ? 1 : 4;
-      const int cx=fine ? CX_N_DIAG : CX_N_IBC_DX, cy=fine ? CX_N_DIAG+24 : CX_N_IBC_DY;
-      if (above) {
-        a.dy=-bh-p*stepBoundedUnsigned(io,(-a.dy-bh)/p,(y-bh)/p,cy);
-        a.dx=p*stepBoundedSigned(io,a.dx/p,-x/p,(w-x-bw)/p,cx);
-      } else {
-        ck(x>=bw);
-        a.dx=-bw-p*stepBoundedUnsigned(io,(-a.dx-bw)/p,(x-bw)/p,cx);
-        a.dy=p*stepBoundedSigned(io,a.dy/p,-y/p,(h-y-bh)/p,cy);
+      // Writers are ordered from legacy syntax to motion-template syntax.
+      AC** split=&io.mirror;
+      while (*split && !(*split)->motionTemplate) split=&(*split)->nextMirror;
+      AC* motion=*split;
+      *split=nullptr;
+      bool fine=false;
+      a=io.motionTemplate?templateVector(io,x,y,bw,bh,a):legacyVector(io,x,y,bw,bh,a,&fine);
+      const bool refined=((a.dx|a.dy)&3)!=0;
+      if (io.motionTemplate) fine=refined;
+      const bool dc2=(experiment & X_IBC_LS) && io.bit(CX_N_REFINE+2+int(fine),a.dc==2);
+      for (AC* dst=motion;dst;dst=dst->nextMirror) {
+        dst->bucket=B_MODE;
+        const auto other=templateVector(*dst,x,y,bw,bh,a);
+        ck(other.dx==a.dx && other.dy==a.dy);
+        if (experiment & X_IBC_LS) dst->bit(CX_N_REFINE+2+int(refined),dc2);
       }
-      if ((experiment & X_IBC_LS) && io.bit(CX_N_REFINE+2+int(fine),a.dc==2)) a.dc=2;
+      *split=motion;
+      if (dc2) a.dc=2;
       else a.dc=io.bit(CX_N_IBC+1,a.dc==1);
     }
     ck(ibcValid(x,y,bw,bh,a));

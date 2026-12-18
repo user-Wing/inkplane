@@ -6,7 +6,9 @@
 
 ## 开始使用
 
-运行 `build\InkPlane.exe`，在“图像编码”页拖入图片或文件夹，选择模式和输出位置后开始编码。将 `.ipl` 拖入“解码预览”页后可另存完整分辨率的 PNG。默认使用融合 P1、IPT、4:2:0、10 位和 CRF 36。首次构建请看[项目地图](project.md)。
+JPEG 归档可选无损模式并关闭分量转换。l1 优先速度，mmax 进一步压缩。两者保留 libjpeg-turbo 解出的 RGB8 像素，原 JPEG 文件与元数据不会写入归档。请使用同包解码器。
+
+打开 `dist\<版本目录>\InkPlane.exe`，或将该目录内的 ZIP 完整解压后运行 `InkPlane.exe`，在“图像编码”页拖入图片或文件夹，选择模式和输出位置后开始编码。将 `.ipl` 拖入“解码预览”页即可直接查看像素，点击另存时再生成完整分辨率的 PNG。默认使用融合 P1、IPT、4:2:0、10 位和 CRF 36。首次构建请看[项目地图](project.md)。
 
 **批量编码**　选择文件夹后自动包含子目录，默认在旁边创建以 `_IPL` 结尾的目录，保留层级并跳过已有文件。支持停止后从同一输出目录继续。命令行可用 `ipl-image.exe -i 原图 -mode lossless 保存目录`。4:2:0 自动补齐奇数边，解码恢复原始尺寸。
 
@@ -16,6 +18,7 @@
 
 ```powershell
 .\build\ipl-image.exe -i input.png -c:v ipl -mode fusion -crf 36 output.ipl
+.\build\ipl-image.exe -i input.png -mode traditional -preset p1 -crf 36 drawing.ipl
 .\build\ipl-image.exe -i input.jxl -mode traditional -preset p2 -pix_fmt yuv444p12le -colorspace yuv photo.ipl
 .\build\ipl-image.exe -i input.png -mode lossless exact.ipl
 .\build\ipl-image.exe -i output.ipl restored.png
@@ -23,10 +26,15 @@
 ```
 
 - 有损 CRF 范围为 1–63，越小质量越高。36 以原生 4K 动画在 4:2:0 10 位下的 VMAF v1 中位数约 95 为目标，单张得分会波动。
+- 传统模式下 P1 兼顾速度和体积，P2 缩短搜索时间。新路径用于 4:2:0 10 位，其他采样和位深继续按单平面编码。批量处理同一目录可复用 D3D12 设备。新紧凑码流需要配套解码器。
 - 支持 4:4:4、4:2:2、4:2:0 和 4:0:0，以及 8、10、12、14、16 位。IPT 使用 Ebner–Fairchild 的 SDR 变换。无损默认原样保存解码后的 RGB 和透明度。“分量无损”只保证转换后的各分量逐值一致。
 - 保留同目录的编解码器、模型和运行库。外部 FFmpeg 与 FFprobe 可通过 `IPL_FFMPEG` 指定。处理静态首帧，不迁移 EXIF、ICC 等元数据。
 
 [图片命令行与兼容性](docs/image.zh.md) · [构建和依赖](project.md)
+
+## 本地 R4 图片工具
+
+在 x64 开发者命令行执行 `build.cmd /mini`，用 `build\ipl.exe -p l1 input.png output.ipl` 归档，再用 `build\ipl.exe -d output.ipl restored.png` 解码。`mmax` 会搜索更多候选，耗时更高。新生成的 ILS3 请用 R4 阅读，旧 ILS1/2 可继续读取。请保留原图的 ICC 等元数据。详见 [项目地图](project.md)。
 
 ## 原有裸帧接口
 
@@ -45,7 +53,8 @@ python inkplane.py dec lossless.ipl restored.rgb16 --alpha restored.a16
 |---|---|---|
 | `p1` | 默认 YUV → YUV，加 `--rgb` 接收 RGB48LE | 新融合档，神经底图配合传统联合恢复。默认 q100 |
 | `p1-gs` | YUV → YUV | 完整传统有损，保留区域分配、熵重码和联合恢复 |
-| `p1-classic`、`p2` | YUV → YUV | 原 P1 与传统多区档，原实验档名称继续可用 |
+| `p1-fast`、`p2` | YUV → YUV | 传统 P1 与较快的 P2，按区域并行编码 |
+| `p1-classic`、`p2-tc` | YUV → YUV | 原 P1 与多轮熵模型择优的 P2，适合对照 |
 | `n17` | RGB48LE → RGB48LE | 单独使用神经模型，默认 q100 |
 | `l1`、`l2`、`l3`、`mmax` | RGB → 相同 RGB | 无损，裸帧指定 `--bits 8`、`--bits 10` 或 `--bits 16`，图片默认保留源精度 |
 
@@ -66,9 +75,10 @@ python inkplane.py dec image.ipl full.yuv --alpha full.a16
 ## 设备与兼容性
 
 - 编码省略 `--device` 时，依次尝试 `d3d12-linalg`、`vulkan`、`d3d12`、`d3d11`、`cpu`。批量编码中 LinAlg 首次失败即回退，后续图片沿用。单张强制指定设备时不可用会报错。兼容旧参数 `--backend linalg`。
-- [LinAlg](docs/LinAlg.zh.md) 用于 N17L 和无损线性拟合。纯传统有损在该设备上复用 D3D12 分析着色器。L2、L3 只走 CPU。神经 CPU 使用 Windows WARP。
-- N17L 需要匹配的 LinAlg 环境和模型。跨后端使用 N17B。N17F 快速包可由兼容神经后端解码。新量化步长、渐进大图和融合包需要新版解码器。
-- 仅需拖放 PNG 或 JXL 做无损压缩时可用[独立便携版](docs/ipl.zh.txt)。它保留自身的图像输入限制和独立格式支持范围。
+- [LinAlg](docs/LinAlg.zh.md) 用于 N17L、无损线性拟合和传统 P1、P2 的大图方向筛选。L1、mmax 遇到适合网格或调色板的图像时可能直接在 CPU 上完成。L2、L3 只走 CPU。神经 CPU 使用 Windows WARP。
+- N17 和融合 P1 在四种 Windows GPU 后端上按分块尺寸计算。新文件需要新版解码器。Vulkan、普通 D3D12、D3D11 共享动态格式，LinAlg 文件需要 LinAlg 解码。
+- N17L 需要匹配的 LinAlg 环境和模型。旧 N17B 文件仍可读取。N17F 快速包可由兼容神经后端解码。新量化步长、渐进大图和融合包需要新版解码器。
+- 仅需拖放 PNG、JPEG 或 JXL 做无损压缩时可用[独立便携版](docs/ipl.zh.txt)。便携版和 GUI 均支持单边 262144，大图按需分块。便携版需要整图内存。巨图建议用 GUI 或 `ipl-image.exe`。
 
 ## 分支更新
 

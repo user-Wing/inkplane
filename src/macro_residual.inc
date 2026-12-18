@@ -307,7 +307,7 @@
       const double d=rdObjective(blockSse(x,y,64),io.rdBits()-rate);
       note(d,32,type,false,0);
       if (d<score) { score=d; win.snapshot(x,y,64,true,base.state.pos/8); }
-      if ((experiment & X_LONG64) && (!speedBudget || (speedBudget<=2 && type==0))) {
+      if ((experiment & X_LONG64) && (!speedBudget || (speedBudget!=3 && type==0))) {
         base.restore(x,y,64);
         emit(true,32,type,true);
         const double l=rdObjective(blockSse(x,y,64),io.rdBits()-rate);

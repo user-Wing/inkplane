@@ -87,9 +87,9 @@ static std::unique_ptr<entropy::Tables> tables(std::ifstream& f,UINT expected) {
 }
 
 #ifdef IPL_LINALG
-constexpr char FullProfile[]="N17L";
+constexpr char FullProfile[]="N17L", GrayProfile[]="N17D", ColorProfile[]="N17R";
 #else
-constexpr char FullProfile[]="N17B";
+constexpr char FullProfile[]="N17B", GrayProfile[]="N17G", ColorProfile[]="N17C";
 #endif
 struct Header {
     char magic[4]={'N','1','7',FullProfile[3]};
@@ -118,6 +118,11 @@ struct Result {
     }
 };
 
+#if defined(_WIN32) && !defined(IPL_WARP)
+#define IPL_TENSOR
+#include "dynamic.h"
+#endif
+
 class Codec {
     Engine engine;
     std::unique_ptr<entropy::Tables> zt,yt;
@@ -126,6 +131,36 @@ class Codec {
     bool fast=false, smallGpu=false;
     UINT start=0,quant=0,synthesis=0;
     std::vector<UINT> selects;
+    UINT rgbBytes=RGB,zCount=ZN,yCount=YN;
+    void indexPasses() {
+        auto& ops=engine.passes;
+        selects.clear();
+        for(UINT i=0;i<ops.size();++i) {
+            if(ops[i].kernel==16) quant=i;
+            if(ops[i].kernel==5) start=i;
+            if(ops[i].kernel==3) selects.push_back(i);
+        }
+        require(start>quant && selects.size()==11 && ops.back().kernel==8,"wrong graph");
+        synthesis=selects.back()+2;
+    }
+#ifdef IPL_TENSOR
+    std::vector<Pass> full;
+    UINT activeW=0,activeH=0,activeChannels=0;
+    void resize(UINT w,UINT h,UINT channels) {
+        if(w==activeW && h==activeH && channels==activeChannels) return;
+        require((!w && !h) || (w && h && w<=3840 && h<=2160),"invalid tensor canvas");
+        if(full.empty()) full=engine.passes;
+        engine.passes=w?tensorSchedule(full,w,h,channels):full;
+        indexPasses();
+        auto a=engine.passes[start].args;
+        UINT area=a[0]*a[1];
+        zCount=256*area;
+        yCount=320*16*area;
+        rgbBytes=w?((w*h*channels+1)/2)*4:RGB;
+        for(UINT i=0;i<zCount;++i) zi[i]=i/area;
+        activeW=w; activeH=h; activeChannels=channels;
+    }
+#endif
 public:
     Codec(const fs::path& dir,UINT mode,bool low,bool reduced):zi(ZN),packet(2*YN/8),latent(YN) {
 #ifdef IPL_LINALG
@@ -161,13 +196,7 @@ public:
             }
             ops.swap(chunks);
         }
-        for(UINT i=0;i<ops.size();++i) {
-            if(ops[i].kernel==16) quant=i;
-            if(ops[i].kernel==5) start=i;
-            if(ops[i].kernel==3) selects.push_back(i);
-        }
-        require(start>quant && selects.size()==11 && ops.back().kernel==8,"wrong graph");
-        synthesis=selects.back()+2;
+        indexPasses();
         auto& d=engine.info;
 #if defined(IPL_LINALG)
         constexpr auto backend="d3d12-linalg";
@@ -180,25 +209,35 @@ public:
 #else
         constexpr auto backend="d3d12";
 #endif
-        std::cout<<std::fixed<<std::setprecision(4)<<"{\"backend\":\""<<backend<<"\",\"adapter\":\""<<engine.d.adapter_name
+        std::cout<<std::fixed<<std::setprecision(4)<<"{"
+#ifdef IPL_TENSOR
+                 <<"\"tensor_version\":"<<(!fast?1:0)<<","
+#endif
+                 <<"\"backend\":\""<<backend<<"\",\"adapter\":\""<<engine.d.adapter_name
                  <<"\",\"mode\":"<<mode<<",\"device_ms\":"<<d.device<<",\"pso_ms\":"<<d.psos
                  <<",\"alloc_ms\":"<<d.allocate<<",\"staging_ms\":"<<d.fileRead<<",\"upload_ms\":"<<d.upload
                  <<",\"resident_bytes\":"<<d.residentBytes<<",\"budget_bytes\":"<<d.localBudget<<"}"<<std::endl;
     }
 
-    Bytes run(bool encode,const Bytes& input,Result& stats,UINT step=100) {
+    Bytes run(bool encode,const Bytes& input,Result& stats,UINT step=100,UINT w=0,UINT h=0,UINT channels=0) {
+#ifdef IPL_TENSOR
+        resize(w,h,channels);
+#endif
+        const UINT RGB=rgbBytes,ZN=zCount,YN=yCount;
+        if(encode) require(input.size()==RGB,"wrong tensor length");
         double begin=now_ms();
         engine.encoding=encode;
         auto& ops=engine.passes;
         Header hdr;
-        if(fast) hdr.magic[3]='F';
+        const char* profile=w?(channels==3?ColorProfile:GrayProfile):fast?"N17F":FullProfile;
+        hdr.magic[3]=profile[3];
         if(!encode) {
             require(input.size()>=sizeof(hdr),"short stream");
             std::memcpy(&hdr,input.data(),sizeof(hdr));
             step=hdr.zBytes>>ZBits;
             if(!step) step=100;
             hdr.zBytes&=(1u<<ZBits)-1;
-            require(!std::memcmp(hdr.magic,fast?"N17F":FullProfile,4) && sizeof(hdr)+size_t(hdr.zBytes)+hdr.yBytes==input.size(),
+            require(!std::memcmp(hdr.magic,profile,4) && sizeof(hdr)+size_t(hdr.zBytes)+hdr.yBytes==input.size(),
                     "expected matching native profile, not legacy IPB");
             require(digest(input.data()+sizeof(hdr),hdr.zBytes+hdr.yBytes)==hdr.payload,"payload mismatch");
         }
@@ -334,6 +373,31 @@ int main(int argc,char** argv) try {
             auto step=encodeStep(job);
             bool encode=job=="encode";
             require((encode || job=="decode") && a<b && b!=std::string::npos,"expected action TAB input TAB output");
+#ifdef IPL_TENSOR
+            if(!reduced && line[a+1]=='@') {
+                UINT w=0,h=0,n=0,channels=0;
+                require(sscanf(line.c_str()+a+2,"%u,%u,%u,%u",&w,&h,&n,&channels)==4 &&
+                        (channels==1 || channels==3) &&
+                        w && h && w<=3840 && h<=2160 && n && n<=64u*1024*1024,"tensor job bounds");
+                auto name=line.substr(b+1);
+                require(name.rfind("IPL17-",0)==0,"invalid mapping name");
+                std::unique_ptr<void,decltype(&CloseHandle)> mapping(
+                    OpenFileMappingA(FILE_MAP_ALL_ACCESS,FALSE,name.c_str()),CloseHandle);
+                require(bool(mapping),"open shared tensor");
+                std::unique_ptr<void,decltype(&UnmapViewOfFile)> view(
+                    MapViewOfFile(mapping.get(),FILE_MAP_ALL_ACCESS,0,0,64u*1024*1024),UnmapViewOfFile);
+                require(bool(view),"map shared tensor");
+                auto data=static_cast<unsigned char*>(view.get());
+                Result stats;
+                auto output=codec.run(encode,Bytes(data,data+n),stats,step,w,h,channels);
+                require(output.size()<=64u*1024*1024,"tensor output too large");
+                std::memcpy(data,output.data(),output.size());
+                std::cout<<"{\"file_ms\":"<<now_ms()-begin<<",\"bytes\":"<<output.size();
+                stats.print(job.c_str());
+                std::cout<<"}"<<std::endl;
+                continue;
+            }
+#endif
             auto src=fs::u8path(line.substr(a+1,b-a-1)),dst=fs::u8path(line.substr(b+1));
             require(!fs::exists(dst),"output already exists");
             Result stats;

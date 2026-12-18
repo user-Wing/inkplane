@@ -1,5 +1,7 @@
 """IPL17 workers and the P1 neural base + traditional joint restoration layer."""
 import json
+import mmap
+import uuid
 from pathlib import Path
 import shutil
 import struct
@@ -14,8 +16,14 @@ WORKERS = {
 BUILD = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent / "build"
 FFMPEG = "ffmpeg"
 PROFILES = (b"N17L", b"N17B", b"N17F")
+GRAY_PROFILES = (b"N17D", b"N17G")
+COLOR_PROFILES = (b"N17R", b"N17C")
 MAGICS = (*PROFILES, b"IPJ1", b"IPJ2", b"IPN1")
 W, H = 3840, 2160
+
+
+class TensorWorkerError(RuntimeError):
+    pass
 
 
 class Session:
@@ -28,6 +36,8 @@ class Session:
         self.process = self.backend = self.profile = None
         self.unavailable = set()
         self.convert = convert
+        self.tensor_version = 0
+        self.mapping = None
 
     def choices(self):
         if self.requested:
@@ -41,7 +51,18 @@ class Session:
         if self.batch:
             (self.batch / "linalg-unavailable").touch()
 
+    def drop_failed(self):
+        if self.backend == "d3d12-linalg":
+            self.disable_linalg()
+        else:
+            self.unavailable.add(self.backend)
+        self.close()
+
     def close(self):
+        if self.mapping is not None:
+            self.mapping.close()
+            self.mapping = None
+        self.tensor_version = 0
         if self.process:
             try:
                 self.process.stdin.close()
@@ -66,7 +87,9 @@ class Session:
                     [BUILD / "neural" / WORKERS[device], "session-fast" if profile == b"N17F" else "session"],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
                 line = self.process.stdout.readline()
-                if line and json.loads(line)["backend"] == device:
+                ready = json.loads(line) if line else {}
+                if ready.get("backend") == device:
+                    self.tensor_version = ready.get("tensor_version", 0)
                     self.backend = device
                     self.profile = profile or (b"N17L" if device == "d3d12-linalg" else b"N17B")
                     return
@@ -77,6 +100,37 @@ class Session:
             if not profile and not self.requested and device == "d3d12-linalg":
                 self.disable_linalg()
         raise RuntimeError("No compatible N17 worker: " + (", ".join(errors) or "device/profile mismatch"))
+
+    def tensor(self, job, w, h, data, channels=1):
+        profile = None
+        if job == "decode":
+            profiles = COLOR_PROFILES if channels == 3 else GRAY_PROFILES
+            if data[:4] not in profiles:
+                raise ValueError("Invalid dynamic N17 profile")
+            profile = b"N17L" if data[:4] == profiles[0] else b"N17B"
+        self.start(profile)
+        if self.tensor_version != 1:
+            raise RuntimeError("Dynamic N17 requires an updated compatible GPU worker")
+        if self.mapping is None:
+            self.tag = "IPL17-" + uuid.uuid4().hex
+            self.mapping = mmap.mmap(-1, 64 << 20, tagname=self.tag)
+        n = len(data)
+        if n > len(self.mapping):
+            raise ValueError("Oversized tensor packet")
+        self.mapping[:n] = data
+        if job != "decode":
+            n = (n+3) & ~3
+        try:
+            self.process.stdin.write(f"{job}\t@{w},{h},{n},{channels}\t{self.tag}\n")
+            self.process.stdin.flush()
+            line = self.process.stdout.readline()
+        except BrokenPipeError:
+            line = ""
+        result = json.loads(line) if line else {}
+        size = result.get("bytes", 0)
+        if not 0 < size <= len(self.mapping) or job.split(":")[0] not in result:
+            raise TensorWorkerError(f"N17 dynamic worker failed during {job}")
+        return self.mapping[:size]
 
     def run(self, job, src, dst):
         if self.external:
@@ -100,11 +154,7 @@ class Session:
             # Some drivers fail at first dispatch, after worker initialization.
             if profile or self.requested or dst.exists() or self.backend == "cpu":
                 raise RuntimeError(f"N17 {self.backend} failed during {job}")
-            if self.backend == "d3d12-linalg":
-                self.disable_linalg()
-            else:
-                self.unavailable.add(self.backend)
-            self.close()
+            self.drop_failed()
 
 
 def convert(src, dst, w, h, to_rgb=False):
@@ -164,7 +214,7 @@ def unpack(packet):
     w, h, n = struct.unpack_from("<HHI", buf, 4)
     end = 12 + n + (0 if buf[:4] == b"IPN1" else 468)
     residual = buf[end:-4]
-    if not (1 <= w <= W and 1 <= h <= H and 428 <= n <= 128 << 20 and buf[12:16] in PROFILES
+    if not (1 <= w <= W and 1 <= h <= H and 428 <= n <= 128 << 20 and buf[12:16] in (*PROFILES, *COLOR_PROFILES)
             and len(buf) >= end + 4 and bool(residual) == (buf[:4] == b"IPJ2")
             and (not residual or residual[:4] in (b"ICR3", b"ICR4"))
             and zlib.crc32(buf[4:-4]) == int.from_bytes(buf[-4:], "little")):
@@ -184,24 +234,37 @@ def reconstruct(session, base, work, w, h):
     return rgb
 
 
-def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual):
-    ref, packed = source, work / "input.rgb16"
+def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, *, dynamic=False):
+    ref = source
     if not rgb:
         source = work / "source.rgb16"
         session.convert(ref, source, w, h, True)
-    if (w, h) == (W, H) and source.suffix == ".rgb16":
-        packed = source
+    step = q if q >= 25 else 100
+    if dynamic and not session.external:
+        session.start(None)
+    if dynamic and session.tensor_version == 1:
+        data = session.tensor(f"encode:{step}", w, h, source.read_bytes(), 3)
+        if not joint:
+            pack(output, w, h, data)
+            return
+        rec = work / "reconstructed.rgb16"
+        rec.write_bytes(session.tensor("decode", w, h, data, 3)[:6*w*h])
     else:
-        raster(source, packed, w, h, True)
-    base = work / "base.n17"
-    session.run("encode" if q == 100 or q < 25 else f"encode:{q}", packed, base)
-    if not joint:
-        if (w, h) == (W, H):
-            base.replace(output)
+        packed = work / "input.rgb16"
+        if (w, h) == (W, H) and source.suffix == ".rgb16":
+            packed = source
         else:
-            pack(output, w, h, base.read_bytes())
-        return
-    rec = reconstruct(session, base, work, w, h)
+            raster(source, packed, w, h, True)
+        base = work / "base.n17"
+        session.run("encode" if step == 100 else f"encode:{step}", packed, base)
+        if not joint:
+            if (w, h) == (W, H):
+                base.replace(output)
+            else:
+                pack(output, w, h, base.read_bytes())
+            return
+        data = base.read_bytes()
+        rec = reconstruct(session, base, work, w, h)
     if rgb:
         ref = work / "source.yuv"
         session.convert(source, ref, w, h)
@@ -214,14 +277,18 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual):
         subprocess.run([BUILD / "ink-d3d.exe", "apply-joint", str(w), str(h), yuv, side, filtered], check=True)
         blend(ref, filtered, diff, w, h, False)
         residual = encode_residual(diff)
-    pack(output, w, h, base.read_bytes(), side.read_bytes(), residual)
+    pack(output, w, h, data, side.read_bytes(), residual)
 
 
 def decode(session, packet, output, work, workers):
     w, h, data, side, residual = unpack(packet)
-    base = work / "base.n17"
-    base.write_bytes(data)
-    rec = reconstruct(session, base, work, w, h)
+    if data[:4] in COLOR_PROFILES:
+        rec = work / "reconstructed.rgb16"
+        rec.write_bytes(session.tensor("decode", w, h, data, 3)[:6*w*h])
+    else:
+        base = work / "base.n17"
+        base.write_bytes(data)
+        rec = reconstruct(session, base, work, w, h)
     if not side:
         rec.replace(output)
         return True

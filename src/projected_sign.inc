@@ -143,6 +143,7 @@
         const int fit=smooth->estimate(pr,16);
         chance=clampi(ctx->estimate((fit*3+pr+2)/4,56),1,4095);
       }
+      if (ac.rankedFirst) {ac.prior29=pr;ac.prior30=chance;}
       AC::Counts* pigment[2]{};
       if (ink) {
         I cost[2]{},norm[2]{};
@@ -173,7 +174,68 @@
           chance=clampi((chance+3*pigment[n]->estimate(chance,32)+2)/4,1,4095);
         }
       }
+      // Test continuity of the first derivative across the decoded seam.
+      // Use both normals. The two polarities change the innermost sample
+      // by exactly +/-wave. Clamp the effect of a single hard step.
+      AC::BiasCount* seam=nullptr;
+      const int before=chance;
+      if (ac.rankedFirst) ac.prior32=ac.prior33=before;
+      if (ac.continuation && tv && !large && !groupMacro && x>=0 && y>=0 &&
+          x+bw<=this->w && y+bh<=this->h && (x>=2 || y>=2)) {
+        I delta=0,mass=0;
+        const auto add=[&](int k,int a,int b) {
+          const I residual=plane[k]-scale*(2*a-b);
+          delta+=abs(residual-wave[k])-abs(residual+wave[k]);
+          mass+=abs(wave[k]);
+        };
+        if (x>=2) for (int r=0;r<bh;++r) add(r*bw,ref(x-1,y+r),ref(x-2,y+r));
+        if (y>=2) for (int s=0;s<bw;++s) add(s,ref(x+s,y-1),ref(x+s,y-2));
+        const int v=clampi(int(3*delta/(1+mass)),-5,5);
+        const int code=(5+(flip?-v:v))+11*((chance>>9)+8*int(m>qs[idx]));
+        if (ac.continuity.empty()) ac.continuity.resize(176);
+        seam=&ac.continuity[code];
+        chance=seam->predict(chance,24);
+      }
+      if (ac.gradient) {
+        ac.haveVotes=tv;
+        if (tv) {
+          // Only earlier signs contribute to plane. Compare both signs of
+          // this wave at hard and soft edges, diagonals, bends and seams.
+          I score[6]{},weight[6]{};
+          const I floor=I(qs[idx])*scale/8;
+          const auto test=[&](int n,I d,I z) {
+            score[n]+=abs(d-z)-abs(d+z);
+            weight[n]+=abs(z);
+          };
+          for (int r=0;r<bh;++r) for (int s=0;s<bw;++s) {
+            const int k=r*bw+s;
+            const auto edge=[&](int i) {
+              const I d=plane[k]-plane[i],z=wave[k]-wave[i];
+              const I gate=max(floor,abs(z));
+              if (abs(d)>8*gate) test(0,d,z);
+              if (abs(d)<2*gate) test(3,d,z);
+              if (abs(d)>2*gate) test(5,d,z);
+            };
+            if (s) edge(k-1);
+            else if (x) test(4,plane[k]-I(scale)*ref(x-1,y+r*sy+sy/2),wave[k]);
+            if (r) edge(k-bw);
+            else if (y) test(4,plane[k]-I(scale)*ref(x+s*sx+sx/2,y-1),wave[k]);
+            if (r && s) test(2,plane[k]-plane[k-bw-1],wave[k]-wave[k-bw-1]);
+            if (r && s+1<bw) test(2,plane[k]-plane[k-bw+1],wave[k]-wave[k-bw+1]);
+            if (s && r && s+1<bw && r+1<bh) {
+              const auto lap=[&](const I* p) {return 4*p[k]-p[k-1]-p[k+1]-p[k-bw]-p[k+bw];};
+              test(1,lap(plane),lap(wave));
+            }
+          }
+          const int group=8*int(!u || !v)+16*int(m>qs[idx]);
+          for (int n=0;n<6;++n) {
+            const I z=(flip ? -score[n] : score[n])*(bw+bh)/(weight[n]+1);
+            ac.voteKey[n]=group+((16+int(clamp<I>(z,-15,15)))>>2);
+          }
+        }
+      }
       const int bit=ac.bitCore(cxSign(idx),int(co[idx]<0)^flip,chance);
+      if (seam) seam->add(before,bit);
       for (auto* p:pigment) if (p) p->add(bit);
       if (ctx) {
         ctx->add(bit);smooth->add(bit);

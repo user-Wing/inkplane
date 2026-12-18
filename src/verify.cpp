@@ -117,8 +117,24 @@ static void checkRgb(int w,int h,std::mt19937& rng) {
     analyzeD3d(backend,rgb.data(),rgb.size(),activity,raw.data());
     if (raw!=referenceBytes || std::memcmp(expected.data(),activity.data.data(),expected.size()*sizeof(Cell)))
       throw std::runtime_error("RGB split or activity mismatch on "+backend);
-    if (!lines.empty() && std::memcmp(lines.data(),activity.fine.data(),lines.size()*sizeof(FineLine)))
+    if (!lines.empty() && std::memcmp(lines.data(),activity.fine.data(),lines.size()*sizeof(FinePair)))
       throw std::runtime_error("RGB and native fine-line results differ on "+backend);
+  }
+}
+
+static void checkFinePair() {
+  Activity frame(16,8);
+  frame.prepareFine({41,27,23});
+  for (uint32_t bit=1; bit<(1u<<23); bit<<=1) {
+    const FineLine a{bit,bit & 0xfffffu}, b{~bit & 0x7fffffu,~bit & 0xfffffu};
+    const uint64_t tail=uint64_t(a.levels) | (uint64_t(b.geometry)<<20) | (uint64_t(b.levels)<<44);
+    frame.fine[1]={a.geometry,uint32_t(tail),uint32_t(tail>>32)};
+    for (bool second:{false,true}) {
+      const auto got=frame.lineAt(0,8,0,8,8,second);
+      const auto want=second ? b : a;
+      if (got.geometry!=want.geometry || got.levels!=want.levels)
+        throw std::runtime_error("fine pair round-trip mismatch");
+    }
   }
 }
 
@@ -150,7 +166,12 @@ static void checkFine(int bw,int bh,int axis,int slope,int span,bool flat) {
       auto p=frame.planes[plane];
       const int ox=(p.width/bw-1)*bw, oy=(p.height/bh-1)*bh;
       const auto line=frame.lineAt(plane,ox,oy,bw,bh);
-      if (flat && !line.levels) continue;
+      if (flat) {
+        const auto other=frame.lineAt(plane,ox,oy,bw,bh,true);
+        if (line.geometry || line.levels || other.geometry || other.levels)
+          throw std::runtime_error("nonempty fine pair for flat block");
+        continue;
+      }
       double s=0, ss=0, sy=0, syy=0, sfy=0, err=0;
       const int c0=line.levels&1023, c1=line.levels>>10, n=bw*bh;
       for (int j=0; j<bh; ++j) for (int i=0; i<bw; ++i) {
@@ -160,7 +181,7 @@ static void checkFine(int bw,int bh,int axis,int slope,int span,bool flat) {
       }
       const double det=ss-s*s/n, delta=det>0 ? (sfy-s*sy/n)/det : 0;
       const double lo=(sy-s*delta)/n, hi=lo+delta;
-      if (flat || !line.levels || (line.span()>0)!=(span>0) || err>0.075*(syy-sy*sy/n) ||
+      if (!line.levels || (line.span()>0)!=(span>0) || err>0.075*(syy-sy*sy/n) ||
           std::abs(c0-std::clamp(lo,0.0,1023.0))>1 || std::abs(c1-std::clamp(hi,0.0,1023.0))>1) {
         std::fprintf(stderr,"%s plane %d %dx%d axis %d slope %d span %d -> axis %d a %d slope %d span %d relative SSE %.4f\n",
                      api.c_str(),plane,bw,bh,axis,slope,span,line.axis(),line.intercept(),line.slope(),line.span(),err/std::max(1.0,syy-sy*sy/n));
@@ -188,8 +209,50 @@ static void checkAlphaViewport() {
   if (got!=expected) throw std::runtime_error("alpha-only viewport or repeated edge mismatch");
 }
 
+static void checkIntraMatrix() {
+  const char* request=std::getenv("INK_D3D12_LINALG");
+  if (!request || std::strcmp(request,"1")) return;
+  constexpr int w=131,h=65;
+  Activity frame(w,h);
+  frame.rankIntra=true;
+  frame.prepareFine({32,32,32},true);
+  std::mt19937 rand(21);
+  std::vector<uint16_t> src(w*h+2*((w+1)/2)*((h+1)/2));
+  for (auto& p:src) p=rand()%1024;
+  analyzeD3d("d3d12",reinterpret_cast<const uint8_t*>(src.data()),src.size()*2,frame);
+  auto pixel=[&](int x,int y){return int(src[std::clamp(y,0,h-1)*w+std::clamp(x,0,w-1)]);};
+  constexpr int slope[]={-8,-5,-2,0,2,5,8,12};
+  for (int y=0;y<h;y+=8) for (int x=0;x<w;x+=8) {
+    const auto cell=frame.data[y/8*((w+7)/8)+x/8];
+    if ((cell.bounds>>16)-(cell.bounds&65535)<4) continue;
+    std::array<std::pair<int,int>,16> scores;
+    for (int k=0;k<16;++k) {
+      int a[16];
+      for (int i=0;i<16;++i) {
+        const int u=2*(i%4)+1,v=2*(i/4)+1;
+        const int z=std::max(-8,8*(k<8?u:v)-slope[k%8]*((k<8?v:u)+1));
+        auto edge=[&](int j){return k<8?pixel(x+j,y-1):pixel(x-1,y+j);};
+        a[i]=pixel(x+u,y+v)-((edge(z>>3)*(8-(z&7))+edge((z>>3)+1)*(z&7)+4)>>3);
+      }
+      for (int n=1;n<16;n*=2) for (int i=0;i<16;++i) if (!(i&n)) {
+        const int r=a[i],s=a[i+n]; a[i]=r+s; a[i+n]=r-s;
+      }
+      int sum=0;
+      for (int c:a) sum+=std::abs(c);
+      scores[k]={sum,k+1};
+    }
+    std::sort(scores.begin(),scores.end());
+    for (int k=0;k<2;++k)
+      if (int((cell.detail>>(10+16*k))&31)!=scores[k].second)
+        throw std::runtime_error("LinAlg SATD shortlist mismatch");
+  }
+  std::puts("LinAlg intra directions matched scalar Walsh-Hadamard");
+}
+
 int main() {
   try {
+    checkIntraMatrix();
+    checkFinePair();
     checkAlphaViewport();
     std::mt19937 rng(712);
     checkForward(rng);

@@ -5,6 +5,14 @@
 float sample_down(uint k,uint p) {
     uint x=(p%width)*2, y=(p/width)*2;
     if (kind==4) {
+        if(p0) {
+            int sx=int(x+(k&3))-1, sy=int(y+((k>>2)&3))-1;
+            if(uint(sx)>=2*width || uint(sy)>=2*height) return 0;
+            uint u=uint(clamp(sx-int((2*width-p0)/2),0,int(p0)-1));
+            uint v=uint(clamp(sy-int((2*height-p1)/2),0,int(p1)-1));
+            uint index=(v*p0+u)*p2+(p2==3?k/16:0);
+            return bf16(float((input.Load((index>>1)*4)>>((index&1)*16))&65535)/65535.0);
+        }
         int u=int(x+(k&3))-1, v=int(y+((k>>2)&3))-73;
         if (uint(u)>=3840 || uint(v)>=2160) return 0;
         uint i=(v*3840+u)*3+k/16;
@@ -51,7 +59,7 @@ void quant_z(uint3 t:SV_DispatchThreadID) {
 void quant_y(uint3 t:SV_DispatchThreadID) {
     uint pixels=width*height,p=t.x,c=t.y;
     if(p>=pixels) return;
-    uint slot=constants.Load(base+4*((c/40)*pixels+p));
+    uint slot=constants.Load(base+4*mask_address(c/40,p));
     uint src=(slot*cin+c)*pixels+p;
     float gain=p2 ? asfloat(p2) : 1.0;
     float scale=asfloat(input.Load(src*4))*gain;

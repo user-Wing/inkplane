@@ -127,6 +127,125 @@
     return !k?0:k<=2*m?(k&1)?(k+1)/2:-k/2:hi>=-lo?k-m:m-k;
   }
 
+  // The formerly transmitted slope and intercept retain their exact
+  // domains. Score all possible Q3 crossings of the reconstructed L.
+  int stepIndex(AC& coder,int x,int y,int bw,int bh,const StepGeom& p,
+                int value,int prediction,int cls,int base,bool peer) const {
+    const int len=p.axis ? bh : bw,other=p.axis ? bw : bh;
+    const int u0=p.axis ? y : x,v0=p.axis ? x : y;
+    const auto sample=[&](int u,int v) {return ref(x+(p.axis?v:u),y+(p.axis?u:v));};
+    const int kind=int(p.band)+2*int(peer);
+    const auto bin=[](int d) {
+      d=abs(d);
+      int k=0;
+      while (d>=8) {d>>=1; ++k;}
+      return k ? 7+k : d;
+    };
+    if (!cls) {
+      // Estimate flow in the two complete lines that precede this block.
+      I sum=0,sq=0;
+      if (u0>=2) for (int i=1;i<other;++i) {
+        const int a=sample(-1,i),b=sample(-1,i-1),c=sample(-2,i),d=sample(-2,i-1);
+        const int du=a+b-c-d,dv=a+c-b-d;
+        sum+=I(du)*dv; sq+=I(dv)*dv;
+      }
+      const int slope=clampi(rnd(-8*sum,sq+I(q)*q),-8,8);
+      struct Candidate { int mass,key[5]; } pool[17];
+      for (int s=-8;s<=8;++s) {
+        auto& t=pool[s+8];
+        t.mass=(1<<20)/17;
+        t.key[0]=s+8;
+        t.key[1]=bin(s-prediction)+16*kind;
+        t.key[2]=bin(s-slope)+16*int(sq>4*I(q)*q);
+        t.key[3]=abs(s)+9*int(p.band);
+        t.key[4]=s+8+17*int(len>other);
+      }
+      constexpr int prior[]={3,3,5,6,8};
+      return indexTemplate(coder,coder.slopeCounts,64,prior,pool,17,value+8,base)-8;
+    }
+    int rise[16]{},side[16]{},rmax=max(1,q),smax=max(1,q);
+    if (u0) for (int i=1;i<other;++i) {
+      rise[i]=abs(sample(-1,i)-sample(-1,i-1)); rmax=max(rmax,rise[i]);
+    }
+    if (v0) for (int i=1;i<len;++i) {
+      side[i]=abs(sample(i,-1)-sample(i-1,-1)); smax=max(smax,side[i]);
+    }
+    const int lo=-8*len,n=16*len+8*other+1;
+    const int turn=p.slope*(len-1);
+    struct Candidate { int mass,key[8]; } pool[385];
+    for (int i=0;i<n;++i) {
+      auto& t=pool[i];
+      const int a=lo+i,center=2*a+turn-8*(other-1);
+      int entering=0,across=0,visible=0;
+      for (int k=1;k<other;++k) {
+        const int delta=abs(a-p.slope-(8*k-4));
+        entering=max(entering,rise[k]*(16-delta));
+      }
+      for (int k=1;k<len;++k) {
+        const int delta=abs(2*(a+8)+p.slope*(2*k-1));
+        across=max(across,side[k]*(24-delta));
+      }
+      for (int k=0;k<len;++k) visible+=unsigned(a+p.slope*k)<unsigned(8*other);
+      t.mass=(1<<20)/n;
+      t.key[0]=clampi(center/other,-15,15)+15+32*int(p.band);
+      t.key[1]=8*visible/len+9*int(p.band);
+      t.key[2]=bin(a-prediction)+16*kind;
+      t.key[3]=entering/rmax+17*int(p.band);
+      t.key[4]=across/smax+25*int(p.band);
+      t.key[5]=(i&7)+8*(int(!p.slope)+2*kind);
+      t.key[6]=int(center<0)+2*int(a<prediction)+4*bin(a-prediction);
+      t.key[7]=int(a<0)+2*int(a>8*(other-1))+4*bin(a);
+    }
+    constexpr int prior[]={1,2,2,2,3,4,5,6};
+    return lo+indexTemplate(coder,coder.phaseCounts,64,prior,pool,n,value-lo,base);
+  }
+  // The color domain is the exact quantized interval of a STEP anchor.
+  // With foreground known, antialiased pixels of the incoming L give a
+  // one-variable least-squares estimate of the other component.
+  int stepColorIndex(AC& coder,int x,int y,int bw,int bh,const StepGeom& p,
+                     int which,int anchor,int other,int value,int prediction,int ctx) const {
+    const int s=stepQuant(),lo=-(anchor/s),n=(mx-anchor)/s-lo+1;
+    int line[32],samples=0;
+    I dot=0,energy=0;
+    const auto sample=[&](int i,int j) {
+      int t=stepWeight(p,p.axis ? j : i,p.axis ? i : j);
+      if (!which) t=256-t;
+      const int v=ref(x+i,y+j);
+      if (t>=192) line[samples++]=v;
+      dot+=I(t)*(256*v-(256-t)*other);
+      energy+=t*t;
+    };
+    if (x) for (int j=0;j<bh;++j) sample(-1,j);
+    if (y) for (int i=0;i<bw;++i) sample(i,-1);
+    const int fit=energy?clampi(rnd(dot,energy),0,mx):anchor;
+    const int pair=2*which+int(samples!=0);
+    const auto bin=[](int d) {
+      d=abs(d);
+      int k=0;
+      while (d>=8) {d>>=1; ++k;}
+      return k ? 7+k : d;
+    };
+    struct Candidate { int mass,key[8]; } pool[1024];
+    int total=0;
+    for (int i=0;i<n;++i) {
+      const int level=i+lo,d=level-prediction,c=anchor+level*s;
+      auto& t=pool[i];
+      total+=(t.mass=max(1,(1<<18)/(4+d*d)));
+      int near=mx;
+      for (int k=0;k<samples;++k) near=min(near,abs(c-line[k]));
+      t.key[0]=bin(d)+16*pair;
+      t.key[1]=bin(level)+16*pair;
+      t.key[2]=bin(near/s)+16*which;
+      t.key[3]=bin((c-fit)/s)+16*pair;
+      t.key[4]=bin(min(c,mx-c)/s)+16*int(c>=512);
+      t.key[5]=bin((c-other)/s)+16*pair;
+      t.key[6]=int(c>other)+2*int(anchor>other)+4*bin((anchor-other)/s);
+      t.key[7]=int((anchor-other)*level>0)+2*int(which)+4*bin(level);
+    }
+    for (int i=0;i<n;++i) pool[i].mass=max(1,int((I(pool[i].mass)<<20)/total));
+    constexpr int prior[]={3,3,3,3,4,4,6,6};
+    return lo+indexTemplate(coder,coder.inkCounts,64,prior,pool,n,value-lo,ctx);
+  }
   struct StepRecord { StepGeom shape; std::array<int,2> color; };
   StepRecord stepParameters(AC& coder, int x, int y, int bw, int bh, int dc, int cls,
                             StepGeom p, const StepPeers& peers, bool model) const {
@@ -151,6 +270,8 @@
     const auto equal = [&] { return ref && p.slope == ref->shape.slope && p.a == ref->shape.a && p.span == ref->shape.span; };
     auto delta = [&](int value, int prediction, int lo, int hi, int group) {
       const int ctx=start+24*group;
+      if (coder.phaseTemplate && group<=1)
+        return stepIndex(coder,x,y,bw,bh,p,value,prediction,group,ctx,ref!=nullptr);
       if (stepMode==2) {
         prediction=clampi(prediction,lo,hi);
         const uint32_t hint=1u+p.axis+2u*(cls+4u*(int(p.band)+2u*(int(peers.count==2)+2u*int(group==4 && p.l0!=0))));
@@ -180,9 +301,11 @@
     const int s = stepQuant();
     NtPhaseScope ntColors(coder.ntTrace, ntStepColors);
     const int cPred0=ref?stepLevel(ref->c0,a[0]):0, cPred1=ref?stepLevel(ref->c1,a[1]):0;
-    p.l0 = delta(p.l0,cPred0,-a[0] / s,(mx-a[0]) / s,3);
+    p.l0 = coder.phaseColor ? stepColorIndex(coder,x,y,bw,bh,p,0,a[0],a[1],p.l0,cPred0,start+72)
+                            : delta(p.l0,cPred0,-a[0] / s,(mx-a[0]) / s,3);
     const int joint=stepMode==2?clampi(rnd(p.l0-cPred0,2),-2,2):0;
-    p.l1 = delta(p.l1,cPred1+joint,-a[1] / s,(mx-a[1]) / s,4);
+    p.l1 = coder.phaseColor ? stepColorIndex(coder,x,y,bw,bh,p,1,a[1],a[0]+s*p.l0,p.l1,cPred1,start+96)
+                            : delta(p.l1,cPred1+joint,-a[1] / s,(mx-a[1]) / s,4);
     const int c0 = a[0] + s * p.l0, c1 = a[1] + s * p.l1;
     ck(c0 != c1);
     return {p, {c0, c1}};
@@ -193,15 +316,17 @@
     AC* dest = io.mirror;
     // Only a step-model switch changes the number and meaning of parameter
     // bits. Mirror other commands normally; this one re-emits the record.
-    const bool reemit=stepMirrorTools || (dest && dest->stepSyntax!=io.stepSyntax);
+    const bool reemit=stepMirrorTools || (dest && (dest->nextMirror || dest->phaseTemplate || dest->stepSyntax!=io.stepSyntax));
     if (reemit) io.mirror = nullptr;
     const StepRecord record = stepParameters(io, x, y, bw, bh, dc, cls, p, peers, railTools & T_STEP_MODEL);
     io.mirror = dest;
     if (reemit) {
       ck(dest);
-      const auto mirror = stepParameters(*dest, x, y, bw, bh, dc, cls, record.shape, peers,
-                                         (stepMirrorTools?stepMirrorTools:railTools) & T_STEP_MODEL);
-      ck(mirror.color == record.color);
+      for (AC* dst=dest;dst;dst=dst->nextMirror) {
+        const auto mirror = stepParameters(*dst, x, y, bw, bh, dc, cls, record.shape, peers,
+                                           (stepMirrorTools?stepMirrorTools:railTools) & T_STEP_MODEL);
+        ck(mirror.color == record.color);
+      }
     }
     if (rectDiag) stepParameterBits += io.cost[B_GEOM] - prior;
     const auto& g = record.shape;

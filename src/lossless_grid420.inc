@@ -13,13 +13,20 @@ using Plane = vector<int16_t>;
 constexpr int nc = 24;
 using Planes = array<Plane, 6>;
 
+template <class F>
+void parallel(int count, int workers, F work) {
+  vector<Job> jobs(count);
+  runJobs(jobs, workers, [&](Job& j) { work(int(&j - jobs.data())); }, 0, count);
+}
+
 void estimate(const uint16_t* p, int w, int h, Planes& planes) {
   for (int i = 0; i < w * h; ++i) planes[0][i] = int16_t(luma(p + 3 * i));
   const int cw = w / 2, ch = h / 2;
   // Invert the average of both vertical interpolation phases, a diagonally
   // dominant five-tap stencil. The solver is needed only on the encoder.
-  vector<double> q(cw * ch), z, next(q.size());
-  for (int c = 1; c < 3; ++c) {
+  parallel(2, 2, [&](int index) {
+    const int c = 1 + index;
+    vector<double> q(cw * ch), z, next(q.size());
     for (int y = 0; y < ch; ++y) {
       for (int x = 0; x < cw; ++x) {
         double a = 0;
@@ -48,13 +55,13 @@ void estimate(const uint16_t* p, int w, int h, Planes& planes) {
       z.swap(next);
     }
     for (int i = 0; i < cw * ch; ++i) planes[c][i] = int16_t(clamp(int(round(z[i])), -1024, 1023));
-  }
+  });
 }
 
 template <bool encode, class Pixel>
-void correct(Pixel* p, int w, int h, Planes& planes) {
+void correct(Pixel* p, int w, int h, Planes& planes, int workers) {
   const int cw = w / 2, ch = h / 2;
-  for (int y = 0; y < h; ++y) {
+  parallel(h, workers, [&](int y) {
     const int dir = y & 1 ? -1 : 1;
     for (int x = 0; x < cw; ++x) {
       auto interp = [&](int c) {
@@ -75,7 +82,7 @@ void correct(Pixel* p, int w, int h, Planes& planes) {
         }
       }
     }
-  }
+  });
 }
 
 template <bool encode, class Code>
@@ -123,8 +130,7 @@ void write(Plane& a, int w, V& out) {
   putLE(out, ans.state, 4);
 }
 
-void read(Plane& a, int w, const V& in, size_t& pos) {
-  ck(in.size() - pos >= nc * alphabet * 2 + 4);
+void read(Plane& a, int w, const V& in, size_t pos) {
   vector<Model> models(nc);
   for (auto& m : models) {
     Counts freq;
@@ -136,10 +142,7 @@ void read(Plane& a, int w, const V& in, size_t& pos) {
   }
   const size_t len = getLE(in, pos, 4);
   pos += 4;
-  ck(len >= 4 && len <= in.size() - pos);
-  V payload(in.begin() + pos, in.begin() + pos + len);
-  pos += len;
-  AnsReader ans(payload, 0);
+  AnsReader ans(in, pos, pos + len);
   walk<false>(a, w, [&](int ctx, unsigned) {
     const auto& m = models[ctx];
     ck(m.cdf.back() == scale);
@@ -151,7 +154,7 @@ void read(Plane& a, int w, const V& in, size_t& pos) {
     if (n) ans.advance(tail, 1, n);
     return unpack(t, tail, n, false);
   });
-  ck(ans.pos == 0 && ans.state == ansFloor);
+  ck(ans.pos == ans.start && ans.state == ansFloor);
 }
 }  // namespace grid420
 
@@ -181,27 +184,42 @@ V packGrid420(const V& raw, int w, int h) {
   for (int c = 0; c < 6; ++c) planes[c].resize((c == 1 || c == 2) ? w * h / 4 : w * h);
   auto* p = reinterpret_cast<const uint16_t*>(raw.data());
   grid420::estimate(p, w, h, planes);
-  grid420::correct<true>(p, w, h, planes);
-  for (int c = 0; c < 6; ++c) grid420::write(planes[c], (c == 1 || c == 2) ? w / 2 : w, out);
+  grid420::correct<true>(p, w, h, planes, 32);
+  array<V, 6> streams;
+  grid420::parallel(6, 6, [&](int c) {
+    grid420::write(planes[c], (c == 1 || c == 2) ? w / 2 : w, streams[c]);
+  });
+  for (const auto& stream : streams) append(out, stream);
   return out;
 }
 
-V unpackGrid420(const V& packet) {
+V unpackGrid420(const V& packet, int workers) {
   ck(packet.size() >= 12 && !memcmp(packet.data(), "ILG1", 4));
   const int w = getLE(packet, 4, 2), h = getLE(packet, 6, 2);
   checkFrame(w, h, 16, 0);
   ck(!(w & 1) && !(h & 1));
+  // Check each frequency table and payload boundary before parallel reads.
   size_t pos = 12;
-  grid420::Planes planes;
-  for (int c = 0; c < 6; ++c) {
-    planes[c].resize((c == 1 || c == 2) ? w * h / 4 : w * h);
-    grid420::read(planes[c], (c == 1 || c == 2) ? w / 2 : w, packet, pos);
-    if (c == 1 || c == 2)
-      for (int a : planes[c]) ck(a >= -1024 && a <= 1023);
+  array<size_t, 6> offsets;
+  for (auto& offset : offsets) {
+    offset = pos;
+    constexpr size_t table = grid420::nc * alphabet * 2;
+    ck(packet.size() - pos >= table + 4);
+    const size_t len = getLE(packet, pos + table, 4);
+    pos += table + 4;
+    ck(len >= 4 && len <= packet.size() - pos);
+    pos += len;
   }
   ck(pos == packet.size());
+  grid420::Planes planes;
+  grid420::parallel(6, workers, [&](int c) {
+    planes[c].resize((c == 1 || c == 2) ? w * h / 4 : w * h);
+    grid420::read(planes[c], (c == 1 || c == 2) ? w / 2 : w, packet, offsets[c]);
+    if (c == 1 || c == 2)
+      for (int a : planes[c]) ck(a >= -1024 && a <= 1023);
+  });
   V raw(size_t(w) * h * 6);
-  grid420::correct<false>(reinterpret_cast<uint16_t*>(raw.data()), w, h, planes);
+  grid420::correct<false>(reinterpret_cast<uint16_t*>(raw.data()), w, h, planes, workers);
   ck(checksum(raw) == getLE(packet, 8, 4));
   return raw;
 }

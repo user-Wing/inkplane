@@ -36,9 +36,8 @@ struct OrientedRow {
     return 3;
   }
 };
-static void fitOrientedY(const V& raw,const uint8_t* source,int w,int h,FilterTable& table,int gradWeight,const vector<uint8_t>* unit=nullptr,int group=0) {
+static void accumulateOrientedY(const V& raw,const uint8_t* source,int w,int h,OrientedSums& sums,int gradWeight,const vector<uint8_t>* unit,int group) {
   constexpr int K=32;
-  I sums[K][K+1]{};
   const auto add=[&](int k,const int* a,int m,const int* b,int v,int weight) {
     if (!weight) return;
     k*=8; m*=8;
@@ -73,6 +72,12 @@ static void fitOrientedY(const V& raw,const uint8_t* source,int w,int h,FilterTa
       }
     }
   }
+}
+static void fitOrientedY(const V& raw,const uint8_t* source,int w,int h,FilterTable& table,int gradWeight,const vector<uint8_t>* unit=nullptr,int group=0,FrontTimes* front=nullptr) {
+  constexpr int K=32;
+  OrientedSums sums{};
+  if (!front || unit || !orientedSums12(*front,raw.data(),w,h,gradWeight,sums))
+    accumulateOrientedY(raw,source,w,h,sums,gradWeight,unit,group);
   double a[K][K+1]{};
   for (int i=0;i<K;++i) {
     for (int j=0;j<=K;++j) a[i][j]=double(sums[i][j]);

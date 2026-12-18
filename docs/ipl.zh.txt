@@ -1,6 +1,10 @@
 InkPlane 无损单帧编解码器 · Windows x64
 
 把一张或多张图片拖到 ipl.exe 上，即可在原目录得到同名 .ipl 文件。
+宽高各支持 1 至 262144。大图按需要自动分块，需要新版解码器。
+便携版整图驻留内存，可用尺寸受图像格式和内存限制。巨图、渐进预览请用 InkPlane.exe 或 ipl-image.exe。
+JPEG 原色无损使用 CPU 预测并核对 libjpeg-turbo 的 RGB8 像素。l1 侧重速度，mmax 额外比较复杂模型。归档不保存 JPEG 文件、EXIF 或 ICC。请使用同包解码器。
+This software is based in part on the work of the Independent JPEG Group.
 默认用 l1 自动选设备。已有文件会跳过并返回错误，源图保持原样。
 遇到同名图片或需要查看报错时，请在解压目录打开 PowerShell 并显式指定输出。
 
@@ -29,7 +33,7 @@ PNG 没有 10 位格式，10 位输出到 16 位 PNG 时按全范围四舍五入
 l1 和 mmax 默认依次尝试 d3d12-linalg、vulkan、d3d12、d3d11、cpu。未编入或不支持的路径会跳过。
 可用 --device 固定设备，也兼容旧写法 --backend 与 linalg。
 例如 .\ipl.exe -p l1 --device vulkan --adapter 4070 "原图.png" "另存.ipl"
-强制 GPU 支持宽 1 至 3840、高 1 至 2160，含奇数尺寸。更大图片请用默认设置。
+强制 GPU 要求每块不超过 3840×2160，含奇数尺寸。大图建议使用默认设置，自动分块时走 CPU。
 同一次多图编码中，自动模式和指定 LinAlg 都只在首次失败时切换到 Vulkan，
 若仍不可用则依次尝试 D3D12、D3D11 和 CPU。单图强制指定设备时失败会报错。
 Vulkan 运行库由显卡驱动提供。LinAlg 版请保留 agility 子目录，详见 LinAlg.zh.md。
@@ -37,7 +41,7 @@ Vulkan 运行库由显卡驱动提供。LinAlg 版请保留 agility 子目录，
 输入范围
 
 支持静态 PNG、整数 JXL、常见 BMP 和 TIFF。装有系统 WebP 解码器时可读取简单 VP8L。
-动画、多页、预乘透明、浮点和部分特殊像素格式会被拒绝。最大 5000 万像素，每边不超过 65535。
+动画、多页、预乘透明、浮点和部分特殊像素格式会被拒绝。
 单帧像素校验可对照原图和还原图的直通 RGB 或 RGBA 16 位小端像素 SHA-256。
 
 源码与完整工具说明

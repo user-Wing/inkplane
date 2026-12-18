@@ -38,14 +38,43 @@ LOSSLESS_PRESETS = {
 
 
 def run(env, *arguments, exe=ENCODER):
-    subprocess.run(
+    return subprocess.run(
         [str(exe), *map(str, arguments)], env=env, check=True,
-        stdout=subprocess.DEVNULL,
-    )
+        stdout=subprocess.PIPE if arguments[0] == "enc-lossless" else subprocess.DEVNULL,
+    ).stdout
+
+
+class FineBatch:
+    """Keep the native device and its buffers for one fixed folder recipe."""
+    worker = None
+
+    def close(self):
+        if self.worker:
+            with self.worker:
+                self.worker.stdin.close()
+            self.worker = None
+
+    def encode(self, env, command, *args):
+        key = (command, env["INK_D3D12_LINALG"], env["INKPLANE_SPEED_BUDGET"])
+        if not self.worker or key != self.key:
+            self.close()
+            self.key = key
+            self.worker = subprocess.Popen([ENCODER, "batch-fine", command[9:], "-"],
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        row = " ".join(json.dumps(str(a), ensure_ascii=False) for a in args) + "\n"
+        try:
+            self.worker.stdin.write(row.encode("mbcs" if os.name == "nt" else "utf-8"))
+            self.worker.stdin.flush()
+            if self.worker.stdout.readline():
+                return
+        except BrokenPipeError:
+            pass
+        self.close()
+        raise subprocess.CalledProcessError(1, [ENCODER, command, *args])
 
 
 def process(args, clean, source, work, result, regional=False):
-    p1 = args.preset.startswith("p1")
+    p1 = args.preset.startswith("p1") and args.preset != "p1-fast"
     workers, grid = (1, 1) if p1 else (16, 4)
     if args.preset in ("p2-a5", "p2-r", "p2-j", "p2-t", "p2-tj", "p2-u", "p2-m", "p2-s"):
         workers = 1
@@ -55,20 +84,35 @@ def process(args, clean, source, work, result, regional=False):
         env["INK_X_REGIONAL"] = "1"
     if not p1:
         env.update(P2)
+        if args.preset in ("p1-fast", "p2"):
+            env.update(INKPLANE_SPEED_BUDGET="4" if args.preset == "p1-fast" else "5",
+                       INK_X_FILTER_GRAD="24", INK_X_REFINE="0", INK_X_MATRIX_MRL="1")
+            if args.preset == "p2":
+                # Skip IBC, its local search and subpixel refinement together.
+                env["INK_X_MASK"] = str(int(env["INK_X_MASK"]) & ~0xe000)
     elif args.preset in ("p1-c4", "p1-f5", "p1-j5", "p1-z5", "p1-t5", "p1-tz", "p1-u5", "p1-m", "p1-s"):
         env["INK_X_REVERSE_QUANT"] = "3"
     command = "enc-fine" if args.backend == "cpu" else "enc-fine-" + args.backend
-    run(env, command, args.width, args.height, args.q,
-        workers, grid, "p2", source, base, "-")
+    batch = getattr(args, "fine_batch", None)
+    submit = batch.encode if (batch and args.preset in ("p1-fast", "p2")
+                              and args.backend in ("d3d12", "d3d11")) else run
+    submit(env, command, args.width, args.height, args.q, workers, grid, "p2", source, base, "-")
     if p1:
-        coded, recon = work / "cdf.ink", work / "rec.yuv"
+        coded = work / "cdf.ink"
+        recon = "-" if args.preset == "p1-s" else work / "rec.yuv"
         run(clean, "recode-coeffs", 1, 25, base, coded, recon)
-        run(clean, "retune-post", 1, 285605888, 80, 14, coded, source, result, recon)
-        if args.preset != "p1":
+        post_workers = 16 if args.preset == "p1-s" and args.width * args.height >= 65536 else 1
+        run(clean, "retune-post", post_workers, 285605888, 80, 14, coded, source, result, recon)
+        if args.preset == "p1-s":
+            parallel = min(4, os.cpu_count() or 1) if args.width * args.height >= 65536 else 1
+            best = work / "recode-best.ink"
+            run(clean, "recode-p1-s", parallel, result, best)
+            result = best
+        elif args.preset != "p1":
             last = {"p1-h5": 28, "p1-f5": 28, "p1-n5": 28,
                     "p1-i3": 29, "p1-j5": 29, "p1-z5": 29,
                     "p1-it": 30, "p1-t5": 30, "p1-tz": 30,
-                    "p1-iu": 31, "p1-u5": 31, "p1-m": 32, "p1-s": 33}.get(args.preset, 26)
+                    "p1-iu": 31, "p1-u5": 31, "p1-m": 32}.get(args.preset, 26)
             original = result
             for mode in range(26, last + 1):
                 alt = work / f"recode-{mode}.ink"
@@ -82,8 +126,12 @@ def process(args, clean, source, work, result, regional=False):
               "p1-u5": "retune-joint", "p1-m": "retune-joint", "p1-s": "retune-joint"}.get(args.preset)
         if op:
             tuned = work / "tuned.ink"
-            run(clean, op, 1, 285605888, 24, 14, result, source, tuned, recon)
+            run(clean, op, post_workers, 285605888, 24, 14, result, source, tuned, recon)
             result = tuned
+    elif args.preset == "p2-tc" and min(args.width, args.height) > 128:
+        tuned = work / "tuned.ink"
+        run(clean, "retune-alf", workers, 17170432, 24, 1, base, source, tuned, "-")
+        run(clean, "recode-p2-tc", workers, tuned, result)
     elif args.preset in ("p2-a5", "p2-r", "p2-j", "p2-t", "p2-tj", "p2-u", "p2-m", "p2-s"):
         tuned = work / "tuned.ink"
         op = "retune-joint" if args.preset in ("p2-j", "p2-tj") else "retune-alf"
@@ -139,7 +187,9 @@ def encode_native(args, clean, source, work, result, session):
                     name = "mmax"
                 if exe == VULKAN and backend not in ("vulkan", "cpu"):
                     raise FileNotFoundError(ENCODER)
-                run(env, "enc-lossless", w, h, args.bits, name, source, result, exe=exe)
+                status = run(env, "enc-lossless", w, h, args.bits, name, source, result, exe=exe)
+                if status and status.strip() == b"cpu":
+                    device = "cpu"
             else:
                 opts = argparse.Namespace(**vars(args))
                 opts.backend = backend
@@ -243,7 +293,15 @@ def execute(args, clean, source, alpha, result, work, session):
                 layer, device = encode_native(opts, clean, diff, folder, folder / "residual.ink", session)
                 devices.add(device)
                 return layer.read_bytes()
-            fusion.encode(session, raw, color, folder, w, h, args.q, args.preset == "p1", args.rgb, residual)
+            while True:
+                try:
+                    fusion.encode(session, raw, color, folder, w, h, args.q, args.preset == "p1", args.rgb,
+                                  residual, dynamic=True)
+                    break
+                except fusion.TensorWorkerError:
+                    if session.requested:
+                        raise
+                    session.drop_failed()
         else:
             opts = argparse.Namespace(**vars(args))
             opts.width, opts.height = w, h
@@ -266,11 +324,11 @@ def execute(args, clean, source, alpha, result, work, session):
     return meta
 
 
-def main(argv=None):
+def main(argv=None, *, fine_batch=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     enc = commands.add_parser("enc")
-    enc.add_argument("preset", choices=("n17", *LOSSLESS_PRESETS, "p1", "p1-classic", "p2",
+    enc.add_argument("preset", choices=("n17", *LOSSLESS_PRESETS, "p1", "p1-classic", "p1-fast", "p2", "p2-tc",
                                         "p1-e3", "p1-c1", "p1-c4", "p1-h5", "p1-i3", "p1-f5", "p1-n5",
                                         "p1-j5", "p1-z5", "p1-it", "p1-t5", "p1-tz",
                                         "p1-iu", "p1-u5", "p1-m", "p1-g", "p1-s", "p1-gs",
@@ -356,6 +414,7 @@ def main(argv=None):
     batch = getattr(args, "batch_state", None)
     if batch and not batch.is_dir():
         parser.error("--batch-state requires an existing directory")
+    args.fine_batch = fine_batch
     session = fusion.Session(args.device, n17, batch)
     started = perf_counter()
     with TemporaryDirectory(prefix="inkplane-profile-", dir=output.parent) as directory:

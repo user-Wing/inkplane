@@ -16,14 +16,18 @@
 #include "activity.hpp"
 #include "activity_shader.h"
 #include "fine_shader.h"
+#include "oriented_fit_shader.h"
+#include "oriented_reduce_shader.h"
+#ifdef INK_LINALG
+#include "intra_matrix_shader.h"
+#endif
 #include "viewport_shader.h"
 #include "viewport.hpp"
 #endif
 
 using Microsoft::WRL::ComPtr;
 
-// Each batch processes frames serially. A per-thread session also keeps
-// independently invoked encoders from sharing an immediate command context.
+// D3D11 keeps one immediate context per thread. D3D12 shares a locked queue.
 struct DeviceSession {
   std::string name;
   ComPtr<ID3D11Device> d11;
@@ -32,7 +36,9 @@ struct DeviceSession {
   ComPtr<ID3D12Device> d12;
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12RootSignature> root;
-  ComPtr<ID3D12PipelineState> pipeline, finePipeline, viewportPipeline;
+  ComPtr<ID3D12PipelineState> pipeline, finePipeline, viewportPipeline, orientedPipeline, reducePipeline;
+  ComPtr<ID3D12PipelineState> intraPipeline;
+  bool matrixIntra=false;
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> list;
   ComPtr<ID3D12Fence> fence;
@@ -43,7 +49,6 @@ struct DeviceSession {
   void* mappedUpload = nullptr;
   struct {
     bool matrix = false;
-    std::vector<float> dense;
     ComPtr<ID3D12PipelineState> lift, classify, gather, reweight, gram, reduce, emit, avg, activity, tokens;
     struct {
       ComPtr<ID3D12Resource> upload, staging, planes, result, partial, models, moments, weights, samples[4];
@@ -192,15 +197,32 @@ static void prepare12(DeviceSession& session) {
   check(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&session.finePipeline)), "Create fine pipeline");
   pd.CS = {viewportShader, sizeof(viewportShader)};
   check(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&session.viewportPipeline)), "Create viewport pipeline");
-  D3D12_QUERY_HEAP_DESC hd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,8,0};
+  D3D12_QUERY_HEAP_DESC hd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,9,0};
   check(d->CreateQueryHeap(&hd, IID_PPV_ARGS(&session.ticks)), "CreateQueryHeap");
   check(session.queue->GetTimestampFrequency(&session.frequency), "GetTimestampFrequency");
 }
 
+// Invalidate the resident source on every submission, including a failed one.
+// Access to this generation and all reusable resources is under queueLock.
+static uint64_t sourceGeneration = 0;
+static constexpr size_t fitGroups = 128, fitResultBytes = sizeof(OrientedSums);
+static size_t packedYBytes(size_t n) { return (n+2)/3*4; }
+static size_t packedYStart(size_t n) { return (2*n+15)&~size_t(15); }
+
 static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Activity& out,
                   uint8_t* native, FrontTimes& times, FrameClock::time_point start, const RgbViewport* view) {
   auto* d = session.d12.Get();
+  ++sourceGeneration;
   if (!session.pipeline) prepare12(session);
+  const bool rank=out.rankIntra && session.matrixIntra && !native && !view;
+#ifdef INK_LINALG
+  if (rank && !session.intraPipeline) {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature=session.root.Get();
+    pd.CS={intraMatrixShader,sizeof(intraMatrixShader)};
+    check(d->CreateComputePipelineState(&pd,IID_PPV_ARGS(&session.intraPipeline)),"Create intra matrix pipeline");
+  }
+#endif
   auto* queue = session.queue.Get();
   auto& list = session.list;
   auto& timestamps = session.ticks;
@@ -223,9 +245,11 @@ static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Acti
   const size_t outBytes = out.readBytes(native != nullptr), aligned = (bytes + 3) & ~size_t(3);
   D3D12_FEATURE_DATA_ARCHITECTURE1 architecture{};
   const char* useUma=std::getenv("INKPLANE_SPEED_UMA");
-  const bool shared=useUma && *useUma=='1' && !native && !view &&
+  const bool shared=(!useUma || *useUma=='1') && !native && !view &&
     SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1,&architecture,sizeof(architecture))) && architecture.UMA;
   const bool copyInput=(!native || view) && !shared;
+  const bool keep=out.keepLuma && !native && !view && !shared;
+  const size_t resultCapacity=keep ? std::max(outBytes,fitGroups*fitResultBytes) : outBytes;
   const size_t timestampOffset = (outBytes+7) & ~size_t(7);
   auto& input = session.upload;
   auto& output = session.output;
@@ -251,10 +275,14 @@ static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Acti
   if (reserve(input,uploadBytes,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,D3D12_RESOURCE_FLAG_NONE))
     check(input->Map(0,&noRead,&session.mappedUpload), "Map upload");
   // DEFAULT buffers decay to COMMON on completion of ExecuteCommandLists.
-  reserve(output,outBytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-  UINT64 ticks[8];
-  reserve(staging,timestampOffset+sizeof(ticks),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
-  if (copyInput) reserve(session.localSource,view ? uploadBytes : aligned,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_NONE);
+  reserve(output,resultCapacity,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  UINT64 ticks[9];
+  reserve(staging,(keep ? std::max(timestampOffset,fitResultBytes) : timestampOffset)+sizeof(ticks),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
+  if (copyInput) {
+    const size_t n=size_t(w)*h;
+    const size_t capacity=keep ? std::max(aligned,packedYStart(n)+packedYBytes(n)) : view ? uploadBytes : aligned;
+    reserve(session.localSource,capacity,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_NONE);
+  }
   auto scratch=[&](ComPtr<ID3D12Resource>& r,size_t n) {
     reserve(r,n,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   };
@@ -334,12 +362,23 @@ static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Acti
     }
   }
   list->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
+  if (rank) {
+    D3D12_RESOURCE_BARRIER order{};
+    order.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    order.UAV.pResource=output.Get();
+    list->ResourceBarrier(1,&order);
+    list->SetPipelineState(session.intraPipeline.Get());
+    const auto args=out.constants(0,false);
+    list->SetComputeRoot32BitConstants(2,8,args.data(),0);
+    list->Dispatch(out.planes[0].cols(),out.planes[0].rows(),1);
+  }
+  list->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 8);
   D3D12_RESOURCE_BARRIER barrier{}; barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   barrier.Transition = {output.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
   list->ResourceBarrier(1, &barrier);
   list->CopyBufferRegion(staging.Get(), 0, output.Get(), 0, outBytes);
   list->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 4);
-  list->ResolveQueryData(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 8, staging.Get(), timestampOffset);
+  list->ResolveQueryData(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 9, staging.Get(), timestampOffset);
   check(list->Close(), "Close command list");
   ID3D12CommandList* submit[] = {list.Get()}; queue->ExecuteCommandLists(1, submit);
   check(queue->Signal(fence.Get(), ++session.serial), "Signal");
@@ -365,7 +404,9 @@ static void run12(DeviceSession& session, const uint8_t* src, size_t bytes, Acti
   times.vertical=vertical ? (yFirst ? duration(5,6) : duration(6,7)) : 0;
   times.kernel = duration(7,2);
   times.fit = elapsed(2);
-  times.copyOut = elapsed(3);
+  times.intraMatrix=rank ? duration(3,8) : 0;
+  times.copyOut = duration(8,4);
+  if (keep) times.sourceId=sourceGeneration;
 }
 
 #endif
@@ -407,6 +448,7 @@ static DeviceSession openDevice(const std::string& backend, bool lossless = fals
         D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT caps{};
         if (FAILED(s.d12->CheckFeatureSupport(D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, &caps, sizeof(caps))) ||
             caps.LinearAlgebraTier < D3D12_LINEAR_ALGEBRA_TIER_1_0) continue;
+        s.matrixIntra=true;
 #else
         throw std::runtime_error("D3D12 LinAlg unavailable in this build");
 #endif
@@ -439,8 +481,10 @@ void warmD3d(const std::string& backend) {
 void releaseD3d() {
   std::lock_guard<std::mutex> guard(queueLock);
   if (warmClients) --warmClients;
-  if (!warmClients) d12=DeviceSession{};
+  if (!warmClients) { ++sourceGeneration; d12=DeviceSession{}; }
 }
+
+#include "oriented_d3d12.inc"
 
 double processCpuMs() {
   FILETIME create,exit,kernel,user;

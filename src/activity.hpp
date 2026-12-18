@@ -33,6 +33,17 @@ struct FineLine {
 };
 static_assert(sizeof(FineLine) == 8);
 
+// Keep the best geometry intact. The second geometry spans two 12-bit fields
+// between the two 20-bit level pairs, matching fine.hlsl.
+struct FinePair {
+  uint32_t geometry, levelsAndLow, highAndLevels;
+  FineLine line(bool second) const {
+    if (!second) return {geometry, levelsAndLow & 0xfffffu};
+    return {(levelsAndLow >> 20) | ((highAndLevels & 0xfffu) << 12), highAndLevels >> 12};
+  }
+};
+static_assert(sizeof(FinePair) == 12);
+
 struct FineGrid { uint32_t bw, bh, cols, rows, first; };
 
 struct Activity {
@@ -42,7 +53,9 @@ struct Activity {
   uint32_t endWord;
   std::array<std::array<FineGrid,6>,3> grids{};
   std::array<int,3> planeQ{};
-  std::vector<FineLine> fine;
+  std::vector<FinePair> fine;
+  bool keepLuma = false;
+  bool rankIntra = false;
   explicit Activity(int w, int h) {
     uint32_t sample = 0, cell = 0;
     for (int i=0; i<3; ++i) {
@@ -69,19 +82,19 @@ struct Activity {
         auto& g = grids[i][index++];
         if (squaresOnly && shape) { g = {}; continue; }
         g = {bw,bh,p.width/bw,p.height/bh,records};
-        records += 2*g.cols*g.rows;
+        records += g.cols*g.rows;
       }
     }
     fine.resize(records);
   }
-  const FineLine& lineAt(int i, int x, int y, int bw, int bh, bool second=false) const {
+  FineLine lineAt(int i, int x, int y, int bw, int bh, bool second=false) const {
     const auto& g = grids[i][3*(std::max(bw,bh)==16) + (bw==bh ? 0 : bw<bh ? 1 : 2)];
-    return fine[g.first + (second ? g.rows*g.cols : 0) + (y/bh)*g.cols + x/bw];
+    return fine[g.first + (y/bh)*g.cols + x/bw].line(second);
   }
   size_t fineOffset(bool rgb) const { return rgb ? endWord*size_t(4) : data.size()*sizeof(Cell); }
-  size_t readBytes(bool rgb) const { return fineOffset(rgb) + fine.size()*sizeof(FineLine); }
+  size_t readBytes(bool rgb) const { return fineOffset(rgb) + fine.size()*sizeof(FinePair); }
   std::array<uint32_t,4> fitConstants(int i, const FineGrid& g, bool rgb) const {
-    return {g.bw, g.bh, uint32_t(fineOffset(rgb) + g.first*sizeof(FineLine)), uint32_t(planeQ[i])};
+    return {g.bw, g.bh, uint32_t(fineOffset(rgb) + g.first*sizeof(FinePair)), uint32_t(planeQ[i])};
   }
   std::array<uint32_t,8> constants(int i,bool rgb) const {
     const auto& p = planes[i];
@@ -93,6 +106,7 @@ struct Activity {
 struct ActivityView {
   const Cell* cells = nullptr;
   int stride = 0, cols = 0, rows = 0;
+  bool ranked = false;
   SourceStats block(int x, int y, int w, int h) const {
     SourceStats s;
     // Pic pads to multiples of 64 by repeating the last visible sample.
@@ -103,8 +117,9 @@ struct ActivityView {
         const Cell c = cells[j * stride + i];
         s.low = std::min(s.low, int(c.bounds & 65535));
         s.high = std::max(s.high, int(c.bounds >> 16));
-        s.noise = std::max(s.noise, int(c.detail & 65535));
-        s.line = std::max(s.line, int(c.detail >> 16));
+        const unsigned mask=ranked ? 1023u : 65535u;
+        s.noise = std::max(s.noise, int(c.detail & mask));
+        s.line = std::max(s.line, int((c.detail >> 16) & mask));
       }
     return s;
   }
@@ -116,6 +131,10 @@ static inline double msSince(FrameClock::time_point t) {
 }
 struct FrontTimes {
   std::string device = "CPU";
+  uint64_t sourceId = 0;
+  size_t fitUploadBytes = 0, fitReadBytes = 0;
+  double orientedGpu = 0, orientedWait = 0;
+  double intraMatrix = 0;
   double init = 0, upload = 0, kernel = 0, fit = 0, read = 0;
   double submit = 0, wait = 0, unpack = 0, copyIn = 0, copyOut = 0;
   double queueWait = 0, coefficients = 0, color = 0, horizontal = 0, vertical = 0;
@@ -134,6 +153,8 @@ FrontTimes analyzeD3d(const std::string& backend, const uint8_t* source, size_t 
                       const RgbViewport* viewport = nullptr);
 void warmD3d(const std::string& backend);
 void releaseD3d();
+using OrientedSums = int64_t[32][33];
+bool orientedSums12(FrontTimes& times, const uint8_t* recon, int w, int h, int weight, OrientedSums& sums);
 double processCpuMs();
 void quantizeDct10(const int* sums, const int* steps, int* levels, int count, bool wide);
 void quantizeDct512(const int* sums, const int* steps, int* levels, int count);

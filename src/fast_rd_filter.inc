@@ -40,10 +40,10 @@ struct FilterRow {
 };
 
 template<int stride=7>
-static FilterTable fitFilter(const V& raw, const uint8_t* source, int w, int h, int weight=0) {
+static FilterTable fitFilter(const V& raw, const uint8_t* source, int w, int h, int weight=0, bool chromaOnly=false) {
   FilterTable table{};
-  size_t offset=0;
-  for (int plane=0; plane<3; ++plane) {
+  size_t offset=chromaOnly ? size_t(2)*w*h : 0;
+  for (int plane=int(chromaOnly); plane<3; ++plane) {
     const int cols=plane ? (w+1)/2 : w, rows=plane ? (h+1)/2 : h;
     int64_t sums[4][8][9]{};
     int counts[4]{};

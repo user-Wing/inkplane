@@ -1,6 +1,6 @@
 # InkPlane 合并版项目地图
 
-## 1. 目标
+## 1. 发心与目标
 
 让传统有损、RGB 无损和 IPL17 神经编码在同一工作区持续合并、构建和互操作。
 用同一批原生 4K 图按等质量比较完整包长与耗时，保留三条路径单独验证的能力。
@@ -8,7 +8,9 @@
 
 ## 2. 快速开始
 
-在 Windows x64 下运行 `build-all.cmd`，启动 `build\InkPlane.exe`。已配置机器会读取不入库的 `build/env.cmd`、`build/neural-env.cmd`。新机器依照第 6 节设置依赖后运行，首次导出模型可用 `python IPL17-d3d12/native/export.py hpcm-large-0.013.pth`。
+JPEG 原色无损由 `ipl_image.py` 调用 `ipl.exe`。构建时 `JPEG_ROOT` 指向含 jpeg 和 jpeg-src 的目录，默认优先查找相邻 InkPlane-Lossless 的 build。缺少静态库时走原图片流程。系数与参考像素见 `src/jpeg_input.cpp`，ILJ1/ILJ2 见 `src/lossless_jpeg*.inc`。解码端由 `ipl_info.py` 识别包头，原生解码器检查像素校验和。
+
+在 Windows x64 下运行 `build-all.cmd`，启动 `dist\<版本目录>\InkPlane.exe`。已配置机器会读取不入库的 `build/env.cmd`、`build/neural-env.cmd`。新机器依照第 6 节设置依赖后运行，首次导出模型可用 `python IPL17-d3d12/native/export.py hpcm-large-0.013.pth`。
 
 - `python tools/check_progressive.py` 只测容器，无需设备。
 - `python tools/check_devices.py` 使用模拟工作进程检查设备顺序、错误回退及码流匹配。
@@ -23,19 +25,23 @@
 
 | 选择 | 原因及未选方案 | 重估条件 |
 |---|---|---|
-| Slint 界面调用独立图片 CLI | 图像输入和输出使用外部 FFmpeg 进程，不改动其二进制或 ABI | 需要注册 FFmpeg 内部编解码器时 |
+| Slint 界面调用独立图片 CLI | 预览传递 RGBA8 和 RGBA64LE 临时文件，跳过 PNG 往返。常规图像输入仍使用外部 FFmpeg | 需要注册 FFmpeg 内部编解码器时 |
 | IPF1 保存原生分量布局 | 固定 420p10 的联合恢复器不能表达全部采样和位深。通用路径按实际平面尺寸及位深编码 | 统一原生多平面滤波器可用时 |
 | 独立仓库和本地 integration 分支 | 保留三个上游提交为祖先，避免每次复制覆盖或污染原工作树 | 上游分支改名或重写历史 |
-| IPG2 外层分块 | 原包尺寸字段多为 16 位，N17 图固定为 4K。直接扩大字段会破坏旧包兼容 | 新模型原生支持动态图尺寸 |
+| IPG2 外层分块 | 原包尺寸字段多为 16 位，N17 的单次计算有尺寸上限。外层分块可保留旧包兼容性 | 单次可处理超大图且无需分块 |
 | IPJ1 联合恢复、IPJ2 另存真实传统残差 | 单纯调小神经量化步长会遇到质量上限。恢复参数只有 468 字节，高质量时才付出完整传统编码开销 | 更换模型、步长或恢复器 |
 | 录入实际神经码流类型 | N17L 与 N17B 的熵上下文不通用，禁止解码时按设备强行跨格式 | 新后端确认可逐符号互解 |
+| 传统 P1 快速档与 P2 分区独立搜索 | 原生 420p10 用亮度 4×4、色度 3×3 上限。GPU 做源图筛选，CPU 用重建邻域判断实际码长。跨区继承熵状态会串行化亮度解码，仅在 P2-TC 等重码配方启用 | 有独立可解码的概率初始化方案时 |
 
 ## 4. 目录地图
+
+本机工作区的三个开发入口分别见[传统熵编码](../InkPlane-Traditional/project.md)、[无损 RGB](../InkPlane-Lossless/project.md)和[神经静帧](../InkPlane-Neural/project.md)。各分支先独立验证，再到本目录核对容器、界面与旧包兼容。传统实验资料迁至 `../Lab/Native4K/`，不放入分发包。
 
 | 位置 | 职责 |
 |---|---|
 | `gui/src/main.slint`、`gui/src/main.rs` | 三页布局、拖放、后台编解码、批量进度与停止、预览和文件选择 |
 | `gui/src/batch.rs`、`gui/src/settings.rs` | 子目录枚举与同名处理、外部程序验证与路径偏好 |
+| `gui/src/frame.rs` | 校验 CLI 返回的像素尺寸，持有私有全图缓存，另存时按行写 PNG 并替换目标 |
 | `ffmpeg_path.py` | 枚举本地安装目录，验证 FFmpeg 与 FFprobe，按需为图片 CLI 提供路径 |
 | `ipl_image.py`、`image_io.py`、`ipl_info.py` | 图片 CLI、外部 FFmpeg 进程、旧包探测 |
 | `src/ipl_jxl.cpp`、`large_png.py` | 绕过整帧大小限制，分别提供 libjxl 映射输入、PNG16 按行输出 |
@@ -48,6 +54,8 @@
 | `src/patch_filter.inc`、`src/frame_alpha.inc` | 联合恢复滤波、单块透明封装 |
 | `src/lossless*.inc`、`src/mmax*.inc` | 常规与神经无损 |
 | `src/direct3d.cpp`、`src/lossless_vulkan.cpp` | 传统分析和无损设备实现 |
+| `src/intra_matrix.hlsl`、`src/next_predict.inc` | LinAlg 批量计算方向残差的 Walsh–Hadamard 变换，复用活动图高位返回两个方向。其他设备由 CPU 排序 |
+| `src/compact_header.inc`、`src/recode_coeffs.inc`、`src/patch_filter.inc` | 紧凑帧头、熵模型重码和分区拟合。尺寸探测用 `compact-info`，完整解码验证 CRC |
 | `IPL17-d3d12/native/` | 神经工作进程、着色器、模型导出工具 |
 | `IPL15-baseline/official/` | 模型定义、熵编码源及研究工具 |
 | `tools/`、`docs/`、`zlib/` | 构建和合并检查、协议与历史报告、压缩依赖 |
@@ -85,17 +93,27 @@ IPG2 写入 32 位宽高和标志，随后为可选预览及逐行排列的全�
 
 L1 和 mmax 在 `src/lossless_blocks.inc` 内部处理 GPU 样本配对。分区可等分时按分区扩展奇数末边，不改码流尺寸。无法等分时内核拟合参数，由 CPU 按原网格生成符号。原有 `legacy_aligned` 仅用于兼容旧 IPG2。
 
+N17 和融合 P1 用 `tensor_version=1` 协商动态尺寸。IPF1 标志位 `0x04` 表示动态布局。分量包使用 N17D（LinAlg）或 N17G（普通 GPU），IPN1、IPJ1、IPJ2 的 RGB 底图使用 N17R 或 N17C。LinAlg 使用 matrix.pack，Vulkan、D3D12、D3D11 使用 teacher.pack。两组熵上下文独立。旧 N17L、N17B、N17F 仍按原格式读取。
+
+读写共用 `ipl_frame.tiles`、`ipl_planes.neural_groups` 和 `strip_layout`。融合保留原分块边界以匹配传统残差。更改拼接顺序或对齐规则须升级格式。运行 `build/image-env/Scripts/python.exe tools/check_n17_backends.py` 检查三后端交叉解码及融合、渐进前缀。
+
+`fusion.Session.tensor` 用会话私有共享内存在 Python 和原生进程间传递单通道或 RGB16。调度见 `IPL17-d3d12/native/dynamic.h`，保留原权重布局及缓冲分配，按实际尺寸裁剪投影、窗口和熵索引。自动编码若动态计算失败，整图重新走兼容后端，解码禁止跨模型回退。
+
 IPF1 记录尺寸、档位、采样、位深、色彩、透明、预览与 CRF。按行写入分块，先写可选预览，再写全图。每条记录保存长度、CRC32 和负载，透明度另存压缩 A16。分量无损的 12、14 位使用 16 位预测器。RGB 原样无损用 IL、ILA1 或 IPG2 保留 8、10 或 16 位。位深从 `image_io.py` 和 `src/ipl_jxl.cpp` 传到 `ipl_image.py`，便携版对应 `src/ipl_input.cpp`。调色板见 `src/lossless_palette.inc`，ILR1 上限和还原见 `src/lossless_raster.inc`。
 
 批量编码的临时目录由 GUI 或 `ipl_image.py` 按批创建。`fusion.Session` 用其中的 `linalg-unavailable` 标记在跨进程调用间跳过已失败的 LinAlg，独立拖放工具在进程内记住设备序号。外部脚本接入见 [目录批量编码](docs/image.zh.md#文件夹批量编码)。
 
-传统通用档对各面单独调用 IPC1，神经档按各面范围归一化后送入固定画布，能同排放下的两个色度面并排编码。融合通用档以独立解码后的神经底图为参考，对每面再编码传统残差。仅 420p10 的传统及融合档使用完整三面联合优化。其他位深和采样复用质量曲线，尚未单独调优。
+`ipl_image.py::run_folder` 在自动或 D3D12 的传统 420p10 目录模式下限并发，P1 快速档最多两张，P2 最多三张。每个线程独占一个 `inkplane.FineBatch` 管道，互斥范围只覆盖取下一个文件。失败回退后使用新的设备进程。
+
+传统通用档对各面单独调用 IPC1，神经档按各面范围归一化后编码，旧版按固定画布排列色度。融合通用档以独立解码后的神经底图为参考，对每面再编码传统残差。仅 420p10 的传统及融合档使用完整三面联合优化。其他位深和采样复用质量曲线，尚未单独调优。
 
 ## 8. 代码边界
 
-`src/ipc1.cpp` 超过千行，`src/ink_speed.cpp` 接近千行。先定位相应的 .inc、编解码协议与调用方，避免直接重排既有熵模型。新的容器逻辑和工作进程管理各自独立。若原生调度继续增长，先拆命令解析与图像处理。修改 IPC1 也要重建 `ipl-plane.exe`。
+`src/ipc1.cpp` 约 3,074 行，`src/ink_speed.cpp` 约 944 行。先定位相应的 .inc、编解码协议与调用方，避免直接重排既有熵模型。新的容器逻辑和工作进程管理各自独立。若原生调度继续增长，先拆命令解析与图像处理。修改 IPC1 也要重建 `ipl-plane.exe`。
 
 ## 9. 更新和发布
+
+合并改变目录、构建入口或码流约定时当天同步此图，用户可见变化记入 [CHANGELOG.md](CHANGELOG.md)。
 
 ```powershell
 python tools/integrate.py check
@@ -105,13 +123,27 @@ python tools/integrate.py merge --build
 
 远端是 origin，顺序为 main、lossless、neural-intra-codec-ipl17。检查用支持 `merge-tree --write-tree` 的 Git 和本地 Git 身份，临时提交对象只用于累计模拟，不移动分支。遇到冲突会显示路径并终止。需要人工处理时先在干净的 integration 分支按顺序合并相应远端，解决冲突后重建并复测。
 
-仅改桥接可运行 `build-image.cmd`，仅改界面可运行 `gui\build.cmd`。原生分量工具通过 `tools\build_plane.cmd` 复用主构建产物。完整运行目录应同时保留 `InkPlane.exe`、`ipl-image.exe`、`ipl-jxl.exe`、`ipl-plane.exe`、`ink-d3d.exe`、`ink-vk.exe`、`agility/`、`neural/` 和 `image-runtime/`。GUI 与图片 CLI 同步更新，预览依赖 `-thumbnail`。随 JXL 工具分发 SDK 的许可证。FFmpeg 存放在外部。
+完整构建最后由 `tools/stage_dist.py` 暂存 GUI、命令行工具、模型和运行库，生成 ZIP 并校验后一起发布到 `dist/InkPlane-年月日-时分秒-标签-win64/`。构建前可设置 `$env:IPL_DIST_LABEL = 'N17-IPG2'`，默认标签为 `GUI`。每次构建保留旧版，可按目录清理。本机共享工具链入口在工作区根目录的 `Shared/build.cmd`。测试图统一放在仓库外的 `TestImages/`，分支测试输出放在各自的 `Tests/`。清理中间产物前先保留本地配置和模型。
+
+仅改桥接可运行 `build-image.cmd`，仅改界面可运行 `gui\build.cmd`。原生分量工具通过 `tools\build_plane.cmd` 复用主构建产物。完整运行目录应同时保留 `InkPlane.exe`、`ipl-image.exe`、`ipl-jxl.exe`、`ipl-plane.exe`、`ink-d3d.exe`、`ink-vk.exe`、`agility/`、`neural/` 和 `image-runtime/`。GUI 与图片 CLI 同步更新，预览依赖 `-f rgba64le -thumbnail preview.rgba` 和返回的宽高、透明标志、PNG 位深。随 JXL 工具分发 SDK 的许可证。FFmpeg 存放在外部。
 
 合并和构建仅在本地执行，构建失败保留已合并的历史。发布前另外核对权重授权、二进制依赖及设备覆盖。结构或重要决策改变时同步本文件。测试图片、测量报告和开发记录留在仓库外。
 
 ## 10. 当前状态
 
-本地集成版，尚未发布。Windows x64 为完整平台。CPU 神经路径调用 Windows WARP。原有 Linux Vulkan 工具保留独立构建方式。单块原生 N17 始终使用 3840×2160 画布，小图补边成本不随面积等比例降低。全图分块边界独立编码，可能出现接缝。
+R4 本地版统一入口为 src/ipl_cli.cpp。build.cmd /mini 生成 build/ipl.exe，未在图片入口全局启用 AVX2。decode_cpu.inc 按 CPU 和 XCR0 选档，IPL_SIMD 可设 auto、avx512、avx2、sse2 或 scalar。mmax_model.inc 保持 ILM1 的融合乘加和规约顺序，低档解码较慢，编码跳过需要 AVX2/FMA/F16C 的训练。
+
+|改动位置|用途与限制|
+|---|---|
+|src/lossless_spatial.inc|ILS1/2 原条带顺序解码。ILS3 写入行边界和三个流的长度，G、R、B 以 16 行为同步单元。异常须唤醒等待者|
+|src/decode_bias.inc|16 路上下文的整数更新，计数 254 与 255 对应相同移位。调整顺序须复测旧包|
+|src/lossless_blocks.inc|ILB、调色板、空间预测候选比较和 16 位点积。隐藏色参与校验|
+|src/decode_png.inc|并行 Sub 与 deflate 段合并。容器字节可变化，保留直通透明度|
+
+
+传统 `p1-fast` / `p2` 对应 `INKPLANE_SPEED_BUDGET` 4 / 5。原生 YUV420P10 的 D3D12 LinAlg 分析在每块至少 1 Mi 像素时启用方向矩阵。可设置 `INK_D3D12_LINALG=1` 运行 `build\verify.exe`，与标量方向评分对照。图片 CLI 目录编码复用 `batch-fine` 进程。融合残差仍走 P1-GS。L1、mmax 的 GPU 拟合可被网格或调色板路径跳过，L2、L3 为 CPU 路径。
+
+本地集成版，尚未发布。Windows x64 为完整平台。CPU 神经路径调用 Windows WARP。原有 Linux Vulkan 工具保留独立构建方式。Windows 四种 GPU 后端的 N17 和融合 P1 按 256 像素对齐调度，仍预留最大画布的显存。WARP、旧包和外部旧工作进程保留固定画布。全图分块边界独立编码，可能出现接缝。
 
 ## 11. 故障排查
 
@@ -126,4 +158,5 @@ python tools/integrate.py merge --build
 | 无法读预览 | 确认编码时使用 `--progressive`，且已取得完整预览前缀 |
 | .part 已存在 | 确认原任务是否仍在运行，另选输出名可保留旧前缀 |
 | 链接器无法写 EXE | 结束占用该文件的本地编解码任务后重建 |
+| 大图被拒绝 | 整图宽高各限 262144。便携版 `src/ipl_cli.cpp` 超过 5000 万像素或单边超过 65535 时用 `src/ipl_tiles.inc` 写非渐进 RGB/RGBA IPG2，自动模式使用 CPU。单块仍用原校验。便携版输入与 IPL 各限 10 亿字节，PNG 扫描线缓冲受 zlib 32 位长度限制。巨图优先用 GUI 的 `ipl-image.exe` |
 | 巨幅图磁盘不足 | 每个 RGB16 像素需 6 B，独立 Alpha 再需 2 B。临时输出和已有目标可能同时占用磁盘 |

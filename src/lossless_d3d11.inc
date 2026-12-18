@@ -154,6 +154,7 @@ void losslessD3d11(const uint8_t* src, int width, int height, int bits, int nx, 
     read = map(staging, D3D11_MAP_READ);
     if (&out == &result) mapped = map(upload, D3D11_MAP_WRITE_DISCARD);
   };
+  constexpr bool packedGram = false;
 #include "lossless_dispatch.inc"
   ctx->Unmap(staging.resource.Get(), 0);
 }

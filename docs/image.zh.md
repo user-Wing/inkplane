@@ -1,6 +1,6 @@
 # InkPlane 图片编码器
 
-在 Windows 上运行 `build\InkPlane.exe` 或 `build\ipl-image.exe`。使用独立程序目录时直接运行其中的同名文件。InkPlane 不内置 FFmpeg，图片读写通过外部进程完成。
+在 Windows 上运行 `build\InkPlane.exe` 或 `build\ipl-image.exe`。使用独立程序目录时直接运行其中的同名文件。InkPlane 不内置 FFmpeg，常规图片输入和部分融合码流仍需外部 FFmpeg。
 
 ## 设置 FFmpeg
 
@@ -28,6 +28,8 @@ $env:IPL_FFMPEG = "D:\Tools\FFmpeg\ffmpeg.exe"
 
 命令行也可传入目录，例如 `ipl-image.exe -i "原图" -mode lossless -preset l1 "保存目录"`。可加 `-y` 替换同名输出。结束后报告编码、跳过、失败数量和实际设备，有失败时返回非零退出码。
 
+图片命令行对传统 P1、P2 的 4:2:0 10 位目录任务复用 Direct3D 工作进程。自动或 D3D12 设备下，根据逻辑处理器数量，P1 最多同时处理两张，P2 最多三张。并行时需为每张在处理的图片预留临时磁盘空间。图形界面仍逐张调用，以便跟踪进度和停止。
+
 一次文件夹任务共享设备状态。脚本若逐张启动程序，请先为本批新建一个空的临时目录，向每次编码传同一个 `-batch-state 目录`，裸帧命令使用 `--batch-state 目录`。结束后可删除该临时目录。
 
 ## 输入与输出
@@ -40,6 +42,7 @@ $env:IPL_FFMPEG = "D:\Tools\FFmpeg\ffmpeg.exe"
 .\build\ipl-image.exe -i a.ipl a.jxl
 ```
 
+- 原色无损 JPEG 在未请求渐进预览时优先使用随包的 ipl.exe。l1 和 mmax 仅保证 libjpeg-turbo 慢速整数逆变换和精细色度上采样输出的 RGB8 一致，丢弃原始元数据。启用分量转换或渐进预览仍走原图片流程。
 - 输入通常由本机 FFmpeg 解出第一帧。常用 PNG、JXL、JPEG、WebP、AVIF、TIFF 和 BMP 可通过同一入口读取。动画只取第一帧，不自动旋转。
 - 默认 RGB 无损按源精度保存 8、10 或 16 位。8 位图导出 PNG、JXL、TIFF 时保留 8 位。如透明度需要更高精度，整图用 16 位输出。10 位 RGB 以 10 位保存到 IPL，导出 PNG 时按全范围映射到 16 位，取高 10 位可还原原值。16 位源保持 16 位。
 - JPEG 丢弃透明度，WebP 限 8 位且可能清除完全透明像素下的颜色，AVIF 输出 10 位。图形界面另存为完整分辨率的 PNG。
@@ -51,7 +54,7 @@ $env:IPL_FFMPEG = "D:\Tools\FFmpeg\ffmpeg.exe"
 | `-mode` | `-preset`（首项为默认） | 用途 |
 |---|---|---|
 | `fusion` | `p1` | 默认。融合神经底图与传统恢复或残差 |
-| `traditional` | `p1-gs`、`p2` | 偏向压缩率或偏向速度 |
+| `traditional` | `p1-fast`、`p2`、`p1-gs`、`p2-tc` | 默认 P1，可用 `-mode traditional -preset p1`。P2 缩短搜索，保留 P1-GS 与 P2-TC 供压缩率对照 |
 | `neural` | `n17` | 单独使用神经编码，需本机模型 |
 | `lossless` | `l1`、`l2`、`l3`、`mmax` | 默认原样保留 RGB，也可选择分量无损 |
 
@@ -88,12 +91,29 @@ $env:IPL_FFMPEG = "D:\Tools\FFmpeg\ffmpeg.exe"
 
 默认 RGB 无损用同目录的 `ipl-jxl.exe` 读取 JXL 的实际位深。其他模式在 FFprobe 无法给出有效尺寸或 JXL 超出整帧缓冲区限制时也会调用该工具。超大图请导出 PNG，程序按行分批写出像素。其他输入和输出格式仍受外部 FFmpeg 限制。请预留临时磁盘空间，光是输入栅格就需要宽 × 高 × 8 字节，另有分量数据和输出文件。
 
-`-preview` 只提取编码时写入的渐进预览。`-thumbnail` 可在完整解码时另写一张最长 1680×1080 的等比例 PNG，无需渐进码流。图形界面使用这张小图预览，另存时复制完整 PNG。出现错误时点“错误详情”可查看并复制完整信息。
+`-preview` 只提取编码时写入的渐进预览。`-thumbnail` 可在完整解码时另写一张不超过 1680×1080 的等比例预览，无需渐进码流。扩展名可选 `.png` 或无文件头的 `.rgba`（每通道 8 位）。图形界面直接加载后者，临时保留每像素 8 字节的完整图像。点击另存才按行写 PNG，无需再次解码。打开下一张图或正常退出时释放缓存。出现错误时点“错误详情”可查看并复制完整信息。
+
+## 直接输出像素
+
+```powershell
+.\build\ipl-image.exe -i a.ipl -f rgba64le -thumbnail preview.rgba full.raw
+.\build\ipl-image.exe -i a.ipl -f rawvideo planes.yuv
+```
+
+`rgba64le` 按行输出紧密排列的 R、G、B、A 四个小端 16 位分量，透明度未预乘，无透明度时 A 为 65535。JSON 的 `width`、`height` 是输出尺寸，`png_depth` 为另存 PNG 时应使用的位深，缩略图尺寸见 `thumbnail_width`、`thumbnail_height`。原生分量输出 `rawvideo` 的采样与色彩空间以码流为准。
+
+将两种裸帧的输出路径写作 `-` 时，标准输出只发送一帧二进制数据，JSON 写入标准错误。通过二进制管道接收，避免终端文本转换。程序会先在临时目录完成整帧解码和校验。以下示例在 cmd.exe 中执行，尺寸需与输出一致。
+
+```bat
+build\ipl-image.exe -i a.ipl -f rgba64le - | ffmpeg -f rawvideo -pix_fmt rgba64le -s 3840x2160 -i pipe:0 -frames:v 1 a.png
+```
 
 ## 设备
 
 `-device auto` 依次尝试 `d3d12-linalg`、`vulkan`、`d3d12`、`d3d11`、`cpu`。批量编码在自动或指定 LinAlg 时遇到 LinAlg 失败，立即切换并在该批后续任务跳过 LinAlg。单张强制指定设备仍会报告失败。GUI 启动时检查本机 LinAlg 工作进程。`-devices` 报告检测结果和已知设备参数，实际任务还会检查首次计算是否成功。见 [LinAlg 便携版与驱动要求](LinAlg.zh.md)。
 
 传统档的 GPU 前端分析图像活动度，变换和熵编码使用 CPU。L2/L3 仅支持 CPU。神经 CPU 路径使用 Windows WARP。N17L 解码需要匹配的 LinAlg 环境和权重，不能直接换用另一种熵模型。
+
+N17 和融合 P1 在 Windows GPU 上按分块尺寸计算，独立 N17 还可折叠狭长图片。LinAlg 生成的 N17D、N17R 需要新版 LinAlg 解码器。若接收设备没有 LinAlg，可指定 Vulkan、普通 D3D12 或 D3D11 编码，三者共享 N17G、N17C 格式。新版仍可读取旧文件。
 
 D3D12 和 LinAlg 可直接编码 66×38、1922×1082 等宽高不能被 4 整除的图片。采样使用实际尺寸，4:2:0 和 4:2:2 的奇数边也可保留。GPU 内部补边不改变文件中记录的图像尺寸。

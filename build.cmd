@@ -46,6 +46,8 @@ if /i "%~1"=="/mini" goto lossless_shaders
 fxc /nologo /O3 /Ges /T cs_5_0 /E main /Fh viewport_shader.h /Vn viewportShader viewport.hlsl || exit /b 1
 fxc /nologo /O3 /Ges /T cs_5_0 /E main /Fh activity_shader.h /Vn activityShader activity.hlsl || exit /b 1
 fxc /nologo /O3 /Ges /T cs_5_0 /E main /Fh fine_shader.h /Vn fineShader fine.hlsl || exit /b 1
+fxc /nologo /O3 /Ges /T cs_5_0 /E main /Fh oriented_fit_shader.h /Vn orientedFitShader oriented_fit.hlsl || exit /b 1
+fxc /nologo /O3 /Ges /T cs_5_0 /E reduce /Fh oriented_reduce_shader.h /Vn orientedReduceShader oriented_fit.hlsl || exit /b 1
 
 :lossless_shaders
 for %%i in (lift classify gather reweight gram reduceGram emit waveAvg activityMap tokens) do (
@@ -69,6 +71,7 @@ if defined INK_AGILITY (
     "%INK_DXC%" -I "%INK_HLSL%" -T cs_6_10 -E %%i -HV 2021 -O3 -enable-16bit-types -Fh %%i_shader.h -Vn %%iShader lossless_matrix.hlsl || exit /b 1
   )
   set LINALG=/DINK_LINALG /I"%INK_AGILITY%\include"
+  if /i not "%~1"=="/mini" "%INK_DXC%" -I "%INK_HLSL%" -T cs_6_10 -E main -HV 2021 -O3 -enable-16bit-types -Fh intra_matrix_shader.h -Vn intraMatrixShader intra_matrix.hlsl || exit /b 1
 )
 
 set "VK_SOURCE="

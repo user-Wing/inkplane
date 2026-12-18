@@ -1,4 +1,5 @@
 """Inspect the decoded raster layout without decoding or reading image payloads."""
+import subprocess
 from pathlib import Path
 from struct import Struct
 
@@ -55,7 +56,7 @@ def inspect(path: Path) -> dict:
             profile, z, y = read(pos, "4sII")
             step = z >> 22
             z &= (1 << 22) - 1
-            if (profile not in fusion.PROFILES or (step and not 25 <= step <= 800)
+            if (profile not in (*fusion.PROFILES, *fusion.COLOR_PROFILES) or (step and not 25 <= step <= 800)
                     or min(z, y) < 8 or 428 + z + y != size or size > 128 << 20):
                 raise ValueError("Invalid N17 header")
         elif tag in (b"ILL1", b"ILB1", b"ILB2", b"ILM1", b"ILP1", b"ILG1", b"ILR1", b"ILJ1", b"ILJ2", b"ILS1", b"ILS2", b"ILS3"):
@@ -71,6 +72,18 @@ def inspect(path: Path) -> dict:
             if (end - pos < (15 if tag == b"ILR1" else 18) or bits not in (8, 10, 16)
                     or (tag == b"ILB2" and bits != 16) or (tag == b"ILL1" and bits == 8)):
                 raise ValueError("Invalid RGB header")
+        elif tag in (b"ICR5", b"ICR8", b"ICR9"):
+            kind, rgb, bits = "traditional", False, 10
+            size, n = read(pos + 4, "I4xH")
+            if size != end - pos - 12 or not 0 < n <= 1024 or 14 + n >= end - pos:
+                raise ValueError("Invalid compact IPL header length")
+            header, = read(pos, f"{14 + n}s")
+            try:
+                dims = subprocess.check_output([fusion.BUILD / "ink-d3d.exe", "compact-info"],
+                                               input=header, stderr=subprocess.PIPE)
+                w, h = map(int, dims.split())
+            except (subprocess.CalledProcessError, ValueError) as error:
+                raise ValueError("Invalid compact IPL header") from error
         elif tag == b"ICL1":
             kind = "legacy"
             w, h, raw, icc, n = read(pos + 8, "HHII5xB")
@@ -88,7 +101,7 @@ def inspect(path: Path) -> dict:
                 if read(pos + 4, "I")[0] != end - pos - 12:
                     raise ValueError("Invalid restoration length")
                 pos += 12 + (192 if tag == b"ICR1" else 448)
-            if read(pos, "4s")[0] == b"IXR1":
+            if read(pos, "4s")[0] in (b"IXR1", b"IXR7", b"IXR8"):
                 pos += 8
             for prefix in (b"IRU1", b"ISF", b"IPG1"):
                 if read(pos, "4s")[0].startswith(prefix):

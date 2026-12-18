@@ -33,8 +33,7 @@ float crossing(uint axis, uint u, uint v, uint extent, float sign, float peak) {
 [numthreads(32,1,1)]
 void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     uint2 origin = group.xy * uint2(bw,bh);
-    uint address = firstByte + 8*(group.y*(width/bw)+group.x);
-    uint second=address+8*(width/bw)*(height/bh);
+    uint address = firstByte + 12*(group.y*(width/bw)+group.x);
     uint qs=max(1u,(q+2)/4),minGrad=max(6u,(qs+3)/4);
     if (!lane) {
         uint low=1023, high=0, noise=0, lineGain=0;
@@ -49,7 +48,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     if (skipBlock) {
-        if (!lane) { output.Store2(address,uint2(0,0)); output.Store2(second,uint2(0,0)); }
+        if (!lane) output.Store3(address,uint3(0,0,0));
         return;
     }
     uint n=bw*bh;
@@ -167,7 +166,8 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         [unroll] for (uint s=1; s<32; ++s) if (gains[s]>gains[best]) best=s;
         uint other=best<16 ? 16 : 0, begin=other;
         [unroll] for (uint t=1;t<16;++t) if (gains[begin+t]>gains[other]) other=begin+t;
-        output.Store2(address,finalists[best]);
-        output.Store2(second,finalists[other]);
+        // FinePair stores the second geometry between the two 20-bit level pairs.
+        uint2 a=finalists[best], b=finalists[other];
+        output.Store3(address,uint3(a.x, a.y | ((b.x & 0xfffu)<<20), (b.x>>12) | (b.y<<12)));
     }
 }

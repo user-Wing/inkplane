@@ -1,5 +1,7 @@
 # Build outputs (never commit)
 build/
+/dist/
+/Tests/
 src/*.obj
 src/*.exe
 src/*.dll

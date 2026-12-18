@@ -340,6 +340,7 @@ void losslessVk(const uint8_t* src, int width, int height, int bits, int nx, int
                       UINT offset = 0) {
     cache.run(constants, k.pipeline, cache.bind(input, aux, output, offset), x, y, z);
   };
+  constexpr bool packedGram = false;
 #include "lossless_dispatch.inc"
 }
 

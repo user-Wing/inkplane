@@ -30,7 +30,7 @@ void splitRgb(const uint8_t* rgba, int w, int h, uint8_t* native) {
 void Activity::unpack(const void* readback, uint8_t* native) {
   auto src=static_cast<const uint8_t*>(readback);
   std::memcpy(data.data(),src,data.size()*sizeof(Cell));
-  if (!fine.empty()) std::memcpy(fine.data(),src+fineOffset(native!=nullptr),fine.size()*sizeof(FineLine));
+  if (!fine.empty()) std::memcpy(fine.data(),src+fineOffset(native!=nullptr),fine.size()*sizeof(FinePair));
   if (!native) return;
   for (int i=0; i<3; ++i) {
     const auto& p=planes[i];

@@ -70,14 +70,16 @@ fn encoder_and_decoder_pages() {
         options(),
         "-mode fusion -preset p1 -device auto -crf 36 -pix_fmt yuv420 -depth 10 -colorspace ipt"
     );
-    let fake = Path::new("preview.png");
     let input = PathBuf::from(r"C:\图片 目录\教师.png");
-    file_event(&ui, &super::WindowEvent::HoveredFile(input.clone()), fake);
+    file_event(&ui, &super::WindowEvent::HoveredFile(input.clone()));
     assert!(ui.get_hovering());
-    file_event(&ui, &super::WindowEvent::DroppedFile(input), fake);
+    file_event(&ui, &super::WindowEvent::DroppedFile(input));
     assert!(!ui.get_hovering());
     assert_eq!(ui.get_output_path(), r"C:\图片 目录\教师.ipl");
     click(550., 174.);
+    assert!(options().contains("traditional -preset p1-fast "));
+    ui.set_preset(3);
+    assert!(options().contains("traditional -preset p2-tc "));
     ui.set_preset(1);
     ui.set_device(1);
     ui.set_crf(1);
@@ -99,13 +101,14 @@ fn encoder_and_decoder_pages() {
     click(670., 35.);
     assert_eq!(ui.get_page(), 1);
     render("decode");
-    let pixels = preview(Path::new("../build/gui-encode.png")).unwrap();
+    let img = image::open("../build/gui-encode.png").unwrap().into_rgba8();
+    let pixels = Pixels::clone_from_slice(img.as_raw(), img.width(), img.height());
     assert_eq!(pixels.width(), 840);
     ui.set_preview(Image::from_rgba8(pixels));
     ui.set_ready(true);
     render("preview");
     let error_path = PathBuf::from("invalid.png");
-    file_event(&ui, &super::WindowEvent::DroppedFile(error_path), fake);
+    file_event(&ui, &super::WindowEvent::DroppedFile(error_path));
     assert!(ui.get_failed());
     let details =
         "处理失败  ·  读取图片失败\n[libjxl] Image parameters invalid\nget_buffer() failed";
@@ -122,7 +125,7 @@ fn encoder_and_decoder_pages() {
     let root = tempfile::tempdir().unwrap();
     let folder = root.path().join("测试 图片");
     std::fs::create_dir(&folder).unwrap();
-    file_event(&ui, &super::WindowEvent::DroppedFile(folder.clone()), fake);
+    file_event(&ui, &super::WindowEvent::DroppedFile(folder.clone()));
     assert_eq!(ui.get_page(), 0);
     assert!(ui.get_error_text().is_empty());
     assert!(ui.get_folder());
@@ -146,7 +149,7 @@ fn encoder_and_decoder_pages() {
     ui.set_ffmpeg_note("正在检测 FFmpeg 和 FFprobe…".into());
     render("settings");
     ui.set_checking(false);
-    file_event(&ui, &super::WindowEvent::DroppedFile(folder.clone()), fake);
+    file_event(&ui, &super::WindowEvent::DroppedFile(folder.clone()));
     assert_eq!(ui.get_ffmpeg_input(), folder.to_str().unwrap());
     assert!(ui.get_ffmpeg().is_empty());
 }

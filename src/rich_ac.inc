@@ -15,7 +15,7 @@
     ck(mode>=1 && mode<=3 && !richMode);
     richMode=mode; tailBase=int(p.size());
     if (mode==3) p.resize(tailBase+3*384,2048);
-    else experts.resize(65536);
+    else if (stepSyntax!=3) experts.resize(65536);
     if (mode==2) p.resize(tailBase+192,2048);
   }
   // Context counts are local to one plane. Shrink a sparse child toward
@@ -53,6 +53,8 @@
   }
   bool signTV=false,templateMRL=false;
   vector<array<int,44>> mrlPrior;
+  bool jointTemplate=false,motionTemplate=false;
+  vector<array<I,2>> jointCounts,motionCounts;
   vector<Counts> rough;
   vector<Counts> signCounts,energy;
   int stripe=0,shell=0,lineEnergy=0;
@@ -76,10 +78,144 @@
       if (++n==8192) {n=4096;error/=2;variance/=2;}
     }
   };
+  bool continuation=false;
+  int posCtx=0,ridgeCtx=0;
+  // Count-only, local to the arithmetic stream. The reader knows the same
+  // syntax, context, prior and recent decisions before reading this bit.
+  int recent[NBUCKET]{},runBits[NBUCKET]{},previousBucket=0;
+  vector<BiasCount> trail,contextBias,continuity;
+  struct PriceTrial { int p0,p1,a,b,p2,p3,k,l,m; };
+  vector<Counts> shortCount;
+  vector<BiasCount> ageBias,repeatBias;
+  vector<uint8_t> history;
+  int priceBefore(PriceTrial& t,int c,int prior,bool specified) {
+    if (shortCount.empty()) {
+      shortCount.resize(p.size());
+      history.resize(p.size());
+      trail.resize(NBUCKET*12*(32+12+NBUCKET));
+      contextBias.resize(p.size());
+      ageBias.resize(NBUCKET*96);
+      repeatBias.resize(NBUCKET*192);
+    }
+    auto& count=shortCount[c];
+    const int n=count.total;
+    int pr=prior;
+    if (!specified) {
+      // Krichevsky-Trofimov for cold syntax. Gradually restore the
+      // short-memory estimate as a context starts seeing several regions.
+      const int kt=count.estimate(2048,1);
+      const int w=n<32 ? 7 : n<128 ? 6 : 4;
+      pr=(w*kt+(8-w)*pr+4)/8;
+    }
+    const int z=4096-pr;
+    const int bin=(z>31)+(z>63)+(z>127)+(z>255)+(z>511)+(z>1023)+(z>2047)+(z>3071)+(z>3583)+(z>3839)+(z>3967);
+    const int age=(n>0)+(n>2)+(n>6)+(n>15)+(n>31)+(n>63)+(n>127);
+    t.a=96*bucket+12*age+bin;
+    t.p0=pr;
+    pr=ageBias[t.a].predict(pr,12);
+    t.b=192*bucket+12*history[c]+bin;
+    t.p1=pr;
+    pr=repeatBias[t.b].predict(pr,20);
+    t.p2=pr;
+    const int base=(32+12+NBUCKET)*12*bucket+bin;
+    t.k=base+12*recent[bucket];
+    t.l=base+12*(32+2*runBits[bucket]+(recent[bucket]&1));
+    t.m=base+12*(44+previousBucket);
+    pr=(2*trail[t.k].predict(pr,20)+trail[t.l].predict(pr,24)+trail[t.m].predict(pr,16)+2)/4;
+    t.p3=pr;
+    pr=contextBias[c].predict(pr,16);
+    return clampi(pr,1,4095);
+  }
+  void priceAfter(const PriceTrial& t,int c,int x) {
+    trail[t.k].add(t.p2,x);trail[t.l].add(t.p2,x);trail[t.m].add(t.p2,x);
+    runBits[bucket]=(recent[bucket]&1)==x ? min(5,runBits[bucket]+1) : 0;
+    recent[bucket]=(recent[bucket]*2+x)&31;
+    previousBucket=bucket;
+    contextBias[c].add(t.p3,x);
+    shortCount[c].add(x);
+    ageBias[t.a].add(t.p0,x);
+    repeatBias[t.b].add(t.p1,x);
+    history[c]=uint8_t((2*history[c]+x)&15);
+  }
+  // Layout 49. These are per-plane counts of errors in the ordinary
+  // continuation model. Its state still advances with its original priors.
+  bool phaseTemplate=false,phaseColor=false;
+  vector<array<I,2>> inkCounts;
+  vector<array<I,2>> slopeCounts,phaseCounts;
+  bool gradient=false,haveVotes=false;
+  int prevProb=0,levelPrefix=0,drift[NBUCKET]{};
+  int localMass=0,outerMass=0,meanLevel=0,adjacent=0,guideMass=0,voteKey[6]{};
+  vector<BiasCount> corrections;
+  struct Correction {
+    int prior,n;
+    uint16_t key[12],p[12];
+  };
+  static int massClass(int a) {
+    if (a<4) return a;
+    return 4+(a>=6)+(a>=8)+(a>=12)+(a>=16)+(a>=24)+(a>=32)+(a>=64);
+  }
+  int correctBefore(Correction& t,int prob) {
+    constexpr int stride=288;
+    if (corrections.empty()) corrections.resize(4*stride*NBUCKET);
+    t.prior=prob; t.n=0;
+    const int base=(bucket*4+(prob>>10))*stride;
+    const auto use=[&](int index) {
+      t.key[t.n]=uint16_t(base+index);
+      t.p[t.n++]=uint16_t(prob);
+      prob=corrections[base+index].predict(prob,32);
+    };
+    use(8+clampi(drift[bucket]/2048,-8,8));
+    use(17+(prevProb>>8));
+    use(33+2*previousBucket+(recent[previousBucket]&1));
+    if (bucket!=B_GEOM && bucket!=B_MODE && bucket!=B_TX && bucket!=B_LOW) {
+      use(55+(edgeClass&7));
+      use(63+(edgeClass>>3));
+    }
+    if (bucket==B_CBP || bucket==B_EOB) use(71+extent+1);
+    if (bucket==B_LEVEL || bucket==B_SIG) {
+      const int prefix=bucket==B_LEVEL ? 12*levelPrefix : 0;
+      use(71+(recent[B_LEVEL]&7));
+      use(79+prefix+massClass(localMass));
+      use(139+massClass(outerMass));
+      if (bucket==B_LEVEL) {
+        use(151+prefix+massClass(meanLevel));
+        use(211+prefix+massClass(adjacent));
+      }
+      use(271+massClass(guideMass));
+    }
+    if (bucket==B_SIGN && haveVotes)
+      for (int k=0;k<6;++k) use(71+k*32+voteKey[k]);
+    return prob;
+  }
+  void correctAfter(const Correction& t,int x) {
+    prevProb=t.prior;
+    drift[bucket]+=4096*(1-x)-prevProb-drift[bucket]/32;
+    levelPrefix=bucket==B_LEVEL ? min(4,levelPrefix+1) : 0;
+    for (int j=0;j<t.n;++j) corrections[t.key[j]].add(t.p[j],x);
+  }
+  vector<BiasCount> residual;
+  int shapeBit(int c,int x,int p) {
+    if (rankedFirst) prior33=p;
+    if (!continuation || (bucket!=B_SIG && bucket!=B_LEVEL)) return bitCore(c,x,p);
+    if (residual.empty()) residual.resize(3072);
+    const int z=4096-p;
+    const int bin=(z>63)+(z>127)+(z>255)+(z>511)+(z>1023)+(z>2047)+(z>3071);
+    const int base=bin+(bucket==B_LEVEL ? 1536 : 0);
+    auto& a=residual[base+8*posCtx];
+    auto& b=residual[base+8*(72+ridgeCtx)];
+    const int q=a.predict(p,12);
+    x=bitCore(c,x,b.predict(q,16));
+    a.add(p,x);b.add(q,x);
+    return x;
+  }
   vector<BiasCount> cells;
   int sparseBit(int c,int x,int p) {
     p=clampi(p,1,4095);
-    if (extent<0 || bucket==B_LOW) return bitCore(c,x,p);
+    if (rankedFirst) {
+      prior32=p;
+      if (!prior29) prior29=prior30=p;
+    }
+    if (extent<0 || bucket==B_LOW) return shapeBit(c,x,p);
     if (cells.empty()) cells.resize(1280);
     const int z=4096-p;
     const int bin=(z>63)+(z>127)+(z>255)+(z>511)+(z>1023)+(z>2047)+(z>3071);
@@ -96,7 +232,7 @@
     auto& local=cells[288+8*(sub+7*zone)+bin];
     int q=base.predict(p,10);
     int r=group ? q : local.predict(q,16);
-    x=bitCore(c,x,r);
+    x=shapeBit(c,x,r);
     base.add(p,x);
     if (!group) local.add(q,x);
     return x;
@@ -140,6 +276,7 @@
             auto& ctx=direction[(group?16384:0)+8*lineEnergy+k];
             const int p=ctx.estimate(pr,20);
             int mix=(pr+p+1)/2;
+            if (rankedFirst) prior29=prior30=clampi(mix,1,4095);
             if (finger) {
               if (colors.empty()) colors.resize(1600);
               auto& color=colors[(group?800:0)+16*finger+(mix>>8)];
