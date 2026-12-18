@@ -4,6 +4,15 @@
 
 ![InkPlane 图像编码页](docs/inkplane-gui.png)
 
+## 传统 4K 档位
+
+在“图像编码”选择传统模式。P1-Ties 适合细线和色边，P2-Mix 偏向减小体积，P2-Pipe 偏向编码速度。对完整的 3840×2160、4:2:0、10 位图块启用，其他尺寸或格式沿用通用档。设备建议选自动。新档输出请使用同版解码器。
+
+~~~powershell
+.\build\ipl-image.exe -i input.png -mode traditional -preset p2-mix -pix_fmt yuv420 -depth 10 -colorspace yuv -crf 36 output.ipl
+.\build\ipl-image.exe -i output.ipl restored.png
+~~~
+
 ## 开始使用
 
 JPEG 归档可选无损模式并关闭分量转换。l1 优先速度，mmax 进一步压缩。两者保留 libjpeg-turbo 解出的 RGB8 像素，原 JPEG 文件与元数据不会写入归档。请使用同包解码器。

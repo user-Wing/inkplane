@@ -78,6 +78,10 @@ fn encoder_and_decoder_pages() {
     assert_eq!(ui.get_output_path(), r"C:\图片 目录\教师.ipl");
     click(550., 174.);
     assert!(options().contains("traditional -preset p1-fast "));
+    for (index, name) in [(4, "p1-ties"), (5, "p2-mix"), (6, "p2-pipe")] {
+        ui.set_preset(index);
+        assert!(options().contains(&format!("traditional -preset {name} ")));
+    }
     ui.set_preset(3);
     assert!(options().contains("traditional -preset p2-tc "));
     ui.set_preset(1);

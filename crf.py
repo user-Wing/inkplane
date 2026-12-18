@@ -14,7 +14,7 @@ def quantizer(preset: str, crf: int, space: str = "yuv") -> int:
         first, minimum, anchor = 15, 62, 76
     elif preset == "n17":
         first, minimum, anchor = 1, 25, 90 if space == "ipt" else 69
-    elif space == "ipt" and preset in ("p1-gs", "p1-fast", "p2", "p2-tc"):
+    elif space == "ipt" and preset in ("p1-gs", "p1-fast", "p2", "p2-tc", "p1-ties", "p2-mix", "p2-pipe"):
         first, minimum, anchor = 1, 1, 35
     elif preset.startswith("p1-"):
         first, minimum, anchor = 1, 1, 46

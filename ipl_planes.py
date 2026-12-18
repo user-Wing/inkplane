@@ -7,11 +7,12 @@ import numpy as np
 
 import fusion
 import inkplane
+import uhd
 from crf import quantizer
 from ipl_color import dtype, ipt420, read_planes, shapes, write_planes
 from ipl_info import inspect
 
-PRESETS = {"traditional": ("p1-fast", "p2", "p1-gs", "p2-tc"), "neural": ("n17",),
+PRESETS = {"traditional": ("p1-fast", "p2", "p1-gs", "p2-tc", *uhd.PRESETS), "neural": ("n17",),
            "fusion": ("p1",), "lossless": ("l1", "l2", "l3", "mmax")}
 
 
@@ -162,6 +163,20 @@ def encode_tile(session, work, planes, opts):
     raw, stream = work/"input.raw", work/"tile.ipl"
     preset, bits = opts.preset, opts.depth
 
+    if preset in uhd.PRESETS:
+        if (w, h, opts.pix_fmt, bits) == (3840, 2160, "yuv420", 10):
+            with raw.open("wb") as f:
+                write_planes(f, planes)
+            q = quantizer(preset, opts.crf, opts.colorspace)
+            packet, info = uhd.encode(raw, q, preset, session.requested or "auto")
+            session.devices.add(info["device"])
+            if info.get("cuda"):
+                session.devices.add("cuda")
+            yield packet
+            return
+        # Previews, partial tiles and other component grids use the generic codec.
+        preset = "p1-fast" if preset == "p1-ties" else "p2"
+
     def traditional(src, dst, name, q):
         info = core(session, "enc", name, src, dst, "--width", w, "--height", h, "--q", q)
         session.devices.add(info["device"])
@@ -229,6 +244,11 @@ def decode_tile(session, work, w, h, opts, packets):
         return [tensor[:rows, :cols, i].astype(dtype(bits)) for i,(rows,cols) in enumerate(layout)]
     if opts.pix_fmt == "yuv420" and bits == 10 and opts.mode != "neural":
         stream.write_bytes(next(packets))
+        if opts.preset in uhd.PRESETS and (w, h) == (3840, 2160):
+            raw.write_bytes(uhd.decode(stream.read_bytes()))
+            session.devices.add("cpu")
+            with raw.open("rb") as f:
+                return read_planes(f, w, h, opts.pix_fmt, bits)
         # Older IPJ payloads used the visible dimensions even on odd edges.
         pw, ph = check_size(stream, w, h, opts.mode, allow_even=opts.mode == "fusion" and opts.colorspace == "yuv")
         if opts.mode == "fusion":

@@ -1,5 +1,12 @@
 # InkPlane 图片编码器
 
+## 传统 4K 档位
+
+选择 `-mode traditional` 并指定 `-preset p1-ties`、`p2-mix` 或 `p2-pipe`。仅对 3840×2160 的完整 yuv420 10 位图块使用专用引擎，预览和不匹配的图块回到传统 P1 快速档或 P2。默认融合档和无损档保持原样。编码和解码须使用含这些工作程序的新版本。
+
+建议选 `-device auto`。P1-Ties 支持 D3D12、D3D11 和 CPU。P2 自动模式可用 D3D12 LinAlg、D3D12、Vulkan、D3D11 或 CPU，候选计算可叠加 CUDA。明确指定设备时不额外启用 CUDA。用全范围、居中色度的 YUV 做比较，IPT 可通过同一分量入口编码。各档借用传统 CRF 映射，切换格式或设备后请核对成像效果。仅使用可信来源的实验码流。
+
+
 在 Windows 上运行 `build\InkPlane.exe` 或 `build\ipl-image.exe`。使用独立程序目录时直接运行其中的同名文件。InkPlane 不内置 FFmpeg，常规图片输入和部分融合码流仍需外部 FFmpeg。
 
 ## 设置 FFmpeg

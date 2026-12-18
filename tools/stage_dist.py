@@ -21,6 +21,10 @@ with TemporaryDirectory(dir=build) as work:
     out.mkdir()
     for name in ("InkPlane.exe", "ipl-image.exe", "ink-d3d.exe", "ipl-plane.exe"):
         shutil.copy2(build / name, out)
+    for name in ("ipl-ties.exe", "ipl-edge.exe", "ipl-pipe.exe"):
+        shutil.copy2(build / name, out)
+    if (build / "ipl-pipe.cubin").is_file():
+        shutil.copy2(build / "ipl-pipe.cubin", out)
     for name in ("image-runtime", "neural"):
         shutil.copytree(build / name, out / name)
     for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "src/AVM-LICENSE", "src/AVM-PATENTS",

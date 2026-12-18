@@ -25,7 +25,7 @@ fn encoder_options(ui: &InkPlane) -> Vec<String> {
     let (mode, preset) = match ui.get_mode() {
         1 => (
             "traditional",
-            ["p1-fast", "p2", "p1-gs", "p2-tc"][ui.get_preset() as usize],
+            ["p1-fast", "p2", "p1-gs", "p2-tc", "p1-ties", "p2-mix", "p2-pipe"][ui.get_preset() as usize],
         ),
         2 => ("neural", "n17"),
         3 => (

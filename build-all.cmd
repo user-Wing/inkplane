@@ -10,6 +10,7 @@ exit /b %result%
 if exist build\env.cmd call build\env.cmd || exit /b 1
 if exist build\neural-env.cmd call build\neural-env.cmd || exit /b 1
 call build.cmd || exit /b 1
+call uhd\build.cmd || exit /b 1
 call tools\build_plane.cmd || exit /b 1
 if defined VULKAN_SDK python tools\build_vulkan.py || exit /b 1
 if defined JXL_DIR call build.cmd /mini || exit /b 1

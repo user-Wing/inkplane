@@ -21,6 +21,12 @@ JPEG 原色无损由 `ipl_image.py` 调用 `ipl.exe`。构建时 `JPEG_ROOT` 指
 - `python tools/check_ffmpeg.py -v` 检查自动搜索和显式路径。`cargo test --manifest-path gui/Cargo.toml --locked --release` 检查界面、递归扫描与同名输出。
 - 遇到构建目录缺模型、裸帧布局错误或编译时 EXE 被占用，先查第 11 节。
 
+### 原生 4K 编码
+
+`gui/src/main.rs` 和 `main.slint` 的三个选项映射为 `p1-ties`、`p2-mix`、`p2-pipe`。`ipl_planes.py` 只把完整的 UHD 420p10 块交给 `uhd`，其余块分别使用 p1-fast 或 p2，预览、独立 Alpha 和 IPF1 长度及 CRC 仍由 `ipl_frame.py` 处理。解码按外层预设、块尺寸和采样格式分派。可用 `python -m uhd` 处理独立裸包。新档不改变旧档的解码规则。
+
+`uhd/build.cmd` 将通用源码、共享文件和各自覆盖层放在两个独立构建目录。P1 使用 IMH3、可选色度修正及 IER1，P2-Mix 与 P2-Pipe 共用解码器，后者可写 IPE1。三个工作程序同图像入口一起分发。可选 `INK_NVCC` 指定 nvcc 构建 sm_89 模块。自动模式下 P2 的 CUDA 模块不可用时，候选生成回到 CPU，原始活动分析可继续使用图形设备。清理旧构建时一并移走不匹配的 cubin。
+
 ## 3. 关键决策
 
 | 选择 | 原因及未选方案 | 重估条件 |

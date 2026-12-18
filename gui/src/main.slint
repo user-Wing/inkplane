@@ -292,7 +292,7 @@ export component InkPlane inherits Window {
                                 Caption { text: "预设"; }
                                 ComboBox {
                                     enabled: !root.busy && self.model.length > 1;
-                                    model: root.mode == 0 ? ["P1"] : root.mode == 1 ? ["P1", "P2", "P1-GS", "P2-TC"]
+                                    model: root.mode == 0 ? ["P1"] : root.mode == 1 ? ["P1", "P2", "P1-GS", "P2-TC", "P1-Ties", "P2-Mix", "P2-Pipe"]
                                         : root.mode == 2 ? ["N17"] : ["L1", "L2", "L3", "MMAX"];
                                     current-index <=> root.preset;
                                 }
