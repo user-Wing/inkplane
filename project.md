@@ -131,6 +131,8 @@ python tools/integrate.py merge --build
 
 ## 10. 当前状态
 
+R4 便携入口与 lossless 共享 ILS3、JPEG 像素重建、分块设备传递和低指令集解码。修改共享预测器时用两边的便携入口双向核对含透明色的原始像素。
+
 R4 本地版统一入口为 src/ipl_cli.cpp。build.cmd /mini 生成 build/ipl.exe，未在图片入口全局启用 AVX2。decode_cpu.inc 按 CPU 和 XCR0 选档，IPL_SIMD 可设 auto、avx512、avx2、sse2 或 scalar。mmax_model.inc 保持 ILM1 的融合乘加和规约顺序，低档解码较慢，编码跳过需要 AVX2/FMA/F16C 的训练。
 
 |改动位置|用途与限制|
