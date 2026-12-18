@@ -84,15 +84,15 @@ V encode(IplImage& image, int preset, const wstring& api) {
 V encodeFile(const fs::path& path, int preset, const wstring& api, size_t& nextDevice) {
   auto image = readImage(path.c_str());
   if (image.sx && (preset == 1 || preset == 4) && lossless::jpeg::canMix(image.width, image.height)) {
-    auto best = encodeTiles(image, 1, true);
+    auto best = encodeTiles(image, 1, api, true);
     if (preset == 4) {
-      auto mixed = encodeTiles(image, preset, true);
+      auto mixed = encodeTiles(image, preset, api, true);
       if (mixed.size() < best.size()) best.swap(mixed);
     }
     return best;
   }
   if (image.sx || image.width > 65535 || image.height > 65535 || int64_t(image.width)*image.height > 50000000)
-    return encodeTiles(image, preset);
+    return encodeTiles(image, preset, api);
   if (api != L"auto") return encode(image, preset, api);
   if (lossless::supportsGpu(image.width, image.height, image.bits, preset)) {
     static constexpr const wchar_t* devices[] = {

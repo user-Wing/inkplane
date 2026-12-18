@@ -15,30 +15,34 @@ uint64_t order(uint64_t rgb) {
   return spread(g) << 2 | spread(unsigned(rgb) - g + 32768) << 1 | spread(unsigned(rgb >> 32) - g + 32768);
 }
 template <bool encode, class Code>
-void walk(int w, int h, vector<int>& ids, size_t colorCount, Code code) {
-  vector<int> horizontal(colorCount, -1), vertical(colorCount, -1);
-  for (int y = 0; y < h; y++)
+void walk(int w, int h, vector<int>& ids, const vector<uint64_t>& colors, uint8_t* pixels, Code code) {
+  vector<int> horizontal(colors.size(), -1), vertical(colors.size(), -1);
+  for (int y = 0; y < h; y++) {
+    // The decoder can emit RGB immediately and keep just one row of indices.
+    int d = 0;
     for (int x = 0; x < w; x++) {
-      int i = y * w + x, l = x ? ids[i - 1] : 0, u = y ? ids[i - w] : 0, d = x && y ? ids[i - w - 1] : 0,
-          r = y && x + 1 < w ? ids[i - w + 1] : u;
+      int i = encode ? y * w + x : x, above = encode ? i - w : i;
+      int l = x ? ids[i - 1] : 0, u = y ? ids[above] : 0, r = y && x + 1 < w ? ids[above + 1] : u;
       int ctx = (l == u) + 2 * (l == d) + 4 * (u == d) + 8 * (r == u) + 16 * (x & 1) + 32 * (y & 1);
       int pred = clamp(l + u - d, min(l, u), max(l, u));
       // Direct neighbors, then the last different right/bottom successor of a color.
       int cand[6] = {l, u, d, r, horizontal[l], vertical[u]};
-      int k = 0;
       if constexpr (encode) {
-        while (k < 6 && ids[i] != cand[k]) k++;
-        unsigned v = k < 6 ? k : 6 + zigzag(ids[i] - pred);
+        unsigned v = 6 + zigzag(ids[i] - pred);
+        for (int k = 5; k >= 0; --k) if (ids[i] == cand[k]) v = k;
         int n = max(0, logFloor(v | 7) - 2);
         code(ctx, 4 * n + (v >> n), v & ((1u << n) - 1), n);
       } else {
         unsigned v = code(ctx, 0, 0, 0);
         ids[i] = v < 6 ? cand[v] : pred + unzigzag(v - 6);
-        ck(unsigned(ids[i]) < colorCount);
+        ck(unsigned(ids[i]) < colors.size());
+        memcpy(pixels + 6 * (y * w + x), &colors[ids[i]], 6);
       }
       if (x && ids[i] != l) horizontal[l] = ids[i];
       if (y && ids[i] != u) vertical[u] = ids[i];
+      d = u;
     }
+  }
 }
 V pack(const V& raw, int w, int h, int bits) {
   ck(raw.size() == size_t(w) * h * 6);
@@ -88,7 +92,7 @@ V pack(const V& raw, int w, int h, int bits) {
   vector<Counts> counts(modelCount);
   vector<uint32_t> events;
   events.reserve(ids.size());
-  walk<true>(w, h, ids, colors.size(), [&](int ctx, unsigned s, unsigned tail, int) {
+  walk<true>(w, h, ids, colors, nullptr, [&](int ctx, unsigned s, unsigned tail, int) {
     counts[ctx][s]++;
     events.push_back((unsigned(ctx) << 26) | (s << 19) | tail);
   });
@@ -156,8 +160,9 @@ V unpack(const V& packet) {
     m.set(freq, true);
   }
   AnsReader ans(packet, 18 + len);
-  vector<int> ids(w * h);
-  walk<false>(w, h, ids, colors.size(), [&](int ctx, int, int, int) {
+  vector<int> ids(w);
+  V raw(size_t(w) * h * 6);
+  walk<false>(w, h, ids, colors, raw.data(), [&](int ctx, int, int, int) {
     auto& m = models[ctx];
     ck(m.cdf.back() == scale);
     int s = m.symbol[ans.get(scaleBits)];
@@ -166,12 +171,11 @@ V unpack(const V& packet) {
     if (n <= 0) return unsigned(s);
     ck(n <= 19);
     unsigned tail = ans.get(n);
-    ans.advance(tail, 1, n);
+    ans.state >>= n;
+    ans.renormalize();
     return ((4 + (s & 3)) << n) | tail;
   });
   ck(ans.state == ansFloor && ans.pos == ans.start);
-  V raw(size_t(w) * h * 6);
-  for (int i = 0; i < w * h; i++) memcpy(raw.data() + i * 6, &colors[ids[i]], 6);
   ck(checksum(raw) == getLE(packet, 10, 4));
   return raw;
 }

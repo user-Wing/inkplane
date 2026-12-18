@@ -5,7 +5,7 @@
 
 // The host solves each small triangular system. The device accumulates
 // weighted Gram matrices and computes the exact integer symbols.
-using SolveLossless = std::function<void(const float* gram, int* coefficients)>;
+using SolveLossless = std::function<void(const float* gram, int* coefficients, bool packed)>;
 namespace ilb {
 constexpr uint32_t taps[] = {39, 120, 147, 174}, pitch[] = {64, 128, 192, 192};
 constexpr uint32_t classes = 32, capacity = 192, maxSamples = 12288;

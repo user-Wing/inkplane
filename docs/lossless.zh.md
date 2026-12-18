@@ -23,6 +23,28 @@ python tools\package_lossless.py
 
 完整工具另用 `build.cmd` 构建。可在两个版本都构建后运行 `build\verify.exe`、`python tools\check_lossless_depth.py` 和 `python tools\check_alpha.py`。它们分别检查本机内核、三种精度与调色板边界、四档透明图的像素 SHA-256 和损坏包拒绝。安装与驱动要求见 [LinAlg 便携版](LinAlg.zh.md)。
 
+## JPEG 重压缩
+
+在首次构建 /mini 前，用 Git、CMake、NASM 和 Ninja 准备静态 libjpeg-turbo。以下命令在仓库根目录执行。未提供该库时仍能解码 ILJ1 和 ILJ2，便携版不接受 JPEG 输入。
+
+~~~bat
+git clone --depth 1 -b 3.1.2 https://github.com/libjpeg-turbo/libjpeg-turbo.git build\jpeg-src
+cmake -S build\jpeg-src -B build\jpeg -G Ninja -DWITH_SIMD=ON -DREQUIRE_SIMD=ON -DENABLE_SHARED=OFF -DWITH_CRT_DLL=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build\jpeg --clean-first --target jpeg-static
+call build.cmd /mini
+python tools\check_jpeg.py
+~~~
+
+测试需要 Pillow。用 JPEG 参考解码的 RGB8 比较哈希。比较 JPEG 重压缩时直接执行 `cjxl input.jpg output.jxl -j 1 -e 5`，再用 `djxl output.jxl restored.jpg` 验证逐字节还原。另测纯像素压缩时，先将同一 RGB8 写作 PPM 再运行 `cjxl -d 0 -e 5`。这两个基线须分别报告。JPEGli 的系数转码需保留量化表和系数并复核 RGB8，常规 JPG Q100 不保证像素一致。
+
+ILJ1 用同一扫描的量化表与系数预测 RGB，按条带编码非零数、位置、幅值和符号，再从相邻块边界预测直流分量。l1 联合相邻块与同块低频系数判断非零位置。mmax 逐条带比较该模型和原有三个候选。ILJ1 第 11 字节（从 0 起）低七位为档位，高位为 1 时每分量最多两条带，为 0 时沿用最多五条带。新版解码器仍读取旧包。
+
+l1、mmax 对 262144 至 67108864 像素的受支持 JPEG 使用整帧 ILJ2。两档并行生成参考 RGB 与系数码流，逐行核对像素并补差。这个范围只限制额外候选，超出时保留原有单包或 IPG2 分块路径。l1 的档位字节为 `0x81`，采用四路概率混合，亮度至多 14 条带，两个色度分量各至多 8 条带，条带模型号为 3。mmax 比较 l1 与复杂模型的完整包大小。复杂模型每分量最多四条带，档位字节为 `0x94`，条带模型号为 4，兼容旧 `0x84` 双条带包。模型利用相邻块边界和同位置的已解码分量预测系数，混合 16 组统计量并逐位更新。解码每个分量时须先完成其参考分量。旧版本无法读取 ILJ2。
+
+两种格式解码都用固定整数逆变换、色度插值和稀疏修正，最终校验 RGB8 的 CRC32C。JPEG 头、原熵码、元数据和外部模型均不参与解码。灰度、RGB 或不适合系数预测的采样使用普通 RGB 路径。
+
+未使用 ILJ2 且超过 3840×2160 的系数预测图按 IPG2 切块，跨块插值差异随包修正。超过旧单包容量的普通图也可切块。便携版读取无预览的 RGB 或 RGBA 无损分块包，整图缓冲仍受内存限制。
+
 ## 裸帧接口
 
 完整入口为 Python 3.11+ 的 inkplane.py。命令默认 3840×2160，其他分辨率编码或封装时同时指定 `--width` 和 `--height`。Alpha 输入为直通 A16LE，每像素一个小端无符号 16 位整数，无行填充。颜色输入保留透明区的 RGB，避免预先合成底色。

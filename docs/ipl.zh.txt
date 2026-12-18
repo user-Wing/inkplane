@@ -35,8 +35,15 @@ Vulkan 运行库由显卡驱动提供。LinAlg 版请保留 agility 子目录，
 
 输入范围
 
+帮助中有 image.jpg 时支持 8 位灰度、RGB 与常见 YCbCr JPEG。
+例如 .\ipl.exe -p l1 "原图.jpg" "归档.ipl"
+JPEG 以 libjpeg-turbo 慢速整数逆变换和精细色度上采样的 RGB8 为准，不旋转 EXIF 方向。
+常见 YCbCr JPEG 四档都用 CPU。l2、l3 共用原有快速系数编码，l1 适用时使用整帧跨分量预测，mmax 额外比较复杂模型，编码和解码都更耗时。
+解码 ILJ1、ILJ2 或 IPG2 分块包请使用新版 ipl.exe。其他解码器的舍入、插值和色彩管理可能不同。
+This software is based in part on the work of the Independent JPEG Group.
+
 支持静态 PNG、整数 JXL、常见 BMP 和 TIFF。装有系统 WebP 解码器时可读取简单 VP8L。
-动画、多页、预乘透明、浮点和部分特殊像素格式会被拒绝。最大 5000 万像素，每边不超过 65535。
+动画、多页、预乘透明、浮点和部分特殊像素格式会被拒绝。IPL 画布宽、高各为 1 至 262144。单个源文件还受格式、读图库与可用内存限制。
 单帧像素校验可对照原图和还原图的直通 RGB 或 RGBA 16 位小端像素 SHA-256。
 
 源码与完整工具说明

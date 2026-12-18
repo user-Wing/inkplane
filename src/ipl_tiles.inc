@@ -4,7 +4,7 @@ uint32_t tileCrc(const V& packet, unsigned index, const V& tile) {
   return crc32(crc32(index, packet.data(), 16), tile.data(), uInt(tile.size()));
 }
 
-V encodeTiles(const IplImage& image, int preset, bool whole = false) {
+V encodeTiles(const IplImage& image, int preset, const wstring& api, bool whole = false) {
   V out{'I', 'P', 'G', '2'};
   int w = image.width, h = image.height;
   putLE(out, w, 4);
@@ -55,7 +55,7 @@ V encodeTiles(const IplImage& image, int preset, bool whole = false) {
           };
           crop(image.rgb, part.rgb, 6);
           crop(image.alpha, part.alpha, 2);
-          tile = encode(part, preset, L"cpu");
+          tile = encode(part, preset, api == L"auto" ? L"cpu" : api);
         }
       },
       0, int(tiles.size()));

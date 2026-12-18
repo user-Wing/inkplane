@@ -29,6 +29,11 @@ void neural(const Filter* filters, Code code, const uint8_t* priors, vector<uint
         int base[3]{};
         int n = in ? features(g, i, v, base) : 0;
         int id = n ? group(g, i) : 0;
+        // Keep the unrounded projection. The causal RGB estimate adds only
+        // the one or two channels already reconstructed at this pixel.
+        I sums[3];
+        if (in)
+          for (int c = 0; c < 3; ++c) sums[c] = projection(filters[id][c], v, n);
         float scale[3]{}, logval[3]{};
         auto lg = MmaxNet::lg;
         auto sq = MmaxNet::squash;
@@ -64,7 +69,7 @@ void neural(const Filter* filters, Code code, const uint8_t* priors, vector<uint
             a[1] = (P - L - 2) * .35f;
             a[2] = g ? (G - L) * .35f : 0;
             float ds = 1.f / (scale[c] + .08f * grad);
-            float y0 = float(predict(filters[id][c], v, n));
+            float y0 = float(int(sums[c] >> 11));
             a[3] = sq(y0 * ds);
             a[4] = (lg(abs(y0) + 8.f) - A - 1) * .3f;
             a[5] = sq((c ? z : abs(z - 32768) - 30000) * .001f);
@@ -121,9 +126,11 @@ void neural(const Filter* filters, Code code, const uint8_t* priors, vector<uint
           int k = g * 3 + c;
           int* p = &plane[k][i];
           int pred;
-          if (in)
-            pred = base[c] + predict(filters[id][c], v, n + c);
-          else {
+          if (in) {
+            I sum = sums[c];
+            for (int j = 0; j < c; ++j) sum += I(filters[id][c][n + j]) * v[n + j];
+            pred = base[c] + int(sum >> 11);
+          } else {
             int l = x ? p[-1] : 0, t = y ? p[-w] : l, tl = x && y ? p[-w - 1] : 0;
             pred = clamp(l + t - tl, min(l, t), max(l, t));
           }

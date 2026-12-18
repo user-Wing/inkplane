@@ -18,11 +18,15 @@
     ids[32 + ((id >> 8) & 31)].push_back(i);
   }
   auto* index = static_cast<uint32_t*>(mapped);
-  memset(index, 0, 64 * cap * 4);
   for (uint32_t id = 0; id < 64; id++) {
     const auto& v = ids[id];
-    const size_t count = std::min<size_t>(cap, v.size());
-    for (size_t i = 0; i < count; i++) index[id * cap + i] = v[i * v.size() / count];
+    auto* dst = index + id * cap;
+    if (v.size() <= cap) {
+      if (!v.empty()) memcpy(dst, v.data(), v.size() * 4);
+      memset(dst + v.size(), 0, (cap - v.size()) * 4);
+    } else {
+      for (size_t i = 0; i < cap; i++) dst[i] = v[i * v.size() / cap];
+    }
   }
 
   begin();
@@ -65,7 +69,7 @@
     }
     submit(moments, matrix * 4);
 
-    solve(static_cast<const float*>(read), coef.data());
+    solve(static_cast<const float*>(read), coef.data(), packedGram);
   }
   // A zero grid requests the fitted models only. Leave unmapping to the backend.
   if (nx && ny) {
