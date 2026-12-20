@@ -86,6 +86,25 @@ IPL_FN unsigned gather(const unsigned* a,int b,int m,int n){
  for(int j=0;j<n;++j)for(int i=0;i<n;++i)z+=a[(b+j*C+i)*Modes+m];
  return z;
 }
+// Source-only lower bound on the cost of letting each 8x8 pick
+// its direction. Compare with forcing the best parent direction.
+IPL_FN unsigned localMinimum(const unsigned* a,int b,int n,int lane) {
+ unsigned v=0;
+ for (int t=lane;t<n*n;t+=32) {
+  const unsigned* cost=a+(b+t/n*C+t%n)*Modes;
+  unsigned best=cost[0];
+  for (int j=1;j<18;++j) if (cost[j]<best) best=cost[j];
+  v+=best;
+ }
+ return v;
+}
+IPL_FN void plan(Pick& z,unsigned parent,unsigned child,int active,int n,int q) {
+ unsigned bias=n*n*q*q;
+ z.angle=(unsigned char)(255ull*(parent-child)/(parent+bias));
+ z.runner=(unsigned char)((255*active+n*n/2)/(n*n));
+ z.certain=z.angle<24 || z.angle>70;
+ z.split=z.angle<24?1:z.angle>70?2:0;
+}
 IPL_FN Pick rank(const Stats* s,const unsigned* scores,int b,int n){
  int lo=1023,hi=0,sharp=0,ridge=0,hf=0;Wide xx=0,yy=0,xy=0;
  for(int j=0;j<n;++j)for(int i=0;i<n;++i){

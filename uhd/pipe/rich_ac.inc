@@ -24,7 +24,16 @@
     uint32_t key=0;
     uint16_t zero=0,total=0;  // halved at 512
     int estimate(int prior,int strength) const {
-      return (zero*4096+prior*strength+(total+strength)/2)/(total+strength);
+      // d <= 511+96. With a 12-bit prior, the rounding error from
+      // ceil(2^32/d) times the numerator is < 1/d, so division is exact.
+      if (!total) return prior;
+      static constexpr auto inverse=[] {
+        array<uint32_t,608> a{};
+        for (int d=2;d<608;++d) a[d]=uint32_t(((1ull<<32)+d-1)/d);
+        return a;
+      }();
+      const int d=total+strength;
+      return int((uint64_t(zero*4096+prior*strength+d/2)*inverse[d])>>32);
     }
     void add(int x) {
       zero+=1-x;

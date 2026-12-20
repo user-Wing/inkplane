@@ -65,6 +65,9 @@
       }
       const Fit f=fs[idx];
       int pred[32*32];
+#ifdef IPL_FAST_JOINT
+      if (!fastJoint(pred,f,x,y,bw,bh))
+#endif
       for (int j=0;j<bh;++j) for (int i=0;i<bw;++i) {
         const auto a=features(x+i,y+j);
         pred[j*bw+i]=clampi(f.dc+rnd(I(f.a)*(a[0]-f.u)+I(f.b)*(a[f.k]-f.v),256),0,mx);

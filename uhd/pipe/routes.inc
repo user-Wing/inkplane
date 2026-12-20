@@ -2,6 +2,7 @@
   const pipe2::Pick* bank=nullptr;
   const pipe2::WideBank* spectral=nullptr;
   const pipe2::Matrices* tables=nullptr;
+  bool fastIntra=false;
   int wideMode=0;
   bool cautious=false,cacheShape=false;
   array<vector<int>,16> shapeQuant;

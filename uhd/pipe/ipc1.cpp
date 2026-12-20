@@ -185,6 +185,7 @@ struct AC {
   // Private tape, never serialized. Keep the exact virtual coder interval
   // for rate decisions. Replay the committed bins into the full syntax model.
   bool tapeMode=false;
+  vector<int>* voteInput=nullptr;
   // Low word is [16-bit context, 15-bit old probability, symbol].
   // High word is the original byte offset, so changes in the common
   // partial byte are undone before restoring a winning suffix.
@@ -220,7 +221,8 @@ struct AC {
       return x;
     }
     const size_t ntBefore = pos;
-    uint32_t pr = chance ? unsigned(chance) : unsigned(shared(c));
+    uint32_t pr = swift.reading ? chance : !swift.zero.empty() ? swift.general(c) :
+                  chance ? unsigned(chance) : unsigned(shared(c));
     PriceTrial trial{};
     if (continuation) pr=priceBefore(trial,c,pr,chance!=0);
     Correction correction;
@@ -245,7 +247,8 @@ struct AC {
       cost[bucket] += 12.0 - std::log2(double(px));
     }
     if (x) lo = mid + 1; else hi = mid;
-    if (cdfMode) advanceCDF(c,x);
+    if (!swift.zero.empty()){if(!swift.reading)swift.update(c,x);}
+    else if (cdfMode) advanceCDF(c,x);
     else p[c]=uint16_t(countStep(c,x,5));
     if (!slow.empty()) {
       const int a=slow[c],d=(x?0:4096)-a;
@@ -274,6 +277,7 @@ struct AC {
     return x;
   }
   #include "rich_ac.inc"
+  #include "prefix_entropy.inc"
   int fixed(int c, int n, int v = 0) {
     int k = 0;
     for (int i = n - 1; i >= 0; i--) k = k * 2 + bit(c + n - 1 - i, (v >> i) & 1);
@@ -306,6 +310,8 @@ struct AC {
     vector<Change> redo;
     size_t mark=0;
     vector<uint64_t> selected;
+    size_t inputMark=0;
+    vector<int> voteSuffix;
     array<double, NBUCKET> cost;
     V suffix;
     // Most trials only rewind. Save the appended suffix when a tree branch
@@ -317,6 +323,12 @@ struct AC {
         mark=a.tape.size();
         if(suffixFrom!=SIZE_MAX)while(mark && (a.tape[mark-1]>>32)>=suffixFrom)--mark;
         selected.assign(a.tape.begin()+mark,a.tape.end());
+        if(a.voteInput) {
+          auto& v=*a.voteInput;
+          inputMark=v.size();
+          while(inputMark && size_t(v[inputMark-1])>mark)inputMark-=v[inputMark-2];
+          voteSuffix.assign(v.begin()+inputMark,v.end());
+        }
         if(!a.fused)prob=a.p;
         return;
       }
@@ -348,6 +360,12 @@ struct AC {
           a.tape.resize(mark);a.p=prob;
         }
         a.tape.insert(a.tape.end(),selected.begin(),selected.end());
+        if(a.voteInput) {
+          auto& v=*a.voteInput;
+          ck(inputMark<=v.size());
+          v.resize(inputMark);
+          v.insert(v.end(),voteSuffix.begin(),voteSuffix.end());
+        }
         return;
       }
       if(a.sparseUndo){
@@ -1214,10 +1232,10 @@ struct Pic {
     for (int j=0;j<h;j+=4) for (int i=0;i<w;i+=4)
       txbHistory[mapIdx(W,x+i,y+j)]=code;
   }
-  void codeReverseCoeff(int bw, int bh, int s, int g, const uint16_t* zz, int last, int* co, const int* qs, bool dq) {
+  template<bool fast> void codeReverseCoeff(int bw, int bh, int s, int g, const uint16_t* zz, int last, int* co, const int* qs, bool dq) {
     io.bucket = B_EOB;
     const int maxGroup = 4 + 2 * s - (bw != bh);  // log2(area) for the supported shapes
-    const bool rich=(io.richMode && io.richMode!=3) || (io.mirror && io.mirror->richMode && io.mirror->richMode!=3);
+    const bool rich=!fast && ((io.richMode && io.richMode!=3) || (io.mirror && io.mirror->richMode && io.mirror->richMode!=3));
     const uint32_t shape=unsigned(bw==bh?0:bw>bh?1:2);
     AC* modelIO=io.richMode ? &io : io.mirror;
     const int spectral=rich && modelIO ? modelIO->spectral : 0;
@@ -1243,7 +1261,7 @@ struct Pic {
     uint8_t levels[32 * 32]{};  // clipped absolute levels, visited positions only
     int8_t signs[32 * 32];
     if (rich) std::fill_n(signs,bw*bh,0);
-    AC* adaptive=io.stepSyntax==3 ? &io : io.mirror;
+    AC* adaptive=fast?nullptr:io.stepSyntax==3 ? &io : io.mirror;
     if (adaptive && adaptive->stepSyntax!=3) adaptive=nullptr;
     int run=0,state=0,nonzero=0;
     int rowEnergy[32]{},colEnergy[32]{};
@@ -1376,7 +1394,7 @@ struct Pic {
         adaptive->signState=rs+1+3*(ds+1+3*(r2+1+3*(d2+1+3*(rd+1+3*(flat+2*int(m>1))))));
       }
       int sign=enc && srcLevel<0;
-      if (!io.projected) {
+      if (!io.projected && !io.swift.defer) {
         if (io.mirror && io.mirror->projected) sign=io.richCore(cxSign(idx),srcLevel<0,sh);
         else sign=rich ? io.richBit(cxSign(idx),srcLevel<0,sh) : io.bit(cxSign(idx),srcLevel<0);
       }
@@ -1430,6 +1448,7 @@ struct Pic {
   // Shared writer/reader, including CBP. On return co holds dequantized
   // coefficients. No prediction history is changed by this function.
 #include "group_ac.inc"
+#include "prefix_sign.inc"
 #include "projected_sign.inc"
   // Quantized spectral fingerprint of the same color boundary, or of
   // the nearest complete translated blocks. Only committed samples enter.
@@ -1520,7 +1539,18 @@ struct Pic {
       }
       signCoder->edgeClass=gap+8*(txbActivity+4*int(groupMacro));
     }
+    const int entryBin=int(io.tape.size());
+    const bool deferred=!enc && io.swift.signs && voteEligible(bw,bh,pred,large);
+    io.swift.defer=deferred;
     const int any=normalCoeffs(bw,bh,g,co,qs,zz,dq);
+    if(deferred){
+      io.swift.reading=true;
+      if(any) readSwift(bw,bh,co,zz,x,y,pred);
+      io.swift.reading=false;
+      io.swift.defer=false;
+    }
+    if (any && collectVotes && voteEligible(bw,bh,pred,large))
+      collectBlock(bw,bh,co,zz,x,y,pred,entryBin);
     if (any && signCoder && signCoder->projected) {
       ck(!dq && (flags & F_REVERSE_COEFF));
       projectSigns(*signCoder,bw,bh,co,qs,zz,x,y,pred,large);
@@ -1578,7 +1608,9 @@ struct Pic {
                        : io.bit(c,last>=0);
     if (!enc) fill_n(co, count, 0);
     if (any && (flags & F_REVERSE_COEFF)) {
-      codeReverseCoeff(bw, bh, s, g, zz, last, co, qs,dq);
+      if(fastIntra && enc && !io.mirror && !io.richMode && !io.projected && !io.boundary && io.stepSyntax!=3 && !dq)
+        codeReverseCoeff<true>(bw, bh, s, g, zz, last, co, qs,false);
+      else codeReverseCoeff<false>(bw, bh, s, g, zz, last, co, qs,dq);
     } else if (any) {
       // Legacy square syntax retains forward traversal, including the last significance.
       io.bucket = B_EOB;
@@ -1608,6 +1640,7 @@ struct Pic {
   void pixelQuant(int x, int y, int bw, int bh, int type, int g,
                   const int* pr, int* co, const int* qs, const I* unrounded, const uint16_t* zz,
                   const int* residualMap) {
+    if (fastIntra && bw<=8 && bank) return;
     if (activity.cells && !residualSearch && quantSearch == 1) {
       if (std::all_of(co,co+bw*bh,[](int v) { return v==0; })) return;
       const auto s = activity.block(x,y,bw,bh);
@@ -2157,6 +2190,7 @@ struct Pic {
     const double prior = io.rdBits();
     emit(false, {}, false, 0);
     double best = rdObjective(blockSse(x, y, bw, bh), io.rdBits() - prior);
+    if(fastIntra&&best<=double(bw*bh)*q*q/45)return;
     winner.snapshot(x, y, bw, true, entry.state.pos / 8, bh);
     int railWin=0;
     auto test = [&](RailTuple t, int type) {
@@ -2198,7 +2232,8 @@ struct Pic {
     auto shortlist=direct&&(route&1)?preferred():railShortlist(x,y,bw,bh,e);
     for (const RailPick pick : shortlist) if (pick.axis >= 0) {
       seed({pick, false});
-      if (allowShear && pick.slope) seed({pick, true});
+      if (allowShear && pick.slope && (!fastIntra || !h || h->cls==3 || best>double(bw*bh)*q*q/10)) seed({pick, true});
+      if (fastIntra && h && !h->nearTie)break;
     }
     if ((railTools & T_RAIL_MODEL) && n.word) seed(railForWord(n.word));
 
@@ -2571,7 +2606,41 @@ struct Pic {
 #include "tx_sub.inc"
 #include "next_residual.inc"
 #include "next_predict.inc"
+  // Eight joint chroma predictions per vector. The scalar border path
+  // clamps the surrounding luma samples individually.
+  template<class Fit>
+  bool fastJoint(int* pred,const Fit& f,int x,int y,int bw,int bh) const {
+    if (!fastIntra || bw%8 || (f.k==1 && (!x || !y || x+bw>=w || y+bh>=h))) return false;
+    const auto load=[](const uint16_t* p){
+      auto a=_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)p));
+      return _mm256_srli_epi32(_mm256_add_epi32(a,_mm256_set1_epi32(4)),3);
+    };
+    auto round=[](__m256i a,int bits){
+      auto z=_mm256_add_epi32(_mm256_abs_epi32(a),_mm256_set1_epi32(1<<(bits-1)));
+      return _mm256_sign_epi32(_mm256_srli_epi32(z,bits),a);
+    };
+    auto bias=_mm256_set1_epi32(-f.a*f.u-f.b*f.v);
+    for(int j=0;j<bh;++j)for(int i=0;i<bw;i+=8){
+      size_t at=size_t(y+j)*w+x+i;
+      auto p=lumaQ3->data()+at;
+      auto z=load(p),v=z;
+      if(f.k==1){
+        auto rows=_mm256_add_epi32(load(p-w),load(p+w));
+        auto cols=_mm256_add_epi32(load(p-1),load(p+1));
+        v=round(_mm256_sub_epi32(_mm256_slli_epi32(z,2),_mm256_add_epi32(rows,cols)),2);
+      }else if(f.k==2){
+        auto d=_mm256_sub_epi32(z,_mm256_set1_epi32(512));
+        v=_mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(d,d),_mm256_set1_epi32(256)),9);
+      }else v=load(chromaUQ3->data()+at);
+      auto d=_mm256_add_epi32(_mm256_mullo_epi32(z,_mm256_set1_epi32(f.a)),_mm256_mullo_epi32(v,_mm256_set1_epi32(f.b)));
+      auto b=_mm256_add_epi32(round(_mm256_add_epi32(d,bias),8),_mm256_set1_epi32(f.dc));
+      _mm256_storeu_si256((__m256i*)(pred+j*bw+i),_mm256_min_epi32(_mm256_max_epi32(b,_mm256_setzero_si256()),_mm256_set1_epi32(mx)));
+    }
+    return true;
+  }
+#define IPL_FAST_JOINT
 #include "block_cfl.inc"
+#undef IPL_FAST_JOINT
   std::array<Trials,4> partitionTrials;
   AC::Checkpoint quantTrial;
 
@@ -2702,6 +2771,21 @@ struct Pic {
   // same causal state. Children of the quad branch are locally greedy.
   void rdTree(int x, int y, int n) {
     int splitHint=partitionHint(x,y,n);
+    // Compare a shared direction to the sum of independent 8x8 choices.
+    // On chroma use the already available activity range instead.
+    if (fastIntra && bank && (n==32 || n==16)) {
+      if (auto h=hint(x,y,n)) {
+        const bool split=n==32 ?
+          (h->cls<=1 ? h->win : h->span<=q ? h->angle>18 : h->runner>1) :
+          (h->span<=6*q ? h->angle>64 && h->cls>=2 :
+           h->cls==3 || (h->cls==2 && h->runner<=192));
+        splitHint=split?2:1;
+      }
+    }
+    if (fastIntra && !bank && n==32 && activity.cells) {
+      auto b=activity.block(x,y,n,n);
+      splitHint=b.high-b.low>q*2?2:1;
+    }
     if (splitHint==2 || (splitHint!=1 && forceFastQuad(x,y,n))) {
       codeSplit(n,SPLIT_QUAD);
       ++splits;

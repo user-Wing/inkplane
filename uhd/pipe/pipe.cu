@@ -31,6 +31,19 @@ extern "C" __global__ void reducePicks(const unsigned* cost,const Stats* stats,P
  __syncwarp();
  auto& pick=p[offset(n*8)+block];
  if(!m)pick=rank(stats,s+threadIdx.x,b,n);
+ if (blend&524288) {
+  unsigned low=localMinimum(cost,b,n,m);
+  int active=0;
+  for(int k=m;k<n*n;k+=32){
+   const auto& z=stats[b+k/n*C+k%n];
+   active+=z.hi-z.lo>=max(7,q/2);
+  }
+  for (int stride=16;stride;stride>>=1) {
+   low+=__shfl_down_sync(0xffffffff,low,stride);
+   active+=__shfl_down_sync(0xffffffff,active,stride);
+  }
+  if(!m)plan(pick,s[threadIdx.x+pick.first],low,active,n,q);
+ }
  if((blend&49152)&&n<8){
   __syncwarp();
   if(m<22)s[threadIdx.x]=mixSse(src,b,n*8,m);
@@ -96,4 +109,57 @@ extern "C" __global__ void collect(const Wide* sums,Wide* dst){
  if(i>=Sz)return;Wide v=0;
  for(int j=0;j<64;++j)v+=sums[j*Sz+i];
  dst[i]=v;
+}
+
+// The encoder already knows every sign after RD. Each block follows
+// its own magnitude order, consulting only the preceding signed prefix.
+using LL=long long;
+__device__ __forceinline__ LL amp(LL a){return a<0?-a:a;}
+__device__ __forceinline__ void addVote(LL d,LL z,LL& cost,LL& mass){
+ cost+=amp(d-z)-amp(d+z);
+ mass+=amp(z);
+}
+__device__ __forceinline__ LL sumVote(LL v){
+ #pragma unroll
+ for(int n=16;n;n>>=1)v+=__shfl_down_sync(0xffffffff,v,n);
+ return v;
+}
+extern "C" __global__ void prefixVote(const int* offsets,const int* inputs,const Matrices* t,unsigned* out){
+ const int* a=inputs+offsets[blockIdx.x];
+ const int w=a[0],h=a[1],start=a[2],count=a[3],side=a[4],n=w*h;
+ const int* pix=a+5;
+ const int* left=pix+n;
+ const int* top=left+h;
+ const int* coef=top+w;
+ const int* hx=t->inv+(w==32?320:w==16?64:0);
+ const int* hy=t->inv+(h==32?320:h==16?64:0);
+ const int tid=threadIdx.x,lane=tid&31;
+ __shared__ LL p[1024],b[1024],s[4][4];
+ for(int k=tid;k<n;k+=128)p[k]=16384LL*pix[k];
+ for(int j=0;j<count;++j){
+  const int idx=coef[2*j],val=coef[2*j+1],u=idx%w,v=idx/w;
+  for(int k=tid;k<n;k+=128)b[k]=LL(abs(val))*hx[(k%w)*w+u]*hy[(k/w)*h+v];
+  __syncthreads();
+  LL cost=0,mass=0,bend=0,norm=0;
+  for(int k=tid;k<n;k+=128){
+   int x=k%w,y=k/w;
+   if(x)addVote(p[k]-p[k-1],b[k]-b[k-1],cost,mass);
+   else if(side&1)addVote(p[k]-16384LL*left[y],b[k],cost,mass);
+   if(y)addVote(p[k]-p[k-w],b[k]-b[k-w],cost,mass);
+   else if(side&2)addVote(p[k]-16384LL*top[x],b[k],cost,mass);
+   if(side&4){
+    if(x>=2)addVote(p[k]-2*p[k-1]+p[k-2],b[k]-2*b[k-1]+b[k-2],bend,norm);
+    if(y>=2)addVote(p[k]-2*p[k-w]+p[k-2*w],b[k]-2*b[k-w]+b[k-2*w],bend,norm);
+   }
+  }
+  cost=sumVote(cost);mass=sumVote(mass);bend=sumVote(bend);norm=sumVote(norm);
+  if(!lane){s[0][tid/32]=cost;s[1][tid/32]=mass;s[2][tid/32]=bend;s[3][tid/32]=norm;}
+  __syncthreads();
+  if(!tid){
+   for(int k=1;k<4;k++){cost+=s[0][k];mass+=s[1][k];bend+=s[2][k];norm+=s[3][k];}
+   LL a=cost*(w+h)/(mass+1),c=bend*(w+h)/(norm+1);
+   out[start+j]=unsigned(12+(a<-12?-12:a>12?12:a))|(unsigned(norm?7+(c<-7?-7:c>7?7:c):15)<<8);
+  }
+  for(int k=tid;k<n;k+=128)p[k]+=val<0?-b[k]:b[k];
+ }
 }
