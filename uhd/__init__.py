@@ -162,7 +162,7 @@ def encode(source, q, preset, device="auto"):
         return _pipe(work, q, preset, device)
 
 
-def decode(packet, workers=4, *, cpu=False):
+def decode(packet, workers=4, *, cpu=False, devices=None):
     if not 1 <= workers <= 32 or not 8 <= len(packet) <= 256 << 20:
         raise ValueError("Invalid packet size or worker count")
     with TemporaryDirectory() as tmp:
@@ -181,7 +181,7 @@ def decode(packet, workers=4, *, cpu=False):
             if not 9 <= q <= 512 or body[:4] not in (b"ICRJ", b"ICRK", b"ICRT"):
                 raise ValueError("Invalid R5 payload")
             base = decode(pre + b"IPF1\0" + body, workers)
-            (work / "restored").write_bytes(restore(base, q, cpu))
+            (work / "restored").write_bytes(restore(base, q, cpu, devices))
             _run(work, "pipe", "finish-r5", "restored", "output")
         else:
             (work / "packet").write_bytes(packet)
@@ -189,4 +189,6 @@ def decode(packet, workers=4, *, cpu=False):
         data = (work / "output").read_bytes()
         if len(data) != FRAME or np.frombuffer(data, "<u2").max() > 1023:
             raise ValueError("Invalid reconstructed frame")
+        if devices is not None:
+            devices.add("cpu")
         return data

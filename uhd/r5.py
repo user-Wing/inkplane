@@ -22,8 +22,10 @@ def _model(cpu):
     return ort.InferenceSession(model, opts, providers=providers)
 
 
-def restore(raw, q, cpu=False):
+def restore(raw, q, cpu=False, devices=None):
     net = _model(cpu)
+    if devices is not None and "DmlExecutionProvider" in net.get_providers():
+        devices.add("directml")
     src = np.frombuffer(raw, "<u2").astype(np.float32)
     y = src[:3840*2160].reshape(1, 1, 2160, 3840)
     uv = src[3840*2160:].reshape(1, 2, 1080, 1920)
