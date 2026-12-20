@@ -21,6 +21,7 @@ COLOR_PROFILES = (b"N17R", b"N17C")
 MAGICS = (*PROFILES, b"IPJ1", b"IPJ2", b"IPJ3", b"IPN1")
 W, H = 3840, 2160
 I2_STEP = 150
+TRADITIONAL_RESIDUALS = (b"ICR1", b"ICR3", b"ICR4", b"ICR5", b"ICR8", b"ICR9")
 
 
 class TensorWorkerError(RuntimeError):
@@ -217,7 +218,7 @@ def unpack(packet):
     residual = buf[end:-4]
     if not (1 <= w <= W and 1 <= h <= H and 428 <= n <= 128 << 20 and buf[12:16] in (*PROFILES, *COLOR_PROFILES)
             and len(buf) >= end + 4 and bool(residual) == (buf[:4] in (b"IPJ2", b"IPJ3"))
-            and (buf[:4] != b"IPJ2" or residual[:4] in (b"ICR3", b"ICR4"))
+            and (buf[:4] != b"IPJ2" or residual[:4] in TRADITIONAL_RESIDUALS)
             and (buf[:4] != b"IPJ3" or ((w, h) == (W, H) and residual[:4] in
                  (b"IPR5", b"IPW2", b"IPE1", b"IPF1", b"IPP2", b"ICRJ", b"ICRK", b"ICRT")))
             and zlib.crc32(buf[4:-4]) == int.from_bytes(buf[-4:], "little")):
@@ -302,7 +303,7 @@ def decode(session, packet, output, work, workers):
     subprocess.run([BUILD / "ink-d3d.exe", "apply-joint", str(w), str(h), yuv, params, filtered], check=True)
     if residual:
         stream, diff = work / "residual.ink", work / "diff.yuv"
-        if residual[:4] in (b"ICR3", b"ICR4"):
+        if residual[:4] in TRADITIONAL_RESIDUALS:
             stream.write_bytes(residual)
             subprocess.run([BUILD / "ink-d3d.exe", "dec", str(workers), stream, diff], check=True)
         else:

@@ -202,6 +202,26 @@ class NativeImages(unittest.TestCase):
     def test_fusion(self):
         self.check_mode("fusion")
 
+    def test_i2_compact_edge(self):
+        # A wide partial tile uses a compact P2 residual inside IPJ2.
+        w, h = 1920, 1080
+        session = fusion.Session("d3d12-linalg")
+        session.devices = set()
+        self.addCleanup(session.close)
+        opt = SimpleNamespace(mode="fusion", preset="i2", crf=36, pix_fmt="yuv420",
+                              depth=10, colorspace="yuv", progressive=False)
+        with TemporaryDirectory() as folder:
+            src, out, dst = [Path(folder)/n for n in ("src", "out.ipl", "dst")]
+            np.linspace(0, 1023, w*h*3//2, dtype="<u2").tofile(src)
+            ipl_frame.encode(src, out, w, h, opt, True, session)
+            packet = out.read_bytes()[ipl_frame.HEADER.size + ipl_frame.RECORD.size:]
+            self.assertEqual(packet[:4], b"IPJ2")
+            tile = Path(folder)/"tile"
+            tile.write_bytes(packet)
+            self.assertIn(fusion.unpack(tile)[-1][:4], (b"ICR5", b"ICR8", b"ICR9"))
+            ipl_frame.decode(out, dst, True, False, session)
+            self.assertEqual(src.stat().st_size, dst.stat().st_size)
+
     def test_seams(self):
         for w, h, grid in [(3843, 3, "yuv422"), (3, 2163, "yuv420")]:
             planes = [np.full(d, 128, "u1") for d in shapes(w, h, grid)]
