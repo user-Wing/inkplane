@@ -5,6 +5,22 @@
     const int side = std::max(bw, bh);
     if (!enc || stepMode < 1 || bw < 4 || bh < 4 || side < 8 || side > 16 ||
         x < 0 || y < 0 || x > w - bw || y > h - bh) return answer;
+    if(screen>=6 && (ties&256) && bank && bw==bh){
+      if(!hint(x,y,bw))return answer;
+      auto& seed=reinterpret_cast<const pipe2::EdgeSeed*>(bank+pipe2::records)[pipe2::slot(ox+x,oy+y,bw)];
+      if(seed.highAxis){
+        StepGeom p;
+        p.axis=(seed.highAxis>>10)-1;p.a=seed.a;p.slope=seed.slope;
+        p.span=seed.span;p.band=p.span!=0;
+        auto anchors=stepAnchors(x,y,bw,bh,dc,p);
+        p.l0=stepLevel(seed.low,anchors[0]);
+        p.l1=stepLevel(seed.highAxis&1023,anchors[1]);
+        p.valid=anchors[0]+p.l0*stepQuant()!=anchors[1]+p.l1*stepQuant();
+        answer[2*int(p.band)+p.axis]=p;
+        ++fineLookups;fineCandidates+=p.valid;
+      }
+      return answer;
+    }
     if (fineFrame) {
       ++fineLookups;
       for (int slot=0;slot<(fineFrame->singleLine ? 1 : 2);++slot) {

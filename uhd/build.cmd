@@ -23,6 +23,9 @@ call :flags || exit /b 1
 cl %CLFLAGS% /arch:AVX2 /I"%ZLIB_DIR%" /DIPL_MH1 /DIPL_B2 /DIPL_B3 /DIPL_INHERIT ink_speed.cpp activity.cpp direct3d.cpp inverse_avx512.obj quant512.obj /Fe:..\ipl-ties.exe /link %LIBS% ..\..\src\inkz.lib || exit /b 1
 cl %CLFLAGS% /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS restore_edge.cpp /Fe:..\ipl-edge.exe || exit /b 1
 cd ..\pipe
+pushd "%ROOT%\uhd\pipe" || exit /b 1
+rc /nologo /fo "%ROOT%\build\pipe\prior.res" prior.rc || exit /b 1
+popd
 call :flags || exit /b 1
 fxc /nologo /O3 /Ges /T cs_5_0 /E main /Fh oriented_fit_shader.h /Vn orientedFitShader oriented_fit.hlsl || exit /b 1
 fxc /nologo /O3 /Ges /T cs_5_0 /E reduce /Fh oriented_reduce_shader.h /Vn orientedReduceShader oriented_fit.hlsl || exit /b 1
@@ -42,7 +45,7 @@ if defined GLSLC (
   set "VKLIB=activity_vk.lib /DELAYLOAD:vulkan-1.dll"
 )
 if defined INK_NVCC "%INK_NVCC%" -O3 -cubin -arch=sm_89 -std=c++17 pipe.cu -o ..\ipl-pipe.cubin || exit /b 1
-cl %CLFLAGS% /arch:AVX2 /I"%ZLIB_DIR%" %LINALG% %VK% ink_speed.cpp pipe.cpp activity.cpp direct3d.cpp inverse_avx512.obj quant512.obj /Fe:..\ipl-pipe.exe /link %VKLIB% %LIBS% ..\..\src\inkz.lib || exit /b 1
+cl %CLFLAGS% /arch:AVX2 /I"%ZLIB_DIR%" %LINALG% %VK% ink_speed.cpp pipe.cpp asset.cpp prior.res activity.cpp direct3d.cpp inverse_avx512.obj quant512.obj /Fe:..\ipl-pipe.exe /link %VKLIB% %LIBS% ..\..\src\inkz.lib || exit /b 1
 exit /b 0
 
 :flags

@@ -1,8 +1,9 @@
 #include "wide_bank.hpp"
 // All AC basis vectors sum to zero. Centre the box averages before subtracting
 // the causal DC. Only the DC term needs to be completed in tile order.
-extern "C" __global__ void macroDct(const Pixel* src,const Matrices* mat,int q,WideBank* dst){
- int b=blockIdx.x/4,m=blockIdx.x%4,k=threadIdx.x;
+template<int m>
+__device__ __forceinline__ void macroShape(const Pixel* src,const Matrices* mat,int q,WideBank* dst){
+ int b=blockIdx.x/4,k=threadIdx.x;
  Shape s(*mat,m,b);
  const Pixel* tile=src+s.y*W+s.x;
  __shared__ int a[1024],t[1024],dc,estimate;
@@ -58,4 +59,13 @@ extern "C" __global__ void macroDct(const Pixel* src,const Matrices* mat,int q,W
   __syncthreads();
  }
  if(!k)dst->meta[b].rd[m]=rdCost(total,cost[0]+6,q);
+}
+
+extern "C" __global__ void macroDct(const Pixel* src,const Matrices* mat,int q,WideBank* dst){
+ switch(blockIdx.x%4){
+  case 0:macroShape<0>(src,mat,q,dst);break;
+  case 1:macroShape<1>(src,mat,q,dst);break;
+  case 2:macroShape<2>(src,mat,q,dst);break;
+  default:macroShape<3>(src,mat,q,dst);
+ }
 }

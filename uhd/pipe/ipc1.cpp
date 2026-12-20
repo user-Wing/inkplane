@@ -1550,7 +1550,7 @@ struct Pic {
       io.swift.defer=false;
     }
     if (any && collectVotes && voteEligible(bw,bh,pred,large))
-      collectBlock(bw,bh,co,zz,x,y,pred,entryBin);
+      collectBlock(bw,bh,co,x,y,pred,entryBin);
     if (any && signCoder && signCoder->projected) {
       ck(!dq && (flags & F_REVERSE_COEFF));
       projectSigns(*signCoder,bw,bh,co,qs,zz,x,y,pred,large);
@@ -2191,6 +2191,7 @@ struct Pic {
     emit(false, {}, false, 0);
     double best = rdObjective(blockSse(x, y, bw, bh), io.rdBits() - prior);
     if(fastIntra&&best<=double(bw*bh)*q*q/45)return;
+    if(cheapTrial(x,y,bw,bh) && best<=double(bw*bh)*q*q/(candidate==2?22:10)){++routes[25];return;}
     winner.snapshot(x, y, bw, true, entry.state.pos / 8, bh);
     int railWin=0;
     auto test = [&](RailTuple t, int type) {
@@ -2218,12 +2219,14 @@ struct Pic {
     const auto h=(route&129)&&bw==bh?hint(x,y,bw):nullptr;
     bool direct=h && h->cls>=2 && (!h->nearTie || h->cls==4);
     if(direct&&cautious&&(h->cls!=2||h->span<6*q))direct=false;
+    const bool narrow=(candidate==3 || candidate==4 || candidate==9) && h && (candidate==4 || h->certain || (candidate==3 && !h->nearTie));
+    if(narrow)direct=true;
     bool audit=direct && (route&128);
     const auto preferred=[&](){
       std::array<RailPick,4> a{{{-1,0},{-1,0},{-1,0},{-1,0}}};
       for(int id:{int(h->first),int(h->second)})if(e.mask&(1<<(id/9))){
         a[id/9]={id/9,pipe2::slope(id)};
-        if(h->cls==4&&!h->nearTie)break;
+        if(narrow || (h->cls==4&&!h->nearTie))break;
       }
       return a;
     };
@@ -2232,8 +2235,8 @@ struct Pic {
     auto shortlist=direct&&(route&1)?preferred():railShortlist(x,y,bw,bh,e);
     for (const RailPick pick : shortlist) if (pick.axis >= 0) {
       seed({pick, false});
-      if (allowShear && pick.slope && (!fastIntra || !h || h->cls==3 || best>double(bw*bh)*q*q/10)) seed({pick, true});
-      if (fastIntra && h && !h->nearTie)break;
+      if (allowShear && pick.slope && (!fastIntra || fullLines || !h || h->cls==3 || best>double(bw*bh)*q*q/10)) seed({pick, true});
+      if (fastIntra && !fullLines && h && !h->nearTie)break;
     }
     if ((railTools & T_RAIL_MODEL) && n.word) seed(railForWord(n.word));
 
@@ -2773,18 +2776,63 @@ struct Pic {
     int splitHint=partitionHint(x,y,n);
     // Compare a shared direction to the sum of independent 8x8 choices.
     // On chroma use the already available activity range instead.
-    if (fastIntra && bank && (n==32 || n==16)) {
+    if(screen>=6 && n==32){
+      auto h=hint(x,y,n);
+      splitHint=(h && screen==6 && h->span>q && h->runner>1)?2:1;
+      if((ties&2) && h){
+        // Expand structure, keep coherent ramps together.
+        bool edge=h->cls==2 || h->cls==3;
+        splitHint=h->span>q/2 && (h->angle>24 || (edge && h->runner>8 && h->span>q))?2:1;
+      }
+    }else if (fastIntra && bank && (n==32 || n==16)) {
       if (auto h=hint(x,y,n)) {
         const bool split=n==32 ?
           (h->cls<=1 ? h->win : h->span<=q ? h->angle>18 : h->runner>1) :
           (h->span<=6*q ? h->angle>64 && h->cls>=2 :
            h->cls==3 || (h->cls==2 && h->runner<=192));
         splitHint=split?2:1;
+        // Reopen ambiguous 16x16 nodes for causal leaf vs child comparison.
+        if (n==16 && sift16 && h->span>3*q) {
+          if (sift16==1 ? h->cls>=2 : h->cls==3 && h->span>4*q && h->span<=10*q)
+            splitHint=0;
+        }
+      }
+    }
+    if(ties && fastIntra && bank && n==16){
+      if(auto h=hint(x,y,n)){
+        bool edge=h->cls==2 || h->cls==3;
+        if((ties&2) && screen>=6 && edge && h->span>2*q){
+          splitHint=(h->angle>32 || (h->cls==3 && h->span>4*q))?2:1;
+        }
+        if((ties&16) && edge && h->nearTie && h->span>2*q){
+          splitHint=0;
+          ++routes[25];
+        }
+      }
+    }
+    if (screen && bank && n==16 && !splitHint && oy+y+16<=pipe2::H/64*64) {
+      if(auto h=hint(x,y,n)){
+        // Only strong votes pre-empt the causal search on uncertain edges.
+        if(h->copy<(screen>=3?63:48) && h->span<=4*q)splitHint=1;
+        else if(h->copy>(screen>=3?75:110) && h->span>5*q)splitHint=2;
+        if(splitHint)++routes[24];
       }
     }
     if (fastIntra && !bank && n==32 && activity.cells) {
       auto b=activity.block(x,y,n,n);
-      splitHint=b.high-b.low>q*2?2:1;
+      splitHint=screen==4?1:b.high-b.low>q*2?2:1;
+    }
+    if (!splitHint && candidate>=2 && (n==16 || n==32)) {
+      if(auto a=hint(x,y,n)){
+        if(candidate==9){
+          if(a->split==1 && a->certain)splitHint=1;
+        }else if (candidate>=7){
+          if (a->split==2 && a->span>3*q) splitHint=2;
+        }else if (a->split==1 && (a->certain || candidate>=4)) splitHint=1;
+        else if (a->split==2 && candidate>=3 && a->span>3*q) splitHint=2;
+        else if (candidate>=4 && (cautious || candidate==4)) splitHint=a->split==3?1:2;
+        if(splitHint)++routes[24];
+      }
     }
     if (splitHint==2 || (splitHint!=1 && forceFastQuad(x,y,n))) {
       codeSplit(n,SPLIT_QUAD);
@@ -2806,6 +2854,12 @@ struct Pic {
     codeSplit(n, SPLIT_NONE);
     leaf(x, y, n);
     double best = rdObjective(blockSse(x, y, n), io.rdBits() - prior);
+    if(candidate==8 && (n==16 || n==32)){
+      auto h=hint(x,y,n);
+      if(h && h->split==1 && h->certain && best<=double(n*n)*q*q/12){
+        ++routes[25];return;
+      }
+    }
     if (route && earlyLeaf(x,y,n,best)) return;
     if ((route&256) && !bank && best<=double(n*n)*q*q/36)return;
     if (fastPath && best <= double(n*n)*q*q/22) return;

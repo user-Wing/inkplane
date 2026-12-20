@@ -2,7 +2,13 @@
   const pipe2::Pick* bank=nullptr;
   const pipe2::WideBank* spectral=nullptr;
   const pipe2::Matrices* tables=nullptr;
-  bool fastIntra=false;
+  bool fastIntra=false,fullLines=false;
+  int screen=0,sift16=0,candidate=0,ties=0;
+  bool cheapTrial(int x,int y,int bw,int bh)const{
+    if(candidate<2 || (candidate>=5 && candidate!=9) || bw!=bh || bw>32)return false;
+    auto p=hint(x,y,bw);
+    return p && p->certain && (candidate>=3 || p->span<=2*q);
+  }
   int wideMode=0;
   bool cautious=false,cacheShape=false;
   array<vector<int>,16> shapeQuant;
@@ -15,6 +21,9 @@
     // Higher rates are only estimates, not lower bounds.
     bool keep=rd[m]<=best*(conservative?1.55:1.20)+double(q)*q;
     keep&=16.*rd[m]<normal*(conservative?2.0:1.45)+double(q)*q*16;
+    if(candidate==6 && !cautious && keep && rd[m]>best*1.18+double(q)*q && rd[m]*16.>normal){
+      keep=false;++routes[22];
+    }
     if(!keep)++routes[17];
     return keep;
   }
@@ -29,6 +38,24 @@
   }
   void tuneRegion(int x,int y,int base){
     auto p=hint(x,y,64);
+    if(screen>=6){
+      if(p)++routes[p->cls];
+      if(ties&(8|256)){
+        bool edge=p && (p->cls==2 || p->cls==3) && p->span>q;
+        lineBonus=edge?-6:-256;
+        searchStepCarry=edge && p->nearTie && (ties&8);
+        proposeRail=edge && (ties&8);
+      }
+      if(ties&32){
+        int g=p?p->cls:4;
+        static const int scale[]={48,38,56,48,45};
+        rdLambdaQ8=base*scale[g]/48;
+        deadZone=g==3?78:90;
+        msRd=g==1?128:g==2?112:g==3?48:0;
+        edgeRd=g==3?24:g==2?12:0;
+      }
+      return;
+    }
     if(p)++routes[p->cls];
     if((route&64) && bank){
       bool line=p&&(p->cls==2||p->cls==3);

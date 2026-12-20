@@ -338,16 +338,36 @@
         if (detail) macroDetail(x,y);
       } else normalTile(x,y);
     };
-    if (!enc || macroNoise(x,y)>max(40,q/2)) { emit(false,16,0); return; }
+    if (!enc || ((screen<4 || screen==5) && macroNoise(x,y)>max(40,q/2))) { emit(false,16,0); return; }
     auto& base=wideTrials.entry; auto& win=wideTrials.winner;
     base.p=win.p=this;
     base.snapshot(x,y,64,true);
     const double rate=io.rdBits();
-    if(wideMode && fastIntra) {
+    if(wideMode && (fastIntra || screen)) {
       // Open-loop rank, then visit only the top shape and the ordinary tree.
       auto costs=spectral->meta[wideIndex(x,y)].rd;
       int s=int(min_element(costs,costs+4)-costs);
       if (s>=2 && !(experiment&X_RECT_WIDE)) s=costs[1]<costs[0];
+      if(screen){
+        auto h=hint(x,y,64);
+        int limit=screen==1?16:screen==2?36:screen==5?40:screen==6?48:64;
+        if((ties&1) && h){
+          bool detail=h->cls>=2 && h->span>q;
+          limit=detail?(h->cls==3?8:16):32;
+        }
+        bool compare=(ties&64) && h && h->cls>=2 && h->span>q && h->copy<80;
+        if(!compare && screen>=6 && h && h->copy>=limit){
+          ++routes[22];emit(false,16,0);return;
+        }
+        if(!compare && h && (screen==4 || screen>=6 || (h->copy<limit && h->span>q/2))){
+          emit(true,s==1?32:16,0,false,s<2?0:s-1);
+          if(screen>=3 || rdObjective(blockSse(x,y,64),io.rdBits()-rate)
+              <=20.*costs[s]+q*double(q)*16){
+            ++routes[20];return;
+          }
+          ++routes[21];base.restore(x,y,64);
+        }
+      }
       emit(false,16,0);
       const double spent=io.rdBits()-rate;
       const double score=rdObjective(blockSse(x,y,64),spent);

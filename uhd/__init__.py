@@ -12,7 +12,8 @@ from . import lift
 from .policy import COMMON, COLOR_TUNES, color_policy
 
 BUILD = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1] / "build"
-PRESETS = ("p1-ties", "p2-mix", "p2-pipe", "p2-fast", "p2-vote", "p2-fine")
+NUMBERED = ("preset2", "preset3", "preset4", "preset5", "preset6", "preset7")
+PRESETS = ("p1-ties", "p2-mix", "p2-pipe", "p2-fast", "p2-vote", "p2-fine", *NUMBERED)
 FRAME = 3840 * 2160 * 3
 
 
@@ -23,7 +24,7 @@ def _run(work, name, *args, options=None, stdin=None):
                                    input=stdin, cwd=work, env=env)
 
 
-def _pipe_options(preset):
+def _pipe_options(preset, source=None):
     opts = dict(COMMON, INKPLANE_SPEED_UV_GRID="2", INKPLANE_SPEED_BUDGET="4",
                 INK_X_REFINE="0", INK_X_REVERSE_QUANT="3", INK_X_PART="1",
                 INK_P2_PATCH="1", INK_P2_FINISH="1", INK_P2_ENTROPY="1",
@@ -37,16 +38,40 @@ def _pipe_options(preset):
         opts.update(INK_ROUTE="1089", INK_TAPE="1", INK_FUSED="1", INK_X_LAMBDA_Y="36",
                     INK_LINE_DZ="65", INK_LINE_Y="6", INK_LINE_UV_Q="122", INK_X_FILTER_GRAD="0",
                     INK_X_REFINE="1")
-    if preset in ("p2-fast", "p2-vote"):
-        opts.update(INK_P2_FAST="2" if preset == "p2-vote" else "1", INK_TAPE="1", INK_FUSED="1",
+    if preset in ("p2-fast", "p2-vote", *NUMBERED):
+        mode = {"p2-fast": "1", "p2-vote": "2", "preset4": "1", "preset6": "1", "preset7": "1"}
+        opts.update(INK_P2_FAST=mode.get(preset, "4"), INK_TAPE="1", INK_FUSED="1",
                     INK_LINE_DZ="66", INK_LINE_Y="-2", INK_LINE_UV_Q="125", INK_X_LAMBDA_Y="45",
                     INK_X_FILTER_GRAD="0", INKPLANE_SPEED_BUDGET="5", INK_P3_PRUNE="1",
                     INK_P3_LINE="1", INK_X_PART="0", INK_X_REVERSE_QUANT="0", INK_P2_ENTROPY="0")
+    if preset == "preset3":
+        opts.update(INK_TIES="16", INK_X_LAMBDA_Y="36", INK_GPU_SEARCH="2", INK_DEFER_VOTES="1")
+    sift = preset == "preset2"
+    if preset in ("preset5", "preset6", "preset7"):
+        y = np.memmap(source, "<i2", "r", shape=(2160, 3840))
+        p = y[3::16, 3::16]
+        dx, dy = y[3::16, 4::16] - p, y[4::16, 3::16] - p
+        if preset == "preset7":
+            sift = not 3 <= np.abs(y[4::16, 4::16] - p - dx - dy).mean() < 10
+            opts.update(INK_GPU_SEARCH="6")
+        elif p.max() - p.min() >= 512 and np.count_nonzero(np.abs(dx) + np.abs(dy) > 32) * 1000 <= p.size:
+            # Broad smooth ramps need transform precision and very few line fits.
+            opts.update(INK_P2_FAST="4", INK_X_LAMBDA_Y="30", INK_X_PART="1", INK_DEFER_VOTES="1",
+                        INK_LINE_UV_Q="150", INK_LINE_Y="-256", INK_TIES="512", INK_FINISH="3")
+        else:
+            opts.update(INK_GPU_SEARCH="6", INK_TIES="772")
+            if preset == "preset5":
+                opts["INK_DEFER_VOTES"] = "1"
+    if sift:
+        opts.update(INK_P2_FAST="3" if preset == "preset2" else "1", INK_SIFT_16="1",
+                    INK_ROUTE="1089", INK_LINE_DZ="65", INK_X_LAMBDA_Y="36", INK_LINE_Y="6",
+                    INK_LINE_UV_Q="122", INK_X_REFINE="1", INK_X_PART="1",
+                    INK_X_REVERSE_QUANT="3", INKPLANE_SPEED_BUDGET="4")
     return opts
 
 
 def _pipe(work, q, preset, device):
-    opts = _pipe_options(preset)
+    opts = _pipe_options(preset, work / "source")
     if device == "auto":
         devices = ("d3d12-linalg", "d3d12", "vulkan", "d3d11", "cpu")
     else:
@@ -56,13 +81,17 @@ def _pipe(work, q, preset, device):
         matrix = "1" if backend == "d3d12-linalg" else "0"
         api = "d3d12" if matrix == "1" else backend
         opts.update(INK_D3D12_LINALG=matrix, INK_X_MATRIX_MRL=matrix,
-                    INK_PIPE="2" if device == "auto" or (preset in ("p2-fast", "p2-vote", "p2-fine") and matrix == "1") else "1")
+                    INK_PIPE="2" if device == "auto" or (preset in ("p2-fast", "p2-vote", "p2-fine", *NUMBERED) and matrix == "1") else "1")
         try:
             profile = json.loads(_run(work, "pipe", "batch-fine", api, "-", options=opts, stdin=row))
             packet = (work / "packet").read_bytes()
             info = dict(device=backend, cuda=profile.get("cuda"))
             if preset == "p2-vote":
                 info["sign_model"] = packet[4] if packet[:4] == b"IPW2" else 0
+            if preset in NUMBERED:
+                info["gradient"] = opts.get("INK_TIES") == "512"
+                if q > 8:
+                    packet = b"IPR5" + q.to_bytes(2, "little") + packet
             return packet, info
         except subprocess.CalledProcessError:
             if backend == devices[-1]:
@@ -133,7 +162,7 @@ def encode(source, q, preset, device="auto"):
         return _pipe(work, q, preset, device)
 
 
-def decode(packet, workers=4):
+def decode(packet, workers=4, *, cpu=False):
     if not 1 <= workers <= 32 or not 8 <= len(packet) <= 256 << 20:
         raise ValueError("Invalid packet size or worker count")
     with TemporaryDirectory() as tmp:
@@ -142,6 +171,18 @@ def decode(packet, workers=4):
             _restore(work, packet[60:], workers)
             (work / "params").write_bytes(packet[4:60])
             _run(work, "edge", "decoded", "params", "output")
+        elif packet[:4] == b"IPR5":
+            from .r5 import restore
+            q, body = int.from_bytes(packet[4:6], "little"), packet[6:]
+            offset = 5 if body[:4] in (b"IPE1", b"IPW2") else 0
+            pre, body = body[:offset], body[offset:]
+            if body[:4] == b"IPF1":
+                body = body[5:]
+            if not 9 <= q <= 512 or body[:4] not in (b"ICRJ", b"ICRK", b"ICRT"):
+                raise ValueError("Invalid R5 payload")
+            base = decode(pre + b"IPF1\0" + body, workers)
+            (work / "restored").write_bytes(restore(base, q, cpu))
+            _run(work, "pipe", "finish-r5", "restored", "output")
         else:
             (work / "packet").write_bytes(packet)
             _run(work, "pipe", "dec", workers, "packet", "output")

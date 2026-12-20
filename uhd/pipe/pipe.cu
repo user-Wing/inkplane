@@ -124,20 +124,33 @@ __device__ __forceinline__ LL sumVote(LL v){
  for(int n=16;n;n>>=1)v+=__shfl_down_sync(0xffffffff,v,n);
  return v;
 }
-extern "C" __global__ void prefixVote(const int* offsets,const int* inputs,const Matrices* t,unsigned* out){
+extern "C" __global__ void prefixVote(const int* offsets,const int* inputs,const Matrices* t,unsigned short* out){
  const int* a=inputs+offsets[blockIdx.x];
  const int w=a[0],h=a[1],start=a[2],count=a[3],side=a[4],n=w*h;
- const int* pix=a+5;
- const int* left=pix+n;
- const int* top=left+h;
- const int* coef=top+w;
+ const auto* pix=reinterpret_cast<const short*>(a+5);
+ const auto* left=pix+n;
+ const auto* top=left+h;
+ const auto* coef=reinterpret_cast<const int*>(top+w);
  const int* hx=t->inv+(w==32?320:w==16?64:0);
  const int* hy=t->inv+(h==32?320:h==16?64:0);
  const int tid=threadIdx.x,lane=tid&31;
  __shared__ LL p[1024],b[1024],s[4][4];
  for(int k=tid;k<n;k+=128)p[k]=16384LL*pix[k];
+ // Magnitude order with the same diagonal tie break as scanOf().
+ __shared__ int order[1024];
+ for(int j=tid;j<count;j+=128){
+  int i=coef[2*j],m=abs(coef[2*j+1]),r=i/w,d=i%w+r,rank=0;
+  for(int k=0;k<count;++k){
+   int u=coef[2*k],v=abs(coef[2*k+1]);
+   int y=u/w,e=u%w+y;
+   rank+=v>m || (v==m && (e<d || (e==d && (d&1?y>r:y<r))));
+  }
+  order[rank]=j;
+ }
+ __syncthreads();
  for(int j=0;j<count;++j){
-  const int idx=coef[2*j],val=coef[2*j+1],u=idx%w,v=idx/w;
+  int off=2*order[j];
+  const int idx=coef[off],val=coef[off+1],u=idx%w,v=idx/w;
   for(int k=tid;k<n;k+=128)b[k]=LL(abs(val))*hx[(k%w)*w+u]*hy[(k/w)*h+v];
   __syncthreads();
   LL cost=0,mass=0,bend=0,norm=0;
@@ -158,8 +171,18 @@ extern "C" __global__ void prefixVote(const int* offsets,const int* inputs,const
   if(!tid){
    for(int k=1;k<4;k++){cost+=s[0][k];mass+=s[1][k];bend+=s[2][k];norm+=s[3][k];}
    LL a=cost*(w+h)/(mass+1),c=bend*(w+h)/(norm+1);
-   out[start+j]=unsigned(12+(a<-12?-12:a>12?12:a))|(unsigned(norm?7+(c<-7?-7:c>7?7:c):15)<<8);
+   int level=12+int(max(-12LL,min(12LL,a)));
+   int shape=norm?7+int(max(-7LL,min(7LL,c))):15;
+   out[start+j]=(level+25*(shape+16*int(!u||!v))) | (int(val<0)<<10);
   }
   for(int k=tid;k<n;k+=128)p[k]+=val<0?-b[k]:b[k];
  }
 }
+
+#include "candidate.cuh"
+
+#include "screen.cuh"
+
+#include "context.cuh"
+
+#include "lines.cuh"
