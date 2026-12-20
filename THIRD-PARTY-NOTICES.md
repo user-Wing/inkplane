@@ -46,6 +46,11 @@ under **GPL-3.0** (`LICENSE`). The third-party components and their licenses are
 - The **DirectXShaderCompiler (DXC)** toolchain is required to build the Vulkan SPIR-V kernels but is
   **not** redistributed here; use the official DirectXShaderCompiler release (LLVM/MIT licensed).
 
+## R5 推理运行库
+
+便携版使用 ONNX Runtime DirectML 1.24.4。随包许可和第三方声明位于
+`image-runtime/onnxruntime/LICENSE` 与 `image-runtime/onnxruntime/ThirdPartyNotices.txt`。
+
 ## 5. Reference / benchmark tooling (not redistributed)
 
 - **AOM** (`libaom-av1`) for the `allintra` reference baseline, the **SVT-AV1** encoder for the SVT reference
