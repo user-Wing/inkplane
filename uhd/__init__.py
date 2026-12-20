@@ -90,7 +90,8 @@ def _pipe(work, q, preset, device):
                 info["sign_model"] = packet[4] if packet[:4] == b"IPW2" else 0
             if preset in NUMBERED:
                 info["gradient"] = opts.get("INK_TIES") == "512"
-                if q > 8:
+                # IPP2 restores the original screen phase after decoding its residual.
+                if q > 8 and not profile.get("period"):
                     packet = b"IPR5" + q.to_bytes(2, "little") + packet
             return packet, info
         except subprocess.CalledProcessError:
