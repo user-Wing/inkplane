@@ -18,8 +18,9 @@ FFMPEG = "ffmpeg"
 PROFILES = (b"N17L", b"N17B", b"N17F")
 GRAY_PROFILES = (b"N17D", b"N17G")
 COLOR_PROFILES = (b"N17R", b"N17C")
-MAGICS = (*PROFILES, b"IPJ1", b"IPJ2", b"IPN1")
+MAGICS = (*PROFILES, b"IPJ1", b"IPJ2", b"IPJ3", b"IPN1")
 W, H = 3840, 2160
+I2_STEP = 150
 
 
 class TensorWorkerError(RuntimeError):
@@ -197,9 +198,9 @@ def blend(a, b, dst, w, h, add):
                     "+yuv420p10le", "-f", "rawvideo", dst], check=True)
 
 
-def pack(dst, w, h, base, side=b"", residual=b""):
+def pack(dst, w, h, base, side=b"", residual=b"", *, uhd_detail=False):
     body = struct.pack("<HHI", w, h, len(base)) + base + side + residual
-    tag = b"IPJ2" if residual else b"IPJ1" if side else b"IPN1"
+    tag = b"IPJ3" if uhd_detail else b"IPJ2" if residual else b"IPJ1" if side else b"IPN1"
     dst.write_bytes(tag + body + struct.pack("<I", zlib.crc32(body)))
 
 
@@ -209,14 +210,16 @@ def unpack(packet):
     buf = packet.read_bytes()
     if buf[:4] in PROFILES:
         return W, H, buf, b"", b""
-    if len(buf) < 16 or buf[:4] not in (b"IPJ1", b"IPJ2", b"IPN1"):
+    if len(buf) < 16 or buf[:4] not in (b"IPJ1", b"IPJ2", b"IPJ3", b"IPN1"):
         raise ValueError("Invalid neural envelope")
     w, h, n = struct.unpack_from("<HHI", buf, 4)
     end = 12 + n + (0 if buf[:4] == b"IPN1" else 468)
     residual = buf[end:-4]
     if not (1 <= w <= W and 1 <= h <= H and 428 <= n <= 128 << 20 and buf[12:16] in (*PROFILES, *COLOR_PROFILES)
-            and len(buf) >= end + 4 and bool(residual) == (buf[:4] == b"IPJ2")
-            and (not residual or residual[:4] in (b"ICR3", b"ICR4"))
+            and len(buf) >= end + 4 and bool(residual) == (buf[:4] in (b"IPJ2", b"IPJ3"))
+            and (buf[:4] != b"IPJ2" or residual[:4] in (b"ICR3", b"ICR4"))
+            and (buf[:4] != b"IPJ3" or ((w, h) == (W, H) and residual[:4] in
+                 (b"IPR5", b"IPW2", b"IPE1", b"IPF1", b"IPP2", b"ICRJ", b"ICRK", b"ICRT")))
             and zlib.crc32(buf[4:-4]) == int.from_bytes(buf[-4:], "little")):
         raise ValueError("Invalid neural tile dimensions, length or CRC")
     return w, h, buf[12:12+n], buf[12+n:end], residual
@@ -234,12 +237,12 @@ def reconstruct(session, base, work, w, h):
     return rgb
 
 
-def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, *, dynamic=False):
+def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, *, dynamic=False, i2=False):
     ref = source
     if not rgb:
         source = work / "source.rgb16"
         session.convert(ref, source, w, h, True)
-    step = q if q >= 25 else 100
+    step = I2_STEP if i2 else q if q >= 25 else 100
     if dynamic and not session.external:
         session.start(None)
     if dynamic and session.tensor_version == 1:
@@ -272,12 +275,12 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, 
     session.convert(rec, yuv, w, h)
     subprocess.run([BUILD / "ink-d3d.exe", "fit-joint", str(w), str(h), ref, yuv, side], check=True)
     residual = b""
-    if q < 25:
+    if i2 or q < 25:
         filtered, diff = work / "filtered.yuv", work / "diff.yuv"
         subprocess.run([BUILD / "ink-d3d.exe", "apply-joint", str(w), str(h), yuv, side, filtered], check=True)
         blend(ref, filtered, diff, w, h, False)
         residual = encode_residual(diff)
-    pack(output, w, h, data, side.read_bytes(), residual)
+    pack(output, w, h, data, side.read_bytes(), residual, uhd_detail=i2 and (w, h) == (W, H))
 
 
 def decode(session, packet, output, work, workers):
@@ -299,8 +302,13 @@ def decode(session, packet, output, work, workers):
     subprocess.run([BUILD / "ink-d3d.exe", "apply-joint", str(w), str(h), yuv, params, filtered], check=True)
     if residual:
         stream, diff = work / "residual.ink", work / "diff.yuv"
-        stream.write_bytes(residual)
-        subprocess.run([BUILD / "ink-d3d.exe", "dec", str(workers), stream, diff], check=True)
+        if residual[:4] in (b"ICR3", b"ICR4"):
+            stream.write_bytes(residual)
+            subprocess.run([BUILD / "ink-d3d.exe", "dec", str(workers), stream, diff], check=True)
+        else:
+            import uhd
+            diff.write_bytes(uhd.decode(residual, workers, cpu=session.requested == "cpu",
+                                        devices=getattr(session, "devices", None)))
         if diff.stat().st_size != yuv.stat().st_size:
             raise ValueError("Residual frame size mismatch")
         blend(filtered, diff, output, w, h, True)

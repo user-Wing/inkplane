@@ -25,14 +25,17 @@ fn encoder_options(ui: &InkPlane) -> Vec<String> {
     let (mode, preset) = match ui.get_mode() {
         1 => (
             "traditional",
-            ["p1-fast", "p2", "p1-gs", "p2-tc", "p1-ties", "p2-mix", "p2-pipe"][ui.get_preset() as usize],
+            [
+                "p1-fast", "p2", "p1-gs", "p2-tc", "p1-ties", "p2-mix", "p2-pipe",
+                "preset2", "preset3", "preset4", "preset5", "preset6", "preset7",
+            ][ui.get_preset() as usize],
         ),
         2 => ("neural", "n17"),
         3 => (
             "lossless",
             ["l1", "l2", "l3", "mmax"][ui.get_preset() as usize],
         ),
-        _ => ("fusion", "p1"),
+        _ => ("fusion", ["p1", "i2"][ui.get_preset() as usize]),
     };
     let device = if matches!(preset, "l2" | "l3") {
         "cpu"

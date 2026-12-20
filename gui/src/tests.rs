@@ -70,6 +70,9 @@ fn encoder_and_decoder_pages() {
         options(),
         "-mode fusion -preset p1 -device auto -crf 36 -pix_fmt yuv420 -depth 10 -colorspace ipt"
     );
+    ui.set_preset(1);
+    assert!(options().contains("fusion -preset i2 "));
+    ui.set_preset(0);
     let input = PathBuf::from(r"C:\图片 目录\教师.png");
     file_event(&ui, &super::WindowEvent::HoveredFile(input.clone()));
     assert!(ui.get_hovering());
@@ -81,6 +84,10 @@ fn encoder_and_decoder_pages() {
     for (index, name) in [(4, "p1-ties"), (5, "p2-mix"), (6, "p2-pipe")] {
         ui.set_preset(index);
         assert!(options().contains(&format!("traditional -preset {name} ")));
+    }
+    for number in 2..=7 {
+        ui.set_preset(number + 5);
+        assert!(options().contains(&format!("traditional -preset preset{number} ")));
     }
     ui.set_preset(3);
     assert!(options().contains("traditional -preset p2-tc "));

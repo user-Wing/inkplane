@@ -43,7 +43,7 @@ def inspect(path: Path) -> dict:
             tag, = read(pos, "4s")
 
         if tag in fusion.MAGICS:
-            rgb = tag not in (b"IPJ1", b"IPJ2")
+            rgb = tag not in (b"IPJ1", b"IPJ2", b"IPJ3")
             kind = "neural" if rgb else "fusion"
             bits = 16 if rgb else 10
             w, h, size = fusion.W, fusion.H, end - pos
@@ -51,7 +51,7 @@ def inspect(path: Path) -> dict:
                 w, h, size = read(pos + 4, "HHI")
                 pos += 12
                 extra = end - pos - size - 4 - (0 if rgb else 468)
-                if w > fusion.W or h > fusion.H or (extra <= 0 if tag == b"IPJ2" else extra != 0):
+                if w > fusion.W or h > fusion.H or (extra <= 0 if tag in (b"IPJ2", b"IPJ3") else extra != 0):
                     raise ValueError("Invalid neural envelope")
             profile, z, y = read(pos, "4sII")
             step = z >> 22

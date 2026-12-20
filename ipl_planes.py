@@ -13,7 +13,7 @@ from ipl_color import dtype, ipt420, read_planes, shapes, write_planes
 from ipl_info import inspect
 
 PRESETS = {"traditional": ("p1-fast", "p2", "p1-gs", "p2-tc", *uhd.PRESETS), "neural": ("n17",),
-           "fusion": ("p1",), "lossless": ("l1", "l2", "l3", "mmax")}
+           "fusion": ("p1", "i2"), "lossless": ("l1", "l2", "l3", "mmax")}
 
 
 def core(session, *args):
@@ -163,16 +163,19 @@ def encode_tile(session, work, planes, opts):
     raw, stream = work/"input.raw", work/"tile.ipl"
     preset, bits = opts.preset, opts.depth
 
+    def encode_uhd(src, q, name):
+        packet, info = uhd.encode(src, q, name, session.requested or "auto")
+        session.devices.add(info["device"])
+        if info.get("cuda"):
+            session.devices.add("cuda")
+        return packet
+
     if preset in uhd.PRESETS:
         if (w, h, opts.pix_fmt, bits) == (3840, 2160, "yuv420", 10):
             with raw.open("wb") as f:
                 write_planes(f, planes)
             q = quantizer(preset, opts.crf, opts.colorspace)
-            packet, info = uhd.encode(raw, q, preset, session.requested or "auto")
-            session.devices.add(info["device"])
-            if info.get("cuda"):
-                session.devices.add("cuda")
-            yield packet
+            yield encode_uhd(raw, q, preset)
             return
         # Previews, partial tiles and other component grids use the generic codec.
         preset = "p1-fast" if preset == "p1-ties" else "p2"
@@ -209,8 +212,15 @@ def encode_tile(session, work, planes, opts):
             yield traditional(raw, stream, preset, q)
         else:
             session.convert = ipt420 if opts.colorspace == "ipt" else fusion.convert
-            fusion.encode(session, raw, stream, work, w, h, q, True, False,
-                          lambda diff: traditional(diff, work/"detail.ink", "p1-gs", 2*q), dynamic=opts.dynamic)
+            def detail(diff):
+                if preset == "p1":
+                    return traditional(diff, work/"detail.ink", "p1-gs", 2*q)
+                if (w, h) != (fusion.W, fusion.H):
+                    return traditional(diff, work/"detail.ink", "p2", q)
+                return encode_uhd(diff, q, "preset2")
+
+            fusion.encode(session, raw, stream, work, w, h, q, True, False, detail,
+                          dynamic=opts.dynamic, i2=preset == "i2")
             yield stream.read_bytes()
         return
 
@@ -219,16 +229,17 @@ def encode_tile(session, work, planes, opts):
             yield ipc(session, work, preset, plane.shape, bits, plane, q)
         return
 
-    packets = list(neural_encode(session, work, planes, bits, q if q >= 25 else 100, opts.dynamic))
+    step = fusion.I2_STEP if preset == "i2" else q if q >= 25 else 100
+    packets = list(neural_encode(session, work, planes, bits, step, opts.dynamic))
     yield from packets
-    if preset == "p1":
+    if opts.mode == "fusion":
         # Native-grid residuals are measured against the independently decoded base.
         base = neural_decode(session, work, [p.shape for p in planes], bits, iter(packets), opts.dynamic)
-        rq = min(512, 2 * quantizer("p1-gs", opts.crf))
+        name, rq = ("p2", q) if preset == "i2" else ("p1-gs", min(512, 2 * quantizer("p1-gs", opts.crf)))
         for a, b in zip(planes, base):
             diff = a.astype(np.int32) - b + (1 << (bits-1))
             diff = diff.clip(0, (1 << bits)-1).astype(dtype(bits))
-            yield ipc(session, work, "p1-gs", diff.shape, bits, diff, rq)
+            yield ipc(session, work, name, diff.shape, bits, diff, rq)
 
 
 def decode_tile(session, work, w, h, opts, packets):
@@ -245,8 +256,7 @@ def decode_tile(session, work, w, h, opts, packets):
     if opts.pix_fmt == "yuv420" and bits == 10 and opts.mode != "neural":
         stream.write_bytes(next(packets))
         if opts.preset in uhd.PRESETS and (w, h) == (3840, 2160):
-            raw.write_bytes(uhd.decode(stream.read_bytes()))
-            session.devices.add("cpu")
+            raw.write_bytes(uhd.decode(stream.read_bytes(), cpu=session.requested == "cpu", devices=session.devices))
             with raw.open("rb") as f:
                 return read_planes(f, w, h, opts.pix_fmt, bits)
         # Older IPJ payloads used the visible dimensions even on odd edges.

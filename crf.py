@@ -6,6 +6,8 @@ def quantizer(preset: str, crf: int, space: str = "yuv") -> int:
     if type(crf) is not int or not 1 <= crf <= 63:
         raise ValueError("CRF must be an integer in 1..63")
 
+    if preset in ("preset2", "preset3", "preset4", "preset5", "preset6", "preset7", "i2"):
+        preset = "p2"
     if preset == "p1":
         # Switch away from the residual layer before its quality overlaps
         # the expensive, low-step end of the neural-only quantizer range.
