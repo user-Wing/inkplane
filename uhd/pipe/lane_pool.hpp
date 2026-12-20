@@ -44,13 +44,14 @@ public:
     available.notify_all();
     for (auto& thread:threads) thread.join();
   }
-  template<class F> auto submit(F f) {
+  template<class F> auto submit(F f,bool urgent=false) {
     using R=std::invoke_result_t<F>;
     auto task=std::make_shared<std::packaged_task<R()>>(std::move(f));
     auto result=task->get_future();
     {
       std::lock_guard<std::mutex> guard(lock);
-      todo.emplace_back([task]{(*task)();});
+      auto run=[task]{(*task)();};
+      if (urgent) todo.emplace_front(run); else todo.emplace_back(run);
     }
     available.notify_one();
     return result;
@@ -60,7 +61,7 @@ public:
 // batchFine is sequential within one native process.
 static std::unique_ptr<LanePool> tileQueue;
 static std::unique_ptr<LanePool> gpuQueue;
-template<class F> auto schedule(F f) {
+template<class F> auto schedule(F f,bool urgent=false) {
   if (!tileQueue) return std::async(std::launch::async,std::move(f));
-  return tileQueue->submit(std::move(f));
+  return tileQueue->submit(std::move(f),urgent);
 }

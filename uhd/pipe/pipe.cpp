@@ -4,6 +4,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <algorithm>
+#include <mutex>
 #include <cstring>
 namespace pipe2 {
 using Clock=std::chrono::steady_clock;
@@ -28,6 +29,11 @@ static_assert(sizeof(Pick)==8);
 // reconstruction from the CPU while the source remains available on device.
 #include "wide_host.inc"
 struct Device {
+ void *vote=nullptr,*voteStream=nullptr,*voteEvent=nullptr,*vs=nullptr,*ve=nullptr;
+ void* voteHost=nullptr;
+ Addr voteBuffer=0;
+ size_t voteCapacity=0;
+ std::mutex voteLock;
  void* macro=nullptr,*packed=nullptr;
  Addr table{},workspace{};
  void *ctx{},*st{},*mod{},*ev[6]{},*cost8{},*rank8{},*cov{},*merge{};
@@ -58,6 +64,15 @@ struct Device {
   if(!ctx)return;
   try{
    activate();if(st)cu("cuStreamSynchronize",st);
+   if(voteStream){
+    cu("cuStreamSynchronize",voteStream);
+    cu("cuStreamDestroy_v2",voteStream);
+   }
+   if(voteHost)cu("cuMemFreeHost",voteHost);
+   if(voteEvent)cu("cuEventDestroy_v2",voteEvent);
+   if(vs)cu("cuEventDestroy_v2",vs);
+   if(ve)cu("cuEventDestroy_v2",ve);
+   if(voteBuffer)cu("cuMemFree_v2",voteBuffer);
    for(auto h:{hs,hr,hp,hm,packed})if(h)cu("cuMemFreeHost",h);
    for(auto a:{input,decoded,scores,stats,picks,acc,out,table,workspace})if(a)cu("cuMemFree_v2",a);
    for(auto e:ev)if(e)cu("cuEventDestroy_v2",e);
@@ -92,7 +107,7 @@ struct Device {
    void* a[]={&input,&q,&scores,&stats};
    launch(cost8,N*128,a);mark(2);
    for(int n:{1,2,4,8}){
-    int blend=routing&507904;
+    int blend=routing&1032192;
     void* args[]={&scores,&stats,&picks,&n,&input,&blend,&q};
     launch(rank8,(C/n)*(R/n)*32,args);
    }
@@ -133,6 +148,15 @@ static void reference(const Pixel* a,int q,std::vector<Pick>& p,int flags){
   for(int m=0;m<Modes;++m)sc[m]=gather(e.data(),b,m,n);
   auto& pick=p[offset(n*8)+j*(C/n)+i];
   pick=rank(f.data(),sc,b,n);
+  if (flags&524288) {
+   unsigned low=0; int active=0;
+   for (int k=0;k<32;++k) low+=localMinimum(e.data(),b,n,k);
+   for (int k=0;k<n*n;++k) {
+    const auto& z=f[b+k/n*C+k%n];
+    active+=z.hi-z.lo>=large(7,q/2);
+   }
+   plan(pick,sc[pick.first],low,active,n,q);
+  }
   if((flags&49152)&&n<8){
    for(int m=0;m<22;++m)sc[m]=mixSse(a,b,n*8,m);
    chooseMix(pick,sc);
@@ -156,6 +180,8 @@ void Frame::begin(const unsigned char* raw,int q){
    pre.init=ms(t);
   }
   transfer=!wide?0:wide>=4?offsetof(WideBank,big):sizeof(WideBank);
+  if ((flags&524288) && !resident.vote)
+   cu("cuModuleGetFunction",&resident.vote,resident.mod,"prefixVote");
   gpu=&resident;gpu->run(src,q,flags|wide,pre,wide?&matrices:nullptr,transfer);
  }catch(const std::exception& e){
   if(mode==3)throw;
@@ -183,6 +209,42 @@ void Frame::end(){
    for(size_t i=0;i<result;++i)fingerprint=(fingerprint^((const unsigned char*)picks)[i])*1099511628211ULL;
   }
  }
+}
+void Frame::vote(SignBatch& batch){
+ if(batch.offsets.empty())return;
+ std::lock_guard<std::mutex> guard(gpu->voteLock);
+ const auto begin=Clock::now();
+ gpu->activate();
+ if(!gpu->voteStream){
+  cu("cuStreamCreate",&gpu->voteStream,1u);
+  cu("cuEventCreate",&gpu->voteEvent,3u);
+  cu("cuEventCreate",&gpu->vs,0u);
+  cu("cuEventCreate",&gpu->ve,0u);
+ }
+ size_t a=batch.offsets.size()*4,b=batch.input.size()*4,c=batch.votes.size()*4;
+ if(gpu->voteCapacity<a+b+c){
+  if(gpu->voteBuffer){cu("cuMemFree_v2",gpu->voteBuffer);gpu->voteBuffer=0;}
+  if(gpu->voteHost){cu("cuMemFreeHost",gpu->voteHost);gpu->voteHost=nullptr;}
+  gpu->voteCapacity=(a+b+c+1048575)&~size_t(1048575);
+  cu("cuMemAlloc_v2",&gpu->voteBuffer,gpu->voteCapacity);
+  cu("cuMemHostAlloc",&gpu->voteHost,gpu->voteCapacity,0u);
+ }
+ Addr off=gpu->voteBuffer,in=off+a,out=in+b;
+ void* args[]={&off,&in,&gpu->table,&out};
+ auto* host=static_cast<unsigned char*>(gpu->voteHost);
+ memcpy(host,batch.offsets.data(),a);
+ memcpy(host+a,batch.input.data(),b);
+ cu("cuMemcpyHtoDAsync_v2",off,host,a+b,gpu->voteStream);
+ cu("cuEventRecord",gpu->vs,gpu->voteStream);
+ cu("cuLaunchKernel",gpu->vote,unsigned(batch.offsets.size()),1u,1u,128u,1u,1u,0u,gpu->voteStream,args,(void**)nullptr);
+ cu("cuEventRecord",gpu->ve,gpu->voteStream);
+ cu("cuMemcpyDtoHAsync_v2",host,out,c,gpu->voteStream);
+ cu("cuEventRecord",gpu->voteEvent,gpu->voteStream);
+ cu("cuEventSynchronize",gpu->voteEvent);
+ memcpy(batch.votes.data(),host,c);
+ float elapsed=0;
+ cu("cuEventElapsedTime",&elapsed,gpu->vs,gpu->ve);
+ signKernel+=elapsed;signWall+=ms(begin);signTransfer+=a+b+c;
 }
 bool Frame::fit(const unsigned char* rec,int weight){
  if(!gpu)return false;

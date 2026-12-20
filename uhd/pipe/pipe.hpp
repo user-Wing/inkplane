@@ -9,6 +9,10 @@ struct Time {
 };
 double threadMs();
 struct Device;
+struct SignBatch {
+ std::vector<int> offsets,input;
+ std::vector<unsigned> votes;
+};
 struct Frame {
  Device* gpu=nullptr;
  const Pixel* src=nullptr;
@@ -17,7 +21,8 @@ struct Frame {
  Matrices matrices{};
  std::unique_ptr<WideBank> cpuWide;
  const WideBank* bank=nullptr;
- double dct=0;
+ double dct=0,signKernel=0,signWall=0;
+ size_t signTransfer=0;
  Time pre,post;
  using Matrix=Wide[Classes][K][K+1];
  Matrix sums{};
@@ -27,6 +32,7 @@ struct Frame {
  std::string error;
  void begin(const unsigned char* raw,int q);
  void end();
+ void vote(SignBatch& batch);
  bool fit(const unsigned char* rec,int weight);
 };
 }

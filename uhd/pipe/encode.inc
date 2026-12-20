@@ -72,10 +72,15 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   const bool restore=preset==1 || preset==2;
   pipe2::Frame pipe;
   pipe.mode=lineOption("INK_PIPE",0,0,3);
+  const int intraMode=pipe.mode?lineOption("INK_P2_FAST",0,0,2):0;
   if(pipe.mode){
     ck(w==3840 && h==2160 && !viewport && !rgbInput && preset==2 && Pic::envOn("INK_P2_FINISH"));
     pipe.flags=lineOption("INK_ROUTE",0,0,524287);
     pipe.wide=q<=128 ? lineOption("INK_WIDE_BANK",0,0,5):0;
+    if (intraMode) {
+      ck(!(pipe.flags&507904));
+      pipe.flags|=524288;
+    }
     if(pipe.wide){
       int start=0;
       for(int n:{8,16,32}){
@@ -189,7 +194,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     if (!gpuQueue && backend!="cpu") gpuQueue=std::make_unique<LanePool>(1);
   }
   const bool reuse=quick && !Pic::envOn("INK_P2_NO_REUSE");
-  const bool tileAC=quick && !(pricing==3&&ending!=3) && (precise || Pic::envOn("INK_P2_ENTROPY"));
+  const bool tileAC=quick && !intraMode && !(pricing==3&&ending!=3) && (precise || Pic::envOn("INK_P2_ENTROPY"));
   if (quick) ck(w==3840 && h==2160 && nx==ny && nx>=2 && uvGrid>=2 &&
                 cross && jointCfL && !linked && !cfl && !wavelet && !coarseCell &&
                 !lift && !profileMode && !qweight && !detail && !kernelSearch &&
@@ -263,6 +268,9 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   StageSampler sampler(jobs.size());
 #endif
   const int models=pipe.mode&&tileAC?lineOption("INK_MODELS",0,0,10):0;
+  // Without CUDA use the compatible direct stream. IPW2 mode 6 uses the
+  // inverse basis bank for sign prediction; mode 1 codes only the levels and raw signs.
+  const int swift=intraMode==2 && pipe.gpu ? (pipe.wide ? 6 : 1) : 0;
   ck((models&3)!=3);
   const bool adaptive=tileAC && (precise || !Pic::envOn("INK_P2_NO_MIX"));
   vector<uint8_t> tileMix(jobs.size());
@@ -299,6 +307,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
         p.fineFrame = activity.get(); p.finePlane = job.component; p.gpuX = r.x; p.gpuY = r.y;
       }
     }
+    p.fastIntra=intraMode && !guard;
     p.stepLift=luma && lift;
     p.lineBonus=bonus[job.component];
     p.deadZone=lineOption("INK_LINE_DZ",75,50,150);
@@ -374,7 +383,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     p.searchTx=(txSearch & 1)!=0;
     p.searchRailTx=(txSearch & 2)!=0;
     p.fastLast=pipe.mode && Pic::envOn("INK_EOB");
-    p.io.tapeMode=pipe.mode && tileAC && Pic::envOn("INK_TAPE") && !p.io.measureCost;
+    p.io.tapeMode=pipe.mode && (tileAC || swift) && Pic::envOn("INK_TAPE") && !p.io.measureCost;
     if(p.io.tapeMode){
       p.io.fused=Pic::envOn("INK_FUSED");
       if(p.io.fused)ck(p.io.p.size()<=65536);
@@ -395,6 +404,11 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     auto awaitD3d=FrameClock::now();
     if (luma && analysis.valid()) analysis.get();
     time.d3dWait=msSince(awaitD3d);
+    if (!luma && p.fastIntra) {
+      p.rdMinLeaf=16;
+      p.proposeRail=false;
+      p.lineBonus=-256;
+    }
     if(!luma && (pipe.flags&256)){
       p.fastPath=true;
       p.speedBudget=5;
@@ -415,6 +429,12 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
       if (const auto* name=getenv("INK_PIPE_TRACE"))
         p.blockTrace.open(string(name)+"."+to_string(&job-jobs.data())+".csv");
     }
+    const bool predictSigns=swift==6 && luma;
+    if (predictSigns) {
+      p.collectVotes=&p.captured;
+      p.io.voteInput=&p.captured.input;
+      p.captured.input.reserve(r.w*r.h/2);
+    }
     time.split = msSince(t);
     double cpu0=pipe2::threadMs();
     t = FrameClock::now();
@@ -423,6 +443,16 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
       ActiveJob active(sampler.jobs[&job-jobs.data()]);
 #endif
       if (!luma || wavelet!=1) p.run();
+      if(swift){
+        ck(p.io.tapeMode && p.io.fused);
+        if(predictSigns){
+          Pic::prepareVotes(p.captured);
+          pipe.vote(p.captured);
+          p.routes[27]=p.captured.votes.size();
+        }
+        p.io.swift.init(p.io.p.size(),predictSigns,swift);
+        p.io.writeSwift(p.captured,CX_SIGN);
+      }
     }
     if (p.boundaryMap) { job.edgeW=p.W/4+1; job.edges=std::move(p.lfEdges); }
     time.encode = msSince(t);time.rdEnd=msSince(poolStart);
@@ -554,7 +584,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     cflPlanes(recon.data(),recon.data()+off,w,h,cfl,gains,0);
   } else if (experiment & X_BLOCK) {
     const int nY=nx*ny;
-    const bool early=!serial && cross && !linked && nC>1 && nC<=nY && workers>=nY;
+    const bool early=!serial && cross && !linked && nC>1 && nC<=nY && nY<=32 && (workers>=nY || (intraMode && workers>1));
     // Both grids are cut on 64-pixel boundaries, but they need not align.
     // The last contributing Y job snapshots the tile's pre-filter guide.
     vector<unsigned> needed(nC);
@@ -580,7 +610,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
           pairs[i]=schedule([&,i] {
             encodeJob(jobs[nY+i]);
             encodeJob(jobs[nY+nC+i]);
-          });
+          },intraMode!=0);
         }
       },0,nY);
     } else {
@@ -657,6 +687,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
         if(writeRecon)tile.apply(recon,true);
       }else if(finish!=3)stream.insert(stream.begin(),{'I','P','F','1',uint8_t(finish)});
       if(models)stream.insert(stream.begin(),{'I','P','E','1',uint8_t(models)});
+      if(swift)stream.insert(stream.begin(),{'I','P','W','2',uint8_t(swift)});
       if (writeRecon) finishColor(recon,w,h,finish);
     } else if (budget>=4 && nx==4 && ny==4 && uvGrid==3) stream=compactHeader(stream);
   } else if (experiment) {
@@ -706,6 +737,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   if(pipe.mode){
     log<<",\"guarded\":"<<int(guard);
     log<<",\"period\":"<<tile.period<<",\"phase_bytes\":"<<(tile.period?tile.fields.size()+6:0);
+    log<<",\"vote_kernel\":"<<pipe.signKernel<<",\"vote_wall\":"<<pipe.signWall<<",\"vote_bytes\":"<<pipe.signTransfer;
     log<<",\"wide_ms\":"<<pipe.dct<<",\"wide_bytes\":"<<pipe.transfer<<",\"ending\":"<<ending<<",\"hh\":"<<double(detailSum)/max(countDetail,1)<<",\"cuda\":"<<int(pipe.gpu!=nullptr)<<",\"failure\":"<<quoted(pipe.error)<<",\"rank_hash\":"<<pipe.fingerprint<<",\"route\":[";
     for(int k=0;k<28;++k){
       unsigned long long n=0;

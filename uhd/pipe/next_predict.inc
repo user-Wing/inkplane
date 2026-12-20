@@ -315,6 +315,7 @@
     select(false);
     chromaLeafOld(x,y,bw,bh,dc,fallback);
     double cost=rdObjective(blockSse(x,y,bw,bh),io.rdBits()-before);
+    if (fastIntra && cost<=double(bw*bh)*q*q/(bw==32?65:44)) return true;
     winner.snapshot(x,y,bw,true,entry.state.pos/8,bh);
     auto test=[&](int k,int arg,const PaletteFit& palette,const ExtraRefs* refs,IbcPick ibc={}) {
       entry.restore(x,y,bw);

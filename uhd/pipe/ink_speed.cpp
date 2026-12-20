@@ -320,7 +320,11 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
     ck(!recode&&!recoded&&!target&&!post&&models<=10&&(models&3)!=3);
     payload.assign(inputPacket.begin()+5,inputPacket.end());
   }
-  const V& original=models?payload:inputPacket;
+  const bool prefix=inputPacket.size()>=4 && !memcmp(inputPacket.data(),"IPW2",4);
+  if (prefix) ck(inputPacket.size()>14 && (inputPacket[4]==1 || inputPacket[4]==6) && !recode && !recoded && !target && !post);
+  const int swift=prefix?inputPacket[4]:0;
+  if (swift) payload.assign(inputPacket.begin()+5,inputPacket.end());
+  const V& original=models||swift?payload:inputPacket;
   const bool fx=original.size()>9&&!memcmp(original.data(),"IPF1",4);
   PhaseTile tile;
   const bool screenOn=original.size()>10&&!memcmp(original.data(),"IPP2",4);
@@ -628,6 +632,7 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
         p.io.calibratedOut=encoder.get();
       }
     }
+    if(swift)p.io.swift.init(p.io.p.size(),swift==6 && luma,swift);
     p.run();
     if (target) {
       encoder->flushEnc();

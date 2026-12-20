@@ -343,6 +343,21 @@
     base.p=win.p=this;
     base.snapshot(x,y,64,true);
     const double rate=io.rdBits();
+    if(wideMode && fastIntra) {
+      // Open-loop rank, then visit only the top shape and the ordinary tree.
+      auto costs=spectral->meta[wideIndex(x,y)].rd;
+      int s=int(min_element(costs,costs+4)-costs);
+      if (s>=2 && !(experiment&X_RECT_WIDE)) s=costs[1]<costs[0];
+      emit(false,16,0);
+      const double spent=io.rdBits()-rate;
+      const double score=rdObjective(blockSse(x,y,64),spent);
+      if ((spent<32 && score<q*double(q)*20) || 16.*costs[s]>score*1.5+q*double(q)*16) return;
+      win.snapshot(x,y,64,true,base.state.pos/8);
+      base.restore(x,y,64);
+      emit(true,s==1?32:16,0,false,s<2?0:s-1);
+      if (rdObjective(blockSse(x,y,64),io.rdBits()-rate)>=score) win.restore(x,y,64);
+      return;
+    }
     if(wideMode && (route&4096)){
       // Check the suggested shape using actual reconstructed references and
       // coded bits. Avoid the competing tree only if both checks agree.

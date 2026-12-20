@@ -437,7 +437,11 @@
         }
       }
     };
-    for (const StepGeom& p : picks) trial(p);
+    if (fastIntra && best<=double(bw*bh)*q*q/29) return;
+    for (const StepGeom& p : picks) {
+      trial(p);
+      if (fastIntra && p.valid && best<=double(bw*bh)*q*q/10) break;
+    }
     for (const StepGeom& p : carry) trial(p);
     if (extendStep && peers.count) {
       // Keep the causal tuple as a candidate. Refit only its Q3 offset,
