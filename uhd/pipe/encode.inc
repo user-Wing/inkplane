@@ -72,7 +72,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   const bool restore=preset==1 || preset==2;
   pipe2::Frame pipe;
   pipe.mode=lineOption("INK_PIPE",0,0,3);
-  const int intraMode=pipe.mode?lineOption("INK_P2_FAST",0,0,2):0;
+  const int intraMode=pipe.mode?lineOption("INK_P2_FAST",0,0,4):0;
   if(pipe.mode){
     ck(w==3840 && h==2160 && !viewport && !rgbInput && preset==2 && Pic::envOn("INK_P2_FINISH"));
     pipe.flags=lineOption("INK_ROUTE",0,0,524287);
@@ -80,6 +80,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     if (intraMode) {
       ck(!(pipe.flags&507904));
       pipe.flags|=524288;
+      if(pipe.mode==2)pipe.candidate=lineOption("INK_CAND",0,0,9);
     }
     if(pipe.wide){
       int start=0;
@@ -148,6 +149,10 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     }
   }
   const bool guard=pipe.mode && !tile.period && q<=lineOption("INK_FINE_GUARD",0,0,24);
+  if(!guard && (pipe.candidate==5 || pipe.candidate>=7))pipe.candidate=0;
+  if(pipe.wide && pipe.mode==2 && intraMode && !pipe.candidate)
+    pipe.screen=lineOption("INK_GPU_SEARCH",0,0,7);
+  if(guard && pipe.screen>=6)pipe.screen=5;
   if(guard)pipe.flags&=~(2|64);
   const int fineUv=tile.period?lineOption("INK_PHASE_UV",0,0,4):ending!=3?lineOption("INK_FINE_UV",0,0,4):0;
   const int uvPercent=lineOption("INK_LINE_UV_Q",100,50,250);
@@ -211,7 +216,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   CoarseGuide guideGrid;
   V coarseWrap;
   double splitRgbMs = 0;
-  if (speed >= 7) {
+  if (speed >= 7 && pipe.screen<6) {
     activity = std::make_unique<Activity>(w,h);
     if (backend == "cpu") {
       if (rgbInput) {
@@ -252,7 +257,12 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   }
   if (!analysis.valid()) prepMs=msSince(prep);
   auto pipeStart=FrameClock::now();
+  pipe.fitLines=pipe.screen>=6 && (lineOption("INK_TIES",0,0,1023)&256);
   if(pipe.mode)pipe.begin(pixels,q);
+  if(pipe.screen>=6){
+    if(!pipe.gpu)throw runtime_error(pipe.error);
+    front.device=pipe.deviceName;
+  }
   ck(!profileMode || !coarseCell);
   if (coarseCell) coarseWrap=makeCoarse(src,w,h,coarseCell,planeQ(0),guideGrid);
   const bool profile = Pic::envOn("INKPLANE_PROFILE");
@@ -268,9 +278,12 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   StageSampler sampler(jobs.size());
 #endif
   const int models=pipe.mode&&tileAC?lineOption("INK_MODELS",0,0,10):0;
-  // Without CUDA use the compatible direct stream. IPW2 mode 6 uses the
-  // inverse basis bank for sign prediction; mode 1 codes only the levels and raw signs.
-  const int swift=intraMode==2 && pipe.gpu ? (pipe.wide ? 6 : 1) : 0;
+  // Mode 6 is the original Y vote. Modes 8 and 9 add a fixed integer
+  // predictor. Mode 9 also collects votes for U and V.
+  const int model=intraMode==3 ? 9 : intraMode==4 ? 8 : 6;
+  const int swift=intraMode>=2 && pipe.gpu ? (pipe.wide ? model : 1) : 0;
+  auto priorDevice=swift>=8 && Pic::envOn("INK_GPU_CONTEXT")?&pipe:nullptr;
+  const bool overlapVotes=swift && workers>1 && gpuQueue && !serial && Pic::envOn("INK_DEFER_VOTES");
   ck((models&3)!=3);
   const bool adaptive=tileAC && (precise || !Pic::envOn("INK_P2_NO_MIX"));
   vector<uint8_t> tileMix(jobs.size());
@@ -282,7 +295,8 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     const auto& r = job.rect;
     auto& time = times[&job-jobs.data()];
     time.start=msSince(poolStart);
-    Pic p(r.w, r.h, 10, planeQ(job.component), flags, qm, true, {}, tools, luma ? 5 : 0);
+    auto state=make_shared<Pic>(r.w,r.h,10,planeQ(job.component),flags,qm,true,V{},tools,luma?5:0);
+    Pic& p=*state;
     p.rd = p.partRd = p.pixelRdoq = p.extraRailSlope = true;
     p.trial = 3; p.rdMinLeaf = 4; p.rdLambdaQ8 = 48; p.stepMode = 2; p.residualSearch = luma;
     if (luma && speed > 0) p.quantSearch = speed >= 3 ? 2 : 1;
@@ -307,7 +321,12 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
         p.fineFrame = activity.get(); p.finePlane = job.component; p.gpuX = r.x; p.gpuY = r.y;
       }
     }
-    p.fastIntra=intraMode && !guard;
+    p.screen=pipe.gpu?pipe.screen:0;
+    if(pipe.gpu)p.ties=lineOption("INK_TIES",0,0,1023);
+    if(p.screen==5)p.screen=guard?2:5;
+    p.fastIntra=intraMode && (!guard || (p.screen && !luma) || p.screen>=3);
+    p.fullLines=intraMode==3;
+    if (p.fullLines && luma) p.sift16=lineOption("INK_SIFT_16",0,0,2);
     p.stepLift=luma && lift;
     p.lineBonus=bonus[job.component];
     p.deadZone=lineOption("INK_LINE_DZ",75,50,150);
@@ -405,7 +424,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     if (luma && analysis.valid()) analysis.get();
     time.d3dWait=msSince(awaitD3d);
     if (!luma && p.fastIntra) {
-      p.rdMinLeaf=16;
+      p.rdMinLeaf=(p.screen==4 || p.screen>=6)?32:16;
       p.proposeRail=false;
       p.lineBonus=-256;
     }
@@ -418,7 +437,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     if (luma && pipe.mode){
       auto awaitPipe=FrameClock::now();
       call_once(oncePipe,[&]{pipe.end();pipe.pre.wall=msSince(pipeStart);});
-      p.nativeFast=true;p.route=pipe.flags;
+      p.candidate=pipe.gpu?pipe.candidate:0;p.nativeFast=true;p.route=pipe.flags;
       time.preWait=msSince(awaitPipe);
       p.cautious=guard;
       p.faintGuard=Pic::envOn("INK_FAINT");
@@ -429,7 +448,16 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
       if (const auto* name=getenv("INK_PIPE_TRACE"))
         p.blockTrace.open(string(name)+"."+to_string(&job-jobs.data())+".csv");
     }
-    const bool predictSigns=swift==6 && luma;
+    if(p.screen>=6){
+      p.lineBonus=-256;
+      p.greedyQuant=0;
+      p.proposeRail=false;
+      p.rdMinLeaf=luma && p.screen==6?16:32;
+      p.sift16=0;
+      p.fastPartition=true;
+      p.quantSearch=2;
+    }
+    const bool predictSigns=swift==9 || (swift>=6 && luma);
     if (predictSigns) {
       p.collectVotes=&p.captured;
       p.io.voteInput=&p.captured.input;
@@ -443,15 +471,15 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
       ActiveJob active(sampler.jobs[&job-jobs.data()]);
 #endif
       if (!luma || wavelet!=1) p.run();
-      if(swift){
+      if(swift && !overlapVotes){
         ck(p.io.tapeMode && p.io.fused);
         if(predictSigns){
           Pic::prepareVotes(p.captured);
           pipe.vote(p.captured);
           p.routes[27]=p.captured.votes.size();
         }
-        p.io.swift.init(p.io.p.size(),predictSigns,swift);
-        p.io.writeSwift(p.captured,CX_SIGN);
+        p.io.swift.init(p.io.p.size(),predictSigns,swift,job.component);
+        p.io.writeSwift(p.captured,CX_SIGN,priorDevice);
       }
     }
     if (p.boundaryMap) { job.edgeW=p.W/4+1; job.edges=std::move(p.lfEdges); }
@@ -464,7 +492,31 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     time.gpuLookups = p.fineLookups; time.gpuCandidates = p.fineCandidates;
     time.stepUsed = p.stepCounts[1] + p.stepCounts[4];
     t = FrameClock::now();
-    if (tileAC) {
+    if (overlapVotes) {
+      // Release the guide immediately. The device queue never waits on tile
+      // workers, and only the independent range writer consumes the vote.
+      const int j=int(&job-jobs.data());
+      if (!luma) job.compactQ=planeQ(job.component);
+      auto readyAC=FrameClock::now();
+      future<void> submitted;
+      if(predictSigns){
+        Pic::prepareVotes(p.captured);
+        time.routed[27]=p.captured.votes.size();
+        submitted=gpuQueue->submit([&pipe,state]{pipe.vote(state->captured);});
+      }
+      codes[j]=schedule([&,state,luma,predictSigns,readyAC,submitted=std::move(submitted)]() mutable {
+        if(submitted.valid())submitted.get();
+        auto begin=FrameClock::now();
+        auto acCpu=pipe2::threadMs();
+        time.waitAC=msSince(readyAC);time.entropyStart=msSince(poolStart);
+        auto& io=state->io;
+        io.swift.init(io.p.size(),predictSigns,swift,job.component);
+        io.writeSwift(state->captured,CX_SIGN,priorDevice);
+        time.acCpu=pipe2::threadMs()-acCpu;
+        time.entropy=msSince(begin);time.entropyEnd=msSince(poolStart);
+        return luma ? wrap(*state,nullptr,flags,io.b) : std::move(io.b);
+      });
+    } else if (tileAC) {
       // Replay committed syntax in parallel with dependent chroma prediction.
       // Emit the guide before transferring ownership to the replay worker.
       static_assert(!(flags&64),"Replay requires pre-filter pixels");
@@ -700,7 +752,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   if (writeRecon) saveFile(arg[8], recon);
   const double outputMs = msSince(t), frameMs = msSince(start);
   const bool wide = residualAvx512();
-  log << "{\"device\":" << std::quoted(front.device) << ",\"backend\":" << std::quoted(backend)
+  log << "{\"device\":" << std::quoted(front.device) << ",\"backend\":" << std::quoted(pipe.screen>=6?string("cuda"):backend)
             << ",\"preset\":" << preset << ",\"crf\":" << crf << ",\"q\":" << q
             << ",\"rate_ms\":" << rateMs << ",\"restoration_ms\":" << filterMs
             << ",\"process_cpu_ms\":" << processCpuMs()-cpuStart << ",\"batch_warm_ms\":" << batchWarmMs
@@ -714,7 +766,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
             << ",\"resize_gpu_ms\":" << front.horizontal+front.vertical
             << ",\"fine_gpu_ms\":" << front.fit << ",\"fine_read_bytes\":" << (activity ? activity->lineBytes() : 0)
             << ",\"rgb_input\":" << int(rgbInput) << ",\"cpu_rgb_split_ms\":" << splitRgbMs
-            << ",\"read_bytes\":" << (backend == "cpu" ? 0 : activity->readBytes(rgbInput))
+            << ",\"read_bytes\":" << (!activity || backend == "cpu" ? 0 : activity->readBytes(rgbInput))
             << ",\"fit_pack_ms\":" << front.fitPack << ",\"oriented_gpu_ms\":" << front.orientedGpu << ",\"oriented_fence_ms\":" << front.orientedWait
             << ",\"intra_matrix_ms\":" << front.intraMatrix
             << ",\"oriented_upload_bytes\":" << front.fitUploadBytes << ",\"oriented_read_bytes\":" << front.fitReadBytes
@@ -738,7 +790,8 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     log<<",\"guarded\":"<<int(guard);
     log<<",\"period\":"<<tile.period<<",\"phase_bytes\":"<<(tile.period?tile.fields.size()+6:0);
     log<<",\"vote_kernel\":"<<pipe.signKernel<<",\"vote_wall\":"<<pipe.signWall<<",\"vote_bytes\":"<<pipe.signTransfer;
-    log<<",\"wide_ms\":"<<pipe.dct<<",\"wide_bytes\":"<<pipe.transfer<<",\"ending\":"<<ending<<",\"hh\":"<<double(detailSum)/max(countDetail,1)<<",\"cuda\":"<<int(pipe.gpu!=nullptr)<<",\"failure\":"<<quoted(pipe.error)<<",\"rank_hash\":"<<pipe.fingerprint<<",\"route\":[";
+    log<<",\"context_bytes\":"<<pipe.priorBytes<<",\"context_kernel\":"<<pipe.priorMs;
+    log<<",\"screen\":"<<pipe.screen<<",\"screen_ms\":"<<pipe.screenMs<<",\"trial_ms\":"<<pipe.trialMs<<",\"wide_ms\":"<<pipe.dct<<",\"wide_bytes\":"<<pipe.transfer<<",\"ending\":"<<ending<<",\"hh\":"<<double(detailSum)/max(countDetail,1)<<",\"cuda\":"<<int(pipe.gpu!=nullptr)<<",\"failure\":"<<quoted(pipe.error)<<",\"rank_hash\":"<<pipe.fingerprint<<",\"route\":[";
     for(int k=0;k<28;++k){
       unsigned long long n=0;
       for(auto& tm:times)n+=tm.routed[k];

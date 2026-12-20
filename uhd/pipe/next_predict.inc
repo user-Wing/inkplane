@@ -299,6 +299,10 @@
       if (select(false)) { emit(tool(0),0,{},nullptr,{}); return true; }
       return false;
     }
+    if(screen>=6){
+      auto h=hint(x,y,bw);
+      if(!(ties&128) || !h || h->cls<2 || h->span<=q || bw<16){select(false);return false;}
+    }
     if (speedBudget>=4 && activity.cells) {
       const auto s=activity.block(x,y,bw,bh);
       if (s.high-s.low<=q/2 || (speedBudget==5 && (s.line<s.noise || bw<16))) {
@@ -306,6 +310,7 @@
         return false;
       }
     }
+    if(candidate>=3 && cheapTrial(x,y,bw,bh)){++routes[20];select(false);return false;}
     if(route && !(mask&8) && skipMrl(x,y,bw)){select(false);return false;}
     auto& entry=extraTrials.entry;
     auto& winner=extraTrials.winner;

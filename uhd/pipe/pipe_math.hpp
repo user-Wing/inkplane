@@ -11,6 +11,7 @@ using Wide=long long;
 constexpr int W=3840,H=2160,C=W/8,R=H/8,N=C*R,Modes=24;
 constexpr int records=N+N/4+C/4*(R/4)+C/8*(R/8);
 struct Stats { int lo,hi,sharp,ridge,xx,yy,xy,hf; };
+struct EdgeSeed {short a;signed char slope;unsigned char span;unsigned short low,highAxis;};
 struct Pick {
  unsigned char first,second,copy;
  unsigned char cls:3,nearTie:1,win:1,certain:1,split:2;

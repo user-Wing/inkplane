@@ -8,6 +8,7 @@
 #include <sstream>
 
 #include "pipe.hpp"
+extern const signed char* priorModel();
 #define main ipc1_plane_main
 #include "ipc1.cpp"
 #undef main
@@ -321,7 +322,7 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
     payload.assign(inputPacket.begin()+5,inputPacket.end());
   }
   const bool prefix=inputPacket.size()>=4 && !memcmp(inputPacket.data(),"IPW2",4);
-  if (prefix) ck(inputPacket.size()>14 && (inputPacket[4]==1 || inputPacket[4]==6) && !recode && !recoded && !target && !post);
+  if (prefix) ck(inputPacket.size()>14 && (inputPacket[4]==1 || inputPacket[4]==6 || inputPacket[4]==8 || inputPacket[4]==9) && !recode && !recoded && !target && !post);
   const int swift=prefix?inputPacket[4]:0;
   if (swift) payload.assign(inputPacket.begin()+5,inputPacket.end());
   const V& original=models||swift?payload:inputPacket;
@@ -632,7 +633,7 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
         p.io.calibratedOut=encoder.get();
       }
     }
-    if(swift)p.io.swift.init(p.io.p.size(),swift==6 && luma,swift);
+    if(swift)p.io.swift.init(p.io.p.size(),swift==9 || (swift>=6 && luma),swift,job.component);
     p.run();
     if (target) {
       encoder->flushEnc();
@@ -856,6 +857,12 @@ int main(int argc, char** argv) {
   try {
     const string command = argc > 1 ? argv[1] : "";
     if (argc == 3 && command == "speed-microbench") speedMicrobench(argv[2]);
+    else if (argc == 4 && command == "finish-r5") {
+      V data=loadFile(argv[2]);
+      if (data.size()!=3840*2160*3) return 2;
+      finishColor(data,3840,2160,3);
+      saveFile(argv[3],data);
+    }
     else if (argc == 11 && (command == "enc" || command == "enc-fine")) encode(argv + 2, command == "enc-fine");
     else if (argc == 11 && (command == "enc-fine-d3d11" || command == "enc-fine-d3d12"))
       encode(argv+2, true, command.substr(9));

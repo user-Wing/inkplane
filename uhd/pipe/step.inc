@@ -393,6 +393,7 @@
       }
     };
     if (lineBonus == -256 || !(enc && stepMode && (rd || partRd || pixelRdoq))) { emit({}); return; }
+    if(candidate>=3 && candidate!=9 && cheapTrial(x,y,bw,bh)){++routes[26];emit({});return;}
     std::array<StepGeom,4> picks{};
     if (!omitStep(x,y,bw,bh)) {
       ++stepFits;
@@ -440,7 +441,7 @@
     if (fastIntra && best<=double(bw*bh)*q*q/29) return;
     for (const StepGeom& p : picks) {
       trial(p);
-      if (fastIntra && p.valid && best<=double(bw*bh)*q*q/10) break;
+      if (fastIntra && !fullLines && p.valid && best<=double(bw*bh)*q*q/10) break;
     }
     for (const StepGeom& p : carry) trial(p);
     if (extendStep && peers.count) {
@@ -449,6 +450,12 @@
       std::array<StepGeom,4> seeds{};
       for (int k=0;k<peers.count;++k) seeds[k]=peers.p[k].shape;
       for (const auto& p:refineSteps(x,y,bw,bh,dc,seeds)) trial(p);
+    }
+    if (candidate==6 && !cautious && bw==bh && bw<=32) {
+      auto h=hint(x,y,bw);
+      if(h && h->certain && best<double(bw*bh)*q*q/14){
+        ++routes[21];winner.restore(x,y,bw);return;
+      }
     }
     if (refineLine) for (const auto& p : refineSteps(x,y,bw,bh,dc,picks)) trial(p);
     winner.restore(x, y, bw);
