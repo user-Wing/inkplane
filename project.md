@@ -137,6 +137,8 @@ python tools/integrate.py merge --build
 
 ## 10. 当前状态
 
+本地高纹理残差研究基线见 [tools/residual](tools/residual/README.md)。`ledger.py` 核对实包，`entropy_bulk.py` 可逆重编码，`route93.py` 验证开发图，`verify95.py` 复查双 95 并汇总全量。研究包与数据仅放在 `build/residual`，不改变正式编码和解码分派。
+
 R4 便携入口与 lossless 共享 ILS3、JPEG 像素重建、分块设备传递和低指令集解码。修改共享预测器时用两边的便携入口双向核对含透明色的原始像素。
 
 R4 本地版统一入口为 src/ipl_cli.cpp。build.cmd /mini 生成 build/ipl.exe，未在图片入口全局启用 AVX2。decode_cpu.inc 按 CPU 和 XCR0 选档，IPL_SIMD 可设 auto、avx512、avx2、sse2 或 scalar。mmax_model.inc 保持 ILM1 的融合乘加和规约顺序，低档解码较慢，编码跳过需要 AVX2/FMA/F16C 的训练。
