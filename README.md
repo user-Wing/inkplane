@@ -4,7 +4,7 @@
 
 ![InkPlane 图像编码页](docs/inkplane-gui.png)
 
-本分支用于[高纹理残差实验](tools/residual/README.md)。实验包仅供研究工具复解，日常图片仍沿用原有格式。
+本分支用于[高纹理残差实验](tools/residual/README.md)，支持逐图比较压缩收益与双 95 画质。实验包仅供研究工具复解，日常图片仍沿用原有格式。
 
 ## 传统 4K 档位
 

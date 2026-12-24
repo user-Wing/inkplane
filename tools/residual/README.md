@@ -38,6 +38,39 @@ python -B tools/residual/verify95.py
 
 `dual.py` 测 H3 的双 95 滤波候选。`sparse.py` 在较低码率的 IGS1 上增加稀疏低频修正，SPR1 头记录重建步长和流长，后接修正流及可逆内包。`verify95.py` 从新包冷解，重算双分及局部误差，逐项对照两份旧包，再按实付字节选路。最终 CSV 路径相对 `build/residual`。两份 CSV 复用相同实包，不覆盖历史文件。
 
+## 前百残差与全量双 95
+
+在上面首轮命令完成后执行。两套上轮实包各按残差字节降序取 100 张，使用并集做实验。30% 压力测试按千图账本逐张定预算，整包最多为上轮包长减去旧残差的 30%。补码到原包预算的第三层单列。严格账本独立选包，不套用千图的分母。
+
+```bat
+python -B tools/residual/hundred.py
+python -B tools/residual/entropy_build.py hundred
+python -B tools/residual/models.py
+python -B tools/residual/primary.py
+python -B tools/residual/primary.py far
+python -B tools/residual/near.py
+python -B tools/residual/prepare.py far primary
+python -B tools/residual/prepare.py near
+python -B tools/residual/cascade.py far primary
+python -B tools/residual/rescue.py bridge
+python -B tools/residual/rescue.py near
+python -B tools/residual/focus.py
+python -B tools/residual/allocation.py
+python -B tools/residual/trim.py
+python -B tools/residual/finish.py prove
+python -B tools/residual/finish.py verify
+python -B tools/residual/finish.py report
+python -B tools/residual/summary.py
+```
+
+- GPU 任务按顺序跑。遇到 R8 队列超时，释放本实验的失败进程后重跑相同命令，保留已经核实的结果。可在 `prepare.py near` 前运行 `prepare.py cached`，仅接受与历史实包解码哈希一致的重建，剩余由 `near` 冷解。修改算法或输入后换用新的输出目录，避免复用旧结果。
+- 模型 4 在同平面分块之间沿用概率统计。模型 5 再加入方向邻域、扫描位置、连续零及符号。模型 6 降低学习率。接收器从 1 B 标志复原 ICRJ 尾段。串行概率依赖有并行度成本。
+- `primary.py` 用 N95 和更粗的 P2，色度增益为 38/32。第二档按首档的实包长度调整。主体带 114 B 滤波系数。`near.py` 另选接近门槛的低点，`bridge` 复用严格账本的低价主体。
+- MSR1 的 10 B 头包含主体类别、预测参数长度及内包长度。0 或 24 B 色度预测参数后接任意个 7 B 层头和各自的区间码流。每层标明频带、定点步长及流长。首层补 8×8 低频，第二层补中频，第三层按已重建误差再量化。色度按需补码，区域加权只影响编码端选系数。接收器使用 `levels.decode`，不读原图、帧号或参考分数。
+- 两项分数均须达到 95，且相对各自上轮最多下降 0.25。亮度、U、V、外围误差最多恶化 0.1 dB，线条、高光、暗部、接缝和块误差 P99 最多 0.5 dB，CAMBI 最多增加 0.03。先核对复原字节或整包冷解，再用各自原图和门槛逐行校验。
+- [本机结果](../../build/residual/hundred/实测.md)与[交互页](../../build/residual/hundred/review.html)单独归档。复跑的可机读结果在 `build/residual/hundred/*-final.csv`、`*-summary.json`、`stress.csv` 和 `allocation.csv`，最终路径相对于 `build/residual`。本轮含对既有图片的逐图搜索，不能代表新语料或视频。
+- 从最终 CSV 的 `path` 取文件，执行 `python -B tools/residual/finish.py extract archive <packet> <new.yuv>` 可从实包复解并打印像素 SHA。严格账本将 `archive` 换为 `protected`，输出为 3840×2160 全范围 10 位 4:2:0。
+
 ## 五图消融
 
 ```bat

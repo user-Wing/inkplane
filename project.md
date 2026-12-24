@@ -137,7 +137,7 @@ python tools/integrate.py merge --build
 
 ## 10. 当前状态
 
-本地高纹理残差研究基线见 [tools/residual](tools/residual/README.md)。`ledger.py` 核对实包，`entropy_bulk.py` 可逆重编码，`route93.py` 验证开发图，`verify95.py` 复查双 95 并汇总全量。研究包与数据仅放在 `build/residual`，不改变正式编码和解码分派。
+本地高纹理残差研究基线见 [tools/residual](tools/residual/README.md)。`ledger.py` 核对实包，`entropy_bulk.py` 可逆重编码，`route93.py` 验证开发图，`verify95.py` 汇总首轮基线。前百实验由 `hundred.py` 固定样本，`models.py` 负责概率模型，`levels.py` 和 `joint.py` 解码多级修正与色度预测，`finish.py` 验包并逐图回退。研究包与数据仅放在 `build/residual`，不改变正式编码和解码分派。
 
 R4 便携入口与 lossless 共享 ILS3、JPEG 像素重建、分块设备传递和低指令集解码。修改共享预测器时用两边的便携入口双向核对含透明色的原始像素。
 
