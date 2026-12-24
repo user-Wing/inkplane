@@ -2,9 +2,11 @@
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-B = ROOT / "build/residual/entropy"
+expanded = sys.argv[1:] == ["hundred"]
+B = ROOT / "build/residual" / ("entropy6" if expanded else "entropy")
 B.mkdir(parents=True, exist_ok=True)
 for folder in ("src", "uhd/common", "uhd/pipe"):
     for f in (ROOT / folder).iterdir():
@@ -146,5 +148,48 @@ rc /nologo /fo "..\..\build\residual\entropy\prior.res" prior.rc || exit /b 1
 popd
 cl %FLAGS% /arch:AVX2 ink_speed.cpp prior.res pipe.obj asset.obj activity.obj direct3d.obj inverse_avx512.obj quant512.obj /Fe:entropy.exe /link d3d11.lib d3d12.lib dxgi.lib delayimp.lib /DELAYLOAD:d3d11.dll /DELAYLOAD:d3d12.dll ..\..\..\src\inkz.lib
 """
+if expanded:
+    # Only the probability model carries over. The original coder still restarts per tile.
+    edit("ink_speed.cpp",
+         ("researchMode<=3", "researchMode<=6"),
+         ("auto pic=decodeFrame(packet,4,layout,icc);", "auto pic=decodeFrame(packet,researchMode>=4?1:4,layout,icc);"),
+         ("  const auto decodeJob =", "  array<unique_ptr<ColorMix>,3> probBank;\n  const auto decodeJob ="),
+         ("      mix->model=researchMode;", """      if(researchMode>=4 && probBank[job.component]){
+        mix=move(probBank[job.component]);
+        mix->local.resize(p.io.p.size());
+      }
+      mix->model=researchMode;"""),
+         ("      encoder->flushEnc();\n      repacked", """      if(researchMode>=4) probBank[job.component]=move(mix);
+      encoder->flushEnc();
+      repacked"""))
+    edit("ipc1.cpp",
+         ("        ctx.guide=ctx.valid", """        if(researchMode>=5){
+          int r=u+1<bw?levels[idx+1]:0,d=v+1<bh?levels[idx+bw]:0;
+          ctx.ring=min(7,r+d)+8*(int(u==0)+2*int(v==0)+4*(u>v));
+          ctx.shell=min(7,8*k/(last+1))+8*min(7,8*last/(bw*bh));
+          ctx.run=run+4*min(3,hot/2);
+        }
+        ctx.guide=ctx.valid"""),
+         ("    if (rich) std::fill_n(signs", "    if (rich || researchMode>=5) std::fill_n(signs"),
+         ("      if (rich) signs[idx]=", "      if (rich || researchMode>=5) signs[idx]="),
+         ("      int sign=enc && srcLevel<0;", """      if(researchMode>=5) io.mixAdjust->signs=(rs+1)+3*(ds+1)+9*(m>1);
+      int sign=enc && srcLevel<0;"""))
+    edit("color_mix.inc",
+         ("  int guide=0;", "  int guide=0;\n  unsigned ring=0,shell=0,run=0,signs=0;"),
+         ("      if(model==3){", """      if(model>=5){
+        keys[3]=hash((c*16+run)*64+ring);
+        keys[4]=hash((c*8+density)*64+shell);
+        keys[5]=hash(((b*16+band)*16+freq)*64+ring);
+        keys[6]=hash((b*64+shell)*64+ring);
+        keys[7]=hash((c*16+freq)*16+run);
+        if(b==B_SIGN){
+          keys[2]=hash((c*16+freq)*18+signs);
+          keys[5]=hash(signs*64+ring);
+          keys[6]=hash((signs*4+axis)*16+freq);
+        }
+      }
+      if(model==3){"""),
+         ("rnd(features[j]*err,65536)", "rnd(features[j]*err,model==6?262144:65536)"))
+    cmd = cmd.replace(r"\entropy\prior.res",r"\entropy6\prior.res")
 (B/"compile.cmd").write_text(cmd)
 subprocess.run(["cmd","/c","compile.cmd"], cwd=B, check=True)

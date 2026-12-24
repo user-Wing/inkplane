@@ -25,12 +25,12 @@ def cached(inner):
     return inputs(stem)[1]
 
 
-def decode(data, work, decoder=cached):
+def decode(data, work, decoder=cached, unpack=entropy.restore):
     tag,q,size = HEAD.unpack_from(data)
     if tag != b'SPR1':
         raise ValueError("Invalid enhancement")
     end = HEAD.size + size
-    inner = entropy.restore(work, data[end:])
+    inner = unpack(work, data[end:])
     pic = decoder(inner)
     z = np.zeros((N//64,len(POS)), '<i2')
     stream(z,UNGUIDED,480,1,data[HEAD.size:end])
