@@ -238,12 +238,13 @@ def reconstruct(session, base, work, w, h):
     return rgb
 
 
-def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, *, dynamic=False, i2=False):
+def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, *, dynamic=False, i2=False,
+           neural_step=None):
     ref = source
     if not rgb:
         source = work / "source.rgb16"
         session.convert(ref, source, w, h, True)
-    step = I2_STEP if i2 else q if q >= 25 else 100
+    step = neural_step if neural_step is not None else (I2_STEP if i2 else q if q >= 25 else 100)
     if dynamic and not session.external:
         session.start(None)
     if dynamic and session.tensor_version == 1:
@@ -284,7 +285,7 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, 
     pack(output, w, h, data, side.read_bytes(), residual, uhd_detail=i2 and (w, h) == (W, H))
 
 
-def decode(session, packet, output, work, workers):
+def decode(session, packet, output, work, workers, *, restore_detail=None):
     w, h, data, side, residual = unpack(packet)
     if data[:4] in COLOR_PROFILES:
         rec = work / "reconstructed.rgb16"
@@ -308,8 +309,12 @@ def decode(session, packet, output, work, workers):
             subprocess.run([BUILD / "ink-d3d.exe", "dec", str(workers), stream, diff], check=True)
         else:
             import uhd
-            diff.write_bytes(uhd.decode(residual, workers, cpu=session.requested == "cpu",
-                                        devices=getattr(session, "devices", None)))
+            pixels = uhd.decode(residual, workers, cpu=session.requested == "cpu",
+                                devices=getattr(session, "devices", None))
+            if restore_detail:
+                output.write_bytes(restore_detail(filtered, pixels))
+                return False
+            diff.write_bytes(pixels)
         if diff.stat().st_size != yuv.stat().st_size:
             raise ValueError("Residual frame size mismatch")
         blend(filtered, diff, output, w, h, True)

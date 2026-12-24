@@ -4,6 +4,8 @@
 
 「传统有损」中，`preset2` 使用 Sift + R5，`preset3` 复核分块，`preset4` 使用 Fast + R5，`preset5` 与 `preset6` 分别是 S6 和 S8 渐变分流，`preset7` 为原版 S8 搜索。5 和 6 遇到动态范围大、强边缘少的画面时减少线条试算，改用渐变处理。细量化时跳过 R5。原 P2 的命令行名字仍为 `p2`。
 
+命令行试验档 `-mode fusion -preset i1` 会多次编码，比较完整 3840×2160、4:2:0、10 位图块的纯传统、纯神经和融合结果。它在相同 CRF 下检查颜色、线条和接缝等误差，无法保证指定的 VMAF。预览、边块和其他格式按 i2 处理。解码请用同版程序，并一同保留 `ipl-texture.exe`。源码版用 `python -B tools/residual/entropy_build.py hundred` 生成工具。缺少它时编码保留原始熵流，已采用重排的文件仍需该工具才能解码。
+
 「融合」中的 `-mode fusion -preset i2` 将 N17 底图与预设 2 残差一起编码。完整的 3840×2160、4:2:0、10 位图块启用专用路径，预览和其他尺寸使用通用 P2 残差，其他采样和位深走分量编码。解码需保留便携包的 neural 和 image-runtime 目录。R5 可通过 DirectML 或 CPU 运行。
 
 选择 `-mode traditional` 并指定 `-preset p1-ties`、`p2-mix` 或 `p2-pipe`。仅对 3840×2160 的完整 yuv420 10 位图块使用专用引擎，预览和不匹配的图块回到传统 P1 快速档或 P2。默认融合档和无损档保持原样。编码和解码须使用含这些工作程序的新版本。
@@ -64,7 +66,7 @@ $env:IPL_FFMPEG = "D:\Tools\FFmpeg\ffmpeg.exe"
 
 | `-mode` | `-preset`（首项为默认） | 用途 |
 |---|---|---|
-| `fusion` | `p1`、`i2` | 默认 P1。i2 的完整 4K 图块使用预设 2 残差 |
+| `fusion` | `p1`、`i2`、`i1` | 默认 P1。i2 的完整 4K 图块使用预设 2 残差，i1 通过命令行启用整包选择 |
 | `traditional` | `preset2` 至 `preset7`、`p1-fast`、`p2`、`p1-gs`、`p2-tc` | 默认 P1，可用 `-mode traditional -preset p1`。P2 缩短搜索，保留 P1-GS 与 P2-TC 供压缩率对照 |
 | `neural` | `n17` | 单独使用神经编码，需本机模型 |
 | `lossless` | `l1`、`l2`、`l3`、`mmax` | 默认原样保留 RGB，也可选择分量无损 |

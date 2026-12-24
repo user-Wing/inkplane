@@ -23,6 +23,9 @@ with TemporaryDirectory(dir=build) as work:
         shutil.copy2(build / name, out)
     for name in ("ipl-ties.exe", "ipl-edge.exe", "ipl-pipe.exe"):
         shutil.copy2(build / name, out)
+    texture = build / "residual/entropy6/entropy.exe"
+    if texture.is_file():
+        shutil.copy2(texture, out / "ipl-texture.exe")
     if (build / "ipl-pipe.cubin").is_file():
         shutil.copy2(build / "ipl-pipe.cubin", out)
     for name in ("image-runtime", "neural"):

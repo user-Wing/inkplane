@@ -4,6 +4,8 @@
 
 ![InkPlane 图像编码页](docs/inkplane-gui.png)
 
+想为 4K 图片多花编码时间换取更小文件，可以试用命令行 `-mode fusion -preset i1`。请使用配套解码器，详见[图片使用说明](docs/image.zh.md)和[高纹理对照工具](tools/residual/README.md)。
+
 ## 传统 4K 档位
 
 在“图像编码”选择传统模式。P1-Ties 适合细线和色边，P2-Mix 偏向减小体积，P2-Pipe 偏向编码速度。对完整的 3840×2160、4:2:0、10 位图块启用，其他尺寸或格式沿用通用档。设备建议选自动。新档输出请使用同版解码器。

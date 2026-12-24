@@ -6,6 +6,7 @@ import subprocess
 import numpy as np
 
 import fusion
+import ipl_adaptive
 import inkplane
 import uhd
 from crf import quantizer
@@ -13,7 +14,7 @@ from ipl_color import dtype, ipt420, read_planes, shapes, write_planes
 from ipl_info import inspect
 
 PRESETS = {"traditional": ("p1-fast", "p2", "p1-gs", "p2-tc", *uhd.PRESETS), "neural": ("n17",),
-           "fusion": ("p1", "i2"), "lossless": ("l1", "l2", "l3", "mmax")}
+           "fusion": ("p1", "i2", "i1"), "lossless": ("l1", "l2", "l3", "mmax")}
 
 
 def core(session, *args):
@@ -162,6 +163,9 @@ def encode_tile(session, work, planes, opts):
     h, w = planes[0].shape
     raw, stream = work/"input.raw", work/"tile.ipl"
     preset, bits = opts.preset, opts.depth
+    adaptive = preset == "i1" and (w, h) == (fusion.W, fusion.H)
+    if preset == "i1":
+        preset = "i2"
 
     def encode_uhd(src, q, name):
         packet, info = uhd.encode(src, q, name, session.requested or "auto")
@@ -212,13 +216,16 @@ def encode_tile(session, work, planes, opts):
             yield traditional(raw, stream, preset, q)
         else:
             session.convert = ipt420 if opts.colorspace == "ipt" else fusion.convert
-            def detail(diff):
+            def detail(diff, level=q):
                 if preset == "p1":
                     return traditional(diff, work/"detail.ink", "p1-gs", 2*q)
                 if (w, h) != (fusion.W, fusion.H):
                     return traditional(diff, work/"detail.ink", "p2", q)
-                return encode_uhd(diff, q, "preset2")
+                return encode_uhd(diff, level, "preset2")
 
+            if adaptive:
+                yield ipl_adaptive.encode(session, raw, stream, work, q, opts.dynamic, detail)
+                return
             fusion.encode(session, raw, stream, work, w, h, q, True, False, detail,
                           dynamic=opts.dynamic, i2=preset == "i2")
             yield stream.read_bytes()
@@ -254,16 +261,21 @@ def decode_tile(session, work, w, h, opts, packets):
             raise ValueError("Invalid lossless component")
         return [tensor[:rows, :cols, i].astype(dtype(bits)) for i,(rows,cols) in enumerate(layout)]
     if opts.pix_fmt == "yuv420" and bits == 10 and opts.mode != "neural":
-        stream.write_bytes(next(packets))
-        if opts.preset in uhd.PRESETS and (w, h) == (3840, 2160):
-            raw.write_bytes(uhd.decode(stream.read_bytes(), cpu=session.requested == "cpu", devices=session.devices))
+        packet, restore_detail = next(packets), None
+        native = opts.preset in uhd.PRESETS
+        if opts.preset == "i1" and (w, h) == (fusion.W, fusion.H):
+            kind, packet, restore_detail = ipl_adaptive.unwrap(packet)
+            native = kind == "traditional"
+        stream.write_bytes(packet)
+        if native and (w, h) == (3840, 2160):
+            raw.write_bytes(uhd.decode(packet, cpu=session.requested == "cpu", devices=session.devices))
             with raw.open("rb") as f:
                 return read_planes(f, w, h, opts.pix_fmt, bits)
         # Older IPJ payloads used the visible dimensions even on odd edges.
         pw, ph = check_size(stream, w, h, opts.mode, allow_even=opts.mode == "fusion" and opts.colorspace == "yuv")
         if opts.mode == "fusion":
             session.convert = ipt420 if opts.colorspace == "ipt" else fusion.convert
-            fusion.decode(session, stream, raw, work, 16)
+            fusion.decode(session, stream, raw, work, 16, restore_detail=restore_detail)
         else:
             core(session, "dec", stream, raw)
         with raw.open("rb") as f:
