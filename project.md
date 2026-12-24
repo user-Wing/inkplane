@@ -23,9 +23,27 @@ JPEG 原色无损由 `ipl_image.py` 调用 `ipl.exe`。构建时 `JPEG_ROOT` 指
 
 ### 原生 4K 编码
 
-`gui/src/main.rs` 和 `main.slint` 的三个选项映射为 `p1-ties`、`p2-mix`、`p2-pipe`。`ipl_planes.py` 只把完整的 UHD 420p10 块交给 `uhd`，其余块分别使用 p1-fast 或 p2，预览、独立 Alpha 和 IPF1 长度及 CRC 仍由 `ipl_frame.py` 处理。解码按外层预设、块尺寸和采样格式分派。可用 `python -m uhd` 处理独立裸包。新档不改变旧档的解码规则。
+`gui/src/main.rs` 和 `main.slint` 的原有 4K 选项映射为 `p1-ties`、`p2-mix`、`p2-pipe`。`ipl_planes.py` 只把完整的 UHD 420p10 块交给 `uhd`，其余块分别使用 p1-fast 或 p2，预览、独立 Alpha 和 IPF1 长度及 CRC 仍由 `ipl_frame.py` 处理。解码按外层预设、块尺寸和采样格式分派。可用 `python -m uhd` 处理独立裸包。新档不改变旧档的解码规则。
 
 `uhd/build.cmd` 将通用源码、共享文件和各自覆盖层放在两个独立构建目录。P1 使用 IMH3、可选色度修正及 IER1，P2-Mix 与 P2-Pipe 共用解码器，后者可写 IPE1。三个工作程序同图像入口一起分发。可选 `INK_NVCC` 指定 nvcc 构建 sm_89 模块。自动模式下 P2 的 CUDA 模块不可用时，候选生成回到 CPU，原始活动分析可继续使用图形设备。清理旧构建时一并移走不匹配的 cubin。
+
+命令行另有 `p2-fine`、`p2-fast`、`p2-vote`。前者保留完整熵模型，后两者使用分级候选筛选与就绪色度队列。`uhd/__init__.py` 定义配方，`crf.py` 映射量化，`uhd/pipe/encode.inc` 管理调度。`p2-vote` 的 IPW2 由 `prefix_sign.inc` 和 `prefix_entropy.inc` 冷解，无 CUDA 时编码回退到 `p2-fast`。外层 IPF1 的档名字段为 8 字节，增加档位时须检查整帧读回。
+
+传统界面增加 `preset2` 至 `preset7`，依次为 Sift、分块复核、Fast、S6 渐变分流、S8 渐变分流、S8。5、6 依亮度范围和强边缘比例识别平滑渐变。分块先验在构建时由 `uhd/pipe/prior.rc` 嵌入。Q > 8 且未命中周期纹理时使用 IPR5。运行时由 `build-image.cmd` 收入 `image-runtime`，源码解码安装 `onnxruntime-directml==1.24.4`。
+
+`ipl_planes.py` 直接按分量读取 UHD 输出。`uhd/pipe/ink_speed.cpp` 按亮度覆盖范围调度独立 IPW2 色度任务。`uhd/r5.py` 在同一图片进程内复用 `dec-r5`，通过共享内存交换压缩包、原生帧和恢复系数。GUI 每次启动图片 CLI 时需重新初始化。
+
+`ipl_frame.py` 对整块铺满的多块预设 2 至 7 图像按序预读一块。`uhd/r5.py` 分开保护原生进程和 GPU 队列，每个调用线程复用独立映射。连续输入可用两线程调用 `uhd.decode`，按提交顺序取结果。原生程序以 AVX2 为基线，反变换及符合位宽与边界条件的符号恢复可用 AVX-512，`INKPLANE_SIMD=avx2` 可强制回退。
+
+`uhd.decode` 对 IPW2 模式 9 的非强制 CPU 请求，在至少 12 个逻辑处理器上默认使用 12 个工作线程，其他情况默认 4 个。显式传入 `workers` 优先。`dec-r5` 在可直接写回的 4K 分区帧上复用重建和去块缓冲。线程足够覆盖全部分区时，`ink_speed.cpp` 按 64 行发布未滤波像素，U 等到所需 Y 行及下方一行引导样本，V 等相应的 U 行。所有分区结束后才处理接缝和去块。其余布局沿用整块依赖。
+
+`ipl_image.py` 的 `-r5-fp16` 经 `ipl_planes.py` 或 `fusion.py` 传给 `uhd.decode(..., r5_fp16=True)`。仅 R5 卷积和残差块使用半精度，输入特征和输出缩放保留 FP32。两种精度分开缓存。更新模型时同步核对 `uhd/r5.onnx`、`uhd/r5-fp16.onnx` 和 `uhd/r5.py` 的摘要，两个文件均由 `build-image.cmd` 收入运行库。
+
+`uhd/pipe/r5.cpp` 在同一 D3D12 队列执行 `r5.hlsl`、三条带 DirectML 推理和末端滤波。显式关闭 IPF1 后处理的原生 IPW2 包可单用 D3D12 做整数恢复。缺少模块时原生包走 CPU，IPR5 走五条带与 `finish-r5`。指定 CPU 时跳过 GPU。核对像素时固定推理后端。
+
+构建加速模块时，将 `INK_ORT_INCLUDE` 指向同版 ONNX Runtime 的 C/C++ 会话头文件和 `dml_provider_factory.h` 所在的同一目录。用包含 `DirectML.h` 与 `fxc` 的 Windows SDK 运行 `uhd/build.cmd`。`tools/stage_dist.py` 将生成的 `build/ipl-r5.dll` 与同版 `ipl-pipe.exe` 一并打包。
+
+常驻裸帧批处理可执行 `python -m uhd.batch p2-vote jobs.csv`。需要 D3D12 LinAlg 构建。表头为 `input,q,output`，路径相对清单。`--lanes` 指定进程数，`--workers` 指定每个进程的图块线程数。
 
 ## 3. 关键决策
 
@@ -93,7 +111,7 @@ GUI 仅保存经过验证的 UTF-8 绝对路径至 `%LOCALAPPDATA%\InkPlane\ffmp
 
 模型来源是 `IPL_NEURAL_MODELS` 或 `IPL17-d3d12/native/build/`，由 `tools/build_neural.py` 放入 `build/neural/`。保留 `teacher.pack`、`fast.pack`、`matrix.pack`、`tables.bin` 及相应运行库。码流不重复存储共享模型。
 
-所有新字段按小端读写。旧 N17 的 zBytes 高 10 位为零，解释为原步长。新包高 10 位为步长百分比，低 22 位是 z 字节数。IPN1 保存可见尺寸及 N17。IPJ1 在该布局上增加 ICR3 或 ICR4 恢复表。IPJ2 还带 P1-GS 传统残差包，合成时减 512 并限幅到 10 位。外层包含 CRC32。
+所有新字段按小端读写。旧 N17 的 zBytes 高 10 位为零，解释为原步长。新包高 10 位为步长百分比，低 22 位是 z 字节数。IPN1 保存可见尺寸及 N17。IPJ1 在该布局上增加 ICR3 或 ICR4 恢复表。IPJ2 带通用传统残差包。融合 i2 使用步长 150 的神经底图，并在完整 UHD 420p10 图块用 IPJ3 存储预设 2 残差。其他尺寸使用通用 P2 残差，其他采样或位深走逐分量路径。合成时减 512 并限幅到 10 位。外层包含 CRC32。
 
 IPG2 写入 32 位宽高和标志，随后为可选预览及逐行排列的全尺寸块。每块写长度及带序号和头部的 CRC。带透明度时每块继续使用 [ILA1](docs/lossless.zh.md)。整图输出和独立 Alpha 均可能很大，解码前核对磁盘空间。
 
@@ -137,9 +155,13 @@ python tools/integrate.py merge --build
 
 ## 10. 当前状态
 
+图片 CLI 的 `p1-color`、`p1-pure` 从 `ipl_planes.py` 经 `uhd.PRESETS` 进入 `uhd/__init__.py`。前者经 `pipe` 单网格启用五种颜色场与恢复 3，Q≥64 兼试关闭颜色场。后者经 `ties` 区域搜索及边缘恢复。两者在完整 UHD 420p10 上走 D3D，不进入神经编码。`_pipe` 的多网格 P2 不满足 `uhd/pipe/encode.inc` 的单网格颜色场条件。核对实际源文件时按 `uhd/build.cmd` 的 `src → uhd/common → uhd/{ties,pipe}` 覆盖顺序检查。两档不改变 `i1` 默认候选。
+
 `ipl_planes.py` 从 IPF1 的 `i1` 分派到 `ipl_adaptive.py`。完整 UHD 420p10 比较整包与原生 i2 的误差，其余沿用 i2。`ipl_phase.py` 处理 240 B 相位校正，`ipl_texture.py` 负责可逆熵编码。`python -B tools/residual/entropy_build.py hundred` 构建配套工具，`tools/stage_dist.py` 收入便携包，`tools/check_adaptive.py` 做无模型测试。
 
 [残差研究地图](tools/residual/README.md) 区分 `ledger.py` 的双 95 实包与 `run93.py` 的 V1 同分曲线。`ipl_select.py` 负责跨候选画质检查。研究码流依赖本机 R8 和相应权重，发布 CLI 只读图片包。
+
+[静态图片存储能力对照](docs/research/image-storage.zh.md) 记录方向、色彩、元数据与原件归档的现状及验收建议。
 
 R4 便携入口与 lossless 共享 ILS3、JPEG 像素重建、分块设备传递和低指令集解码。修改共享预测器时用两边的便携入口双向核对含透明色的原始像素。
 

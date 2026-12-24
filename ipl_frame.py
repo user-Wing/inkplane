@@ -1,4 +1,5 @@
 """IPF1 image frames. Records carry independently decodable native tile payloads."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 from struct import Struct
@@ -11,8 +12,9 @@ import numpy as np
 
 import fusion
 import progressive
+import uhd
 from ipl_color import DEPTHS, GRIDS, dtype, from_rgb, parallel_rgb, shapes, to_rgb
-from ipl_planes import PRESETS, encode_tile, decode_tile, neural_groups
+from ipl_planes import PRESETS, encode_tile, decode_tile, decode_uhd, neural_groups
 
 HEADER = Struct("<4sII8sHBBBB")
 RECORD = Struct("<II")
@@ -179,6 +181,16 @@ def encode(source, target, w, h, opt, raw, session):
     return dict(width=w, height=h, alpha=alpha, preview_bytes=info["preview_bytes"])
 
 
+def _uhd_tiles(pool, session, packets, count):
+    # Read and check records in file order. Only one tile may run ahead.
+    pending = pool.submit(decode_uhd, session, next(packets))
+    for _ in range(1, count):
+        following = pool.submit(decode_uhd, session, next(packets))
+        yield pending.result()
+        pending = following
+    yield pending.result()
+
+
 def decode(source, dest, raw, preview, session):
     with source.open("rb") as file:
         head, info, opt = read_header(file)
@@ -193,13 +205,22 @@ def decode(source, dest, raw, preview, session):
             components = maps
             if stitch:
                 components = stack.enter_context(mapped(dest.with_suffix(".planes"), w, h, opt, True, True))
+            ahead = None
+            if (not preview and not info["alpha"] and info["tiles"] > 1 and session.requested != "cpu"
+                    and opt.preset in uhd.NUMBERED and opt.pix_fmt == "yuv420" and opt.depth == 10
+                    and w % progressive.TW == h % progressive.TH == 0):
+                pool = stack.enter_context(ThreadPoolExecutor(2))
+                ahead = _uhd_tiles(pool, session, packets, info["tiles"])
             for x, y, tw, th, step in tiles(info, opt):
                 if step > 1 and not preview:
                     for _ in range(tile_records(tw, th, opt) + info["alpha"]):
                         next(packets)
                     continue
-                with TemporaryDirectory(dir=dest.parent) as d:
-                    planes = decode_tile(session, Path(d), tw, th, opt, packets)
+                if ahead is not None:
+                    planes = next(ahead)
+                else:
+                    with TemporaryDirectory(dir=dest.parent) as d:
+                        planes = decode_tile(session, Path(d), tw, th, opt, packets)
                 if info["alpha"]:
                     reader = zlib.decompressobj()
                     a = reader.decompress(next(packets), 2*tw*th+1)

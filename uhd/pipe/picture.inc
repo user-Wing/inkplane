@@ -116,8 +116,8 @@
       std::copy_n(src.data() + size_t(h-1)*W, W, src.data() + size_t(j)*W);
   }
 
-  void outputPlane10(uint8_t* output, int dstStride) const {
-    for (int j = 0; j < h; ++j) {
+  void outputPlane10(uint8_t* output, int dstStride,int begin=0,int end=INT_MAX) const {
+    for (int j=begin;j<min(h,end);++j) {
       auto* row = output + size_t(j)*dstStride*2;
       const int* values = rec.data() + size_t(j)*W;
       int i = 0;

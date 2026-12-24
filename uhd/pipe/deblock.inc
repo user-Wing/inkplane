@@ -2,12 +2,16 @@
 // edges. Use immutable pixels within a direction; the two directions are
 // processed in fixed order. Neither pass feeds intra/IBC references or CfL.
 static bool boundaryFilterOn(int exp) { return (exp & (X_TILE | X_DEBLOCK))!=0; }
-static void reduceEdges(V& raw,int w,int h,const vector<Job>& jobs,int q,int exp,int workers) {
+static void reduceEdges(uint8_t* raw,int w,int h,const vector<Job>& jobs,int q,int exp,int workers,vector<int16_t>* scratch=nullptr) {
   if (!boundaryFilterOn(exp)) return;
   const int len=w*h;
   // No sample changes until every edge of the current axis has contributed.
-  const auto pixel=[&](int i) {return readSample(raw.data(),i);};
-  vector<int16_t> delta(len);
+  const auto pixel=[&](int i) {return readSample(raw,i);};
+  vector<const Job*> luma;
+  for (const auto& job:jobs) if (!job.component) luma.push_back(&job);
+  vector<int16_t> localDelta;
+  auto& delta=scratch?*scratch:localDelta;
+  delta.assign(len,0);
   const int threads=len>=1024*1024 ? workers : 1;
   for (int axis=0;axis<2;++axis) {
     const int step=axis?w:1, along=axis?1:w;
@@ -52,15 +56,30 @@ static void reduceEdges(V& raw,int w,int h,const vector<Job>& jobs,int q,int exp
     };
     // Internal taps reach two pixels from a 4-pixel aligned edge, so
     // separate tiles never share deltas. Seam taps cross tile boundaries.
-    restoreRows(int(jobs.size()),exp & X_TILE ? 1 : threads,[&](int first,int last) {
-      for (int k=first;k<last;++k) if (!jobs[k].component) visit(jobs[k]);
+    restoreRows(int(luma.size()),exp & X_TILE ? 1 : threads,[&](int first,int last) {
+      for (int k=first;k<last;++k) visit(*luma[k]);
     });
     restoreRows(len,threads,[&](int first,int last) {
-      for (int i=first;i<last;++i) if (delta[i]) {
+      int i=first;
+      const auto zero=_mm256_setzero_si256(),hi=_mm256_set1_epi16(1023);
+      for (;i+16<=last;i+=16) {
+        auto* d=reinterpret_cast<__m256i*>(delta.data()+i);
+        const auto v=_mm256_loadu_si256(d);
+        if (_mm256_testz_si256(v,v)) continue;
+        auto* dst=reinterpret_cast<__m256i*>(raw+2*i);
+        const auto p=_mm256_adds_epi16(_mm256_loadu_si256(dst),v);
+        _mm256_storeu_si256(dst,_mm256_min_epi16(hi,_mm256_max_epi16(p,zero)));
+        if (!axis) _mm256_storeu_si256(d,zero);
+      }
+      for (;i<last;++i) if (delta[i]) {
         const int p=clamp(pixel(i)+delta[i],0,1023);
         raw[2*i]=uint8_t(p); raw[2*i+1]=uint8_t(p>>8);
         if (!axis) delta[i]=0;
       }
     });
   }
+}
+
+static void reduceEdges(V& raw,int w,int h,const vector<Job>& jobs,int q,int exp,int workers) {
+  reduceEdges(raw.data(),w,h,jobs,q,exp,workers);
 }

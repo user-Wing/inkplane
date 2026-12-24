@@ -28,6 +28,8 @@ with TemporaryDirectory(dir=build) as work:
         shutil.copy2(texture, out / "ipl-texture.exe")
     if (build / "ipl-pipe.cubin").is_file():
         shutil.copy2(build / "ipl-pipe.cubin", out)
+    if (build / "ipl-r5.dll").is_file():
+        shutil.copy2(build / "ipl-r5.dll", out)
     for name in ("image-runtime", "neural"):
         shutil.copytree(build / name, out / name)
     for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "src/AVM-LICENSE", "src/AVM-PATENTS",

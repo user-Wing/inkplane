@@ -13,12 +13,16 @@ from .policy import COMMON, COLOR_TUNES, color_policy
 
 BUILD = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1] / "build"
 NUMBERED = ("preset2", "preset3", "preset4", "preset5", "preset6", "preset7")
-PRESETS = ("p1-ties", "p2-mix", "p2-pipe", "p2-fast", "p2-vote", "p2-fine", *NUMBERED)
+PRESETS = ("p1-ties", "p2-mix", "p2-pipe", "p2-fast", "p2-vote", "p2-fine", *NUMBERED, "p1-color", "p1-pure")
 FRAME = 3840 * 2160 * 3
 
 
+def _environment():
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith(("INK_", "INKPLANE_", "IPC1_"))}
+
+
 def _run(work, name, *args, options=None, stdin=None):
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("INK_", "INKPLANE_", "IPC1_"))}
+    env = _environment()
     env.update(options or {})
     return subprocess.check_output([BUILD / ("ipl-" + name + ".exe"), *map(str, args)],
                                    input=stdin, cwd=work, env=env)
@@ -99,7 +103,53 @@ def _pipe(work, q, preset, device):
                 raise
 
 
-def _ties(work, q, device):
+def _p1_post(work, q, device, opts, source, engine):
+    commands = {"cpu": "enc-fine", "d3d11": "enc-fine-d3d11", "d3d12": "enc-fine-d3d12"}
+    if device != "auto" and device not in commands:
+        raise ValueError("P1 supports auto, d3d12, d3d11 or cpu")
+    order = ("d3d12", "d3d11", "cpu") if engine == "ties" else ("d3d12", "d3d11")
+    devices = order if device == "auto" else (device,)
+    for backend in devices:
+        try:
+            _run(work, engine, commands[backend], 3840, 2160, q, 1, 1, "p2",
+                 source, "base", "-", options=opts)
+            break
+        except subprocess.CalledProcessError:
+            if backend == devices[-1]:
+                raise
+    _run(work, engine, "recode-coeffs", 1, 25, "base", "cdf", "rec")
+    _run(work, engine, "retune-post", 1, 285605888, 80, 14, "cdf", source, "post", "rec")
+    return backend
+
+
+def _color(work, q, device):
+    # A field replaces a full subtree, so keep a single grid and try it before native skip.
+    if device not in ("auto", "d3d12", "d3d11"):
+        raise ValueError("P1-Color requires Direct3D fine line analysis")
+
+    def candidate(mask):
+        opts = dict(COMMON, INK_X_SURFACE="3", INK_FIELD_LIMIT="256", INK_FIELD_MASK=mask,
+                    INK_LINE_UV_Q="145" if q > 10 else "115")
+        backend = _p1_post(work, q, device, opts, "source", "pipe")
+        _run(work, "pipe", "compact-header", "post", "short")
+        packet = (work / "short").read_bytes()
+        for mode in ((34, 36) if mask == "31" else (34,)):
+            _run(work, "pipe", "recode-coeffs", 1, mode, "post" if mode == 34 else "short", "alt", "rec")
+            _run(work, "pipe", "compact-header", "alt", "short")
+            packet = min(packet, (work / "short").read_bytes(), key=len)
+            if mode == 34:
+                (work / "short").write_bytes(packet)
+        if packet[:4] != b"ICRE":
+            raise ValueError("Unexpected P1 color format")
+        return b"ICRH" + packet[4:], dict(device=backend, field_mask=int(mask))
+
+    best = candidate("31")
+    if q >= 64:
+        best = min(best, candidate("0"), key=lambda result: len(result[0]))
+    return best
+
+
+def _ties(work, q, device, *, pure=False):
     policy = color_policy((work / "source").read_bytes(), 3840, 2160)
     opts = dict(COMMON, INK_X_SURFACE="3", INK_FIELD_LIMIT="256", INK_FIELD_MASK="0",
                 INK_X_REVERSE_QUANT="3")
@@ -109,20 +159,11 @@ def _ties(work, q, device):
         del opts["INK_X_REVERSE_QUANT"]
     opts.update(INK_LINE_UV_Q="170", INK_X_LAMBDA_Y="28", INK_X_LAMBDA_UV="52", INK_X_PART="1",
                 INK_TOP_DIR="2", INK_POOL="2", INK_DEEP="5", INK_BLOCK_TOOLS="4615", INK_TIE_GUARD="1")
+    if pure:
+        opts.update(INK_LINE_UV_Q="95", INK_X_REGIONAL="1", INK_X_AQ="5", INK_POOL="3",
+                    INK_X_LAMBDA_UV="44")
     header = lift.prepare(work / "source", work / "lift")
-    commands = {"cpu": "enc-fine", "d3d11": "enc-fine-d3d11", "d3d12": "enc-fine-d3d12"}
-    if device != "auto" and device not in commands:
-        raise ValueError("P1-Ties supports auto, d3d12, d3d11 or cpu")
-    for backend in (("d3d12", "d3d11", "cpu") if device == "auto" else (device,)):
-        try:
-            _run(work, "ties", commands[backend], 3840, 2160, q, 1, 1, "p2",
-                 "lift" if header else "source", "base", "-", options=opts)
-            break
-        except subprocess.CalledProcessError:
-            if backend == "cpu" or device != "auto":
-                raise
-    _run(work, "ties", "recode-coeffs", 1, 25, "base", "cdf", "rec")
-    _run(work, "ties", "retune-post", 1, 285605888, 80, 14, "cdf", "lift" if header else "source", "post", "rec")
+    backend = _p1_post(work, q, device, opts, "lift" if header else "source", "ties")
     _run(work, "ties", "recode-coeffs", 1, 39, "post", "phase", "rec")
     _run(work, "ties", "compact-header", "phase", "short")
     packet = (work / "short").read_bytes()
@@ -158,38 +199,57 @@ def encode(source, q, preset, device="auto"):
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
         (work / "source").write_bytes(data)
-        if preset == "p1-ties":
-            return _ties(work, q, device)
+        if preset == "p1-color":
+            return _color(work, q, device)
+        if preset in ("p1-ties", "p1-pure"):
+            return _ties(work, q, device, pure=preset == "p1-pure")
         return _pipe(work, q, preset, device)
 
 
-def decode(packet, workers=4, *, cpu=False, devices=None):
+def decode(packet, workers=None, *, cpu=False, devices=None, r5_fp16=False):
+    if workers is None:
+        # Four Y, U and V tiles can advance concurrently in the native worker.
+        offset = 6 if packet[:4] == b"IPR5" else 0
+        tiled = packet[offset:offset + 5] == b"IPW2\x09"
+        workers = 12 if tiled and not cpu and (os.cpu_count() or 1) >= 12 else 4
     if not 1 <= workers <= 32 or not 8 <= len(packet) <= 256 << 20:
         raise ValueError("Invalid packet size or worker count")
-    with TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        if packet[:4] == b"IER1":
-            _restore(work, packet[60:], workers)
-            (work / "params").write_bytes(packet[4:60])
-            _run(work, "edge", "decoded", "params", "output")
-        elif packet[:4] == b"IPR5":
-            from .r5 import restore
-            q, body = int.from_bytes(packet[4:6], "little"), packet[6:]
-            offset = 5 if body[:4] in (b"IPE1", b"IPW2") else 0
-            pre, body = body[:offset], body[offset:]
-            if body[:4] == b"IPF1":
-                body = body[5:]
-            if not 9 <= q <= 512 or body[:4] not in (b"ICRJ", b"ICRK", b"ICRT"):
-                raise ValueError("Invalid R5 payload")
-            base = decode(pre + b"IPF1\0" + body, workers)
-            (work / "restored").write_bytes(restore(base, q, cpu, devices))
-            _run(work, "pipe", "finish-r5", "restored", "output")
-        else:
-            (work / "packet").write_bytes(packet)
-            _run(work, "pipe", "dec", workers, "packet", "output")
-        data = (work / "output").read_bytes()
-        if len(data) != FRAME or np.frombuffer(data, "<u2").max() > 1023:
-            raise ValueError("Invalid reconstructed frame")
-        if devices is not None:
-            devices.add("cpu")
-        return data
+    data = None
+    if packet[:4] == b"IPR5":
+        from .r5 import restore, restore_gpu
+        q, body = int.from_bytes(packet[4:6], "little"), packet[6:]
+        offset = 5 if body[:4] in (b"IPE1", b"IPW2") else 0
+        pre, body = body[:offset], body[offset:]
+        if body[:4] == b"IPF1":
+            body = body[5:]
+        if not 9 <= q <= 512 or body[:4] not in (b"ICRJ", b"ICRK", b"ICRT"):
+            raise ValueError("Invalid R5 payload")
+        inner = pre + b"IPF1\0" + body
+        if not cpu:
+            data = restore_gpu(inner, workers, q, devices, r5_fp16)
+            if data is None and r5_fp16:
+                data = restore_gpu(inner, workers, q, devices)
+    elif not cpu and packet[:4] == b"IPW2" and packet[5:10] == b"IPF1\0":
+        # Native IPW2 with finish explicitly off needs only the integer patch.
+        from .r5 import restore_gpu
+        data = restore_gpu(packet, workers, 0, devices)
+    if data is None:
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            if packet[:4] == b"IER1":
+                _restore(work, packet[60:], workers)
+                (work / "params").write_bytes(packet[4:60])
+                _run(work, "edge", "decoded", "params", "output")
+            elif packet[:4] == b"IPR5":
+                base = decode(inner, workers, cpu=True)
+                (work / "restored").write_bytes(restore(base, q, cpu, devices))
+                _run(work, "pipe", "finish-r5", "restored", "output")
+            else:
+                (work / "packet").write_bytes(packet)
+                _run(work, "pipe", "dec", workers, "packet", "output")
+            data = (work / "output").read_bytes()
+    if len(data) != FRAME or np.frombuffer(data, "<u2").max() > 1023:
+        raise ValueError("Invalid reconstructed frame")
+    if devices is not None:
+        devices.add("cpu")
+    return data

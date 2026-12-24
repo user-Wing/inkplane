@@ -194,7 +194,9 @@
       }
       ++routes[16];
     }else invTx(bw,bh,0,levels,out);
-    if (nativeFast && !idif && !warp && !unclipped && bw>=8 && bh>=8){
+    // At most 16*16 interpolation weight; reserve headroom for signed rounding.
+    if (nativeFast && !idif && !warp && !unclipped && bw>=8 && bh>=8 &&
+        (enc || all_of(out,out+bw*bh,[](int z){return abs(I(z))<(1<<22);}))){
       restoreWide(x,y,bw,bh,out,pre);return;
     }
     // DCT samples represent cell centres. Separable interpolation with

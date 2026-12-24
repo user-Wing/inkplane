@@ -1,12 +1,22 @@
 # InkPlane · IPL 三分支合并版
 
-在 Windows x64 上用 Slint 图形界面或命令行压缩静态图片，支持传统有损、神经有损、融合 P1 和无损。使用外部 FFmpeg 读写常见图片格式。
+在 Windows x64 上用 Slint 图形界面或命令行压缩静态图片，支持传统有损、神经有损、融合 P1 / i2 和无损。使用外部 FFmpeg 读写常见图片格式。
 
 ![InkPlane 图像编码页](docs/inkplane-gui.png)
 
 想为 4K 图片多花编码时间换取更小文件，可以试用命令行 `-mode fusion -preset i1`。请使用配套解码器，详见[图片使用说明](docs/image.zh.md)和[高纹理对照工具](tools/residual/README.md)。
 
-## 传统 4K 档位
+当前图片流程不迁移 EXIF、ICC 或 HDR 元数据。需要保留拍摄资料、色彩配置或恢复原文件时，请保留原图。
+
+## 选择 4K 档位
+
+在「传统有损」选择预设 2 至 7。优先体积可试 2 或 3，偏重速度可试 4 至 7。预设 5 和 6 会单独处理大范围平滑渐变。旧版 P2 仍可选。
+
+打开带 R5 恢复的 4K 图片时，程序会自动尝试用 D3D12 和 DirectML 加速。请保留同版的 `ipl-r5.dll` 和运行库。首次打开需加载模型，在同一进程内连续解码可复用模型。
+
+命令行解码可加 `-r5-fp16` 加快预览，10 位像素值可能变化。默认保留原精度。新版 4K 预设 2 可自动并行重建亮度和色度，保持原有像素值。完整的 8K 画面可交错解码多个 4K 图块，适用条件见[图片使用说明](docs/image.zh.md)。
+
+在「融合」选择 i2 可以让神经网络编码底图，再由预设 2 补充细节。解码也需要运行两部分。无损归档可选 L1、L2、L3 或 MMAX。具体适用范围见[图片使用说明](docs/image.zh.md)。
 
 在“图像编码”选择传统模式。P1-Ties 适合细线和色边，P2-Mix 偏向减小体积，P2-Pipe 偏向编码速度。对完整的 3840×2160、4:2:0、10 位图块启用，其他尺寸或格式沿用通用档。设备建议选自动。新档输出请使用同版解码器。
 
@@ -14,6 +24,10 @@
 .\build\ipl-image.exe -i input.png -mode traditional -preset p2-mix -pix_fmt yuv420 -depth 10 -colorspace yuv -crf 36 output.ipl
 .\build\ipl-image.exe -i output.ipl restored.png
 ~~~
+
+源码命令行可用 `-mode traditional -preset p1-color` 处理大片平涂和渐变，用 `p1-pure` 处理少色线稿。两档均可跳过神经网络，适用范围见[图片使用说明](docs/image.zh.md)。
+
+另有三个 4K 档。`p2-fine` 偏向小体积，`p2-fast` 偏向吞吐，`p2-vote` 在支持的 NVIDIA 设备上用 CUDA 压缩系数符号，模块不可用时回退到 `p2-fast`。新档生成的 IPL 图片请使用同版程序解码。批处理裸帧和构建入口见[项目地图](project.md)。
 
 ## 开始使用
 

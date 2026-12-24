@@ -310,7 +310,8 @@ def decode(session, packet, output, work, workers, *, restore_detail=None):
         else:
             import uhd
             pixels = uhd.decode(residual, workers, cpu=session.requested == "cpu",
-                                devices=getattr(session, "devices", None))
+                                devices=getattr(session, "devices", None),
+                                r5_fp16=getattr(session, "r5_fp16", False))
             if restore_detail:
                 output.write_bytes(restore_detail(filtered, pixels))
                 return False
