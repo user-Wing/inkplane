@@ -1,5 +1,5 @@
 from .repack import *
-from ipl_select import select93,at93
+from ipl_select import select93,at93,warning
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import psutil
@@ -38,6 +38,19 @@ def gather():
     for (f,k),v in collect_extra().items():
         pair=bracket(v)
         if pair:g[f][k]=pair
+    # A nearer high packet can fail the real-image guard even when the interpolated pair passes.
+    for path in sorted(M.glob('upper.*/*.json')):
+        r=get(path);f=r['frame'];k=r['route'][6:]
+        v=g[f];ref=v[anchor(f,v)]
+        x,y=v[k]
+        assert r['id']==source[f]['id']and r['src']==source[f]['src']
+        if not y['v1']<r['v1']<=95 or r['file']<x['file']:continue
+        if abs(r['v1']-ref[1]['v1'])>=abs(y['v1']-ref[1]['v1']):continue
+        if warning(r,ref[1])or warning(at93((x,y)),at93(ref)):continue
+        name=k+'.matched'
+        test=dict(x,route=name),dict(r,route=name)
+        if warning(at93(test),at93(ref)):continue
+        if name not in v or v[name][1]['v1']>r['v1']:v[name]=test
     return g
 
 def anchor(f,v):

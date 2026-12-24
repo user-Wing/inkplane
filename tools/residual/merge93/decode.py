@@ -14,6 +14,9 @@ def decode(b,codec):
     if tag==3:return uhd.decode(p,4,cpu=True)
     if tag==4:return mix.restore(p)
     if tag==5:return core.decode(p)
+    if tag==6:
+        from teacher21.rd23.planes93 import run,prepare
+        return run.decode(p,lambda b:prepare.gain.netpic(codec.net,b))
     raise ValueError("Unsupported validation mode")
 
 def run():

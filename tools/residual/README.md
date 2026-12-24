@@ -9,8 +9,9 @@
 1. `inventory` 固定旧名单并校验同图 P4 与旧包，`fresh lines` 和 `full` 按顺序测试传统分支，`fresh n17` 补纯神经夹点。
 2. `texture` 在五个纹理样本上对比相位预测与小波。小波码流及依赖优先取本树 build，缺失时读相邻 InkPlane-Residual 的产物。
 3. `candidates` 可预热熵编码。默认写入 rd23/merge93/entropy，环境变量 `IPL93_SCRATCH` 可指定空缓存目录。改动熵模型后请使用新目录。
-4. `report` 逐图选择并复原入选包，`verify` 不依赖熵缓存独立计费，`decode` 复解换路和重点图，`page` 生成离线页面。产物在工作区 Lab/Reports/ipl-integration-1224。新数据在原生 V1 91–95 内插到 93，每对端点同图同配方，选择标记按每包 1 B 计。
-5. 旧 N95 像素缓存缺失时，工作区的 `read95.py` 从保留的神经码流或四版包复原，再核对原始摘要。历史复算可能需要重新生成旧候选。
+4. `report` 逐图选择并复原入选包。先取最近夹点，随后执行 `refine` 并再执行一次 `report`。首次补测把原表存入 nearest。对同分合格但高侧未过的传统、纯神经和亮色分路配方，试更接近参考分数的高侧实包。`.matched` 仍要满足两项画质检查，并且高侧实包比对照小。
+5. `verify` 不依赖熵缓存独立计费，`decode` 复解换路和重点图，`page` 生成离线页面。产物在工作区 Lab/Reports/ipl-integration-1224。新数据在原生 V1 91–95 内插到 93，每对端点同图同配方，选择标记按每包 1 B 计。
+6. 旧 N95 像素缓存缺失时，工作区的 `read95.py` 从保留的神经码流或四版包复原，再核对原始摘要。历史复算可能需要重新生成旧候选。
 
 [本机实测与失败点](../../build/residual/实测.md) · [千图结果](../../build/residual/causal1000.csv) · [严格版](../../build/residual/protected999.csv) · [五图实包](../../build/residual/route93/summary.json)。以上文件在复跑或本机归档中查看，数据和二进制不进 Git。
 

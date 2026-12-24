@@ -28,6 +28,7 @@ def process(item):
     assert all(r['id']==s['id'] and r.get('src',s['src'])==s['src'] for p in short.values() for r in p)
     opts={k:wrap(pair) for k,pair in short.items()}
     std=opts[base]
+    opts={k:p for k,p in opts.items()if not k.endswith('.matched')or p[1]['file']<std[1]['file']}
     win,real,minimum,checks=select93(std,opts.values())
     lo,hi=win;cost=price(win);ref=price(v['aom']);method=hi['route']
     prior=curve(v[base],1)['paid']

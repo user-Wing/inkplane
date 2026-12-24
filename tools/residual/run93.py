@@ -16,7 +16,7 @@ os.chdir(r8)
 os.environ.update(IPL_R8_CACHE="1", IPL93_HOME=str(root), OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
 ffmpeg = Path(os.environ.get("IPL_FFMPEG", r"C:\PortableSoft\FFmpegFreeUI ReadyToRun x64\ffmpeg.exe"))
 os.environ["PATH"] = str(ffmpeg.parent) + os.pathsep + os.environ["PATH"]
-stages = ("inventory", "fresh", "full", "texture", "candidates", "report", "verify", "page", "decode")
+stages = ("inventory", "fresh", "full", "texture", "candidates", "report", "verify", "page", "decode", "refine")
 if len(sys.argv) < 2 or sys.argv[1] not in stages:
     raise SystemExit("Expected stage " + ", ".join(stages))
 stage = sys.argv.pop(1)
