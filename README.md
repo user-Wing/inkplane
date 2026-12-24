@@ -4,7 +4,7 @@
 
 ![InkPlane 图像编码页](docs/inkplane-gui.png)
 
-想为 4K 图片多花编码时间换取更小文件，可以试用命令行 `-mode fusion -preset i1`。请使用配套解码器，详见[图片使用说明](docs/image.zh.md)和[高纹理对照工具](tools/residual/README.md)。
+想为 4K 图片多花编码时间换取更小文件，可以试用命令行 `-mode fusion -preset i1`。它会比较整帧传统编码、R5 恢复和神经底图加残差的结果。请保留同版解码器及配套文件，详见[图片使用说明](docs/image.zh.md)和[高纹理对照工具](tools/residual/README.md)。
 
 当前图片流程不迁移 EXIF、ICC 或 HDR 元数据。需要保留拍摄资料、色彩配置或恢复原文件时，请保留原图。
 

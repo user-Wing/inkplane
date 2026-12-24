@@ -8,7 +8,11 @@
 
 「传统有损」中，`preset2` 使用 Sift + R5，`preset3` 复核分块，`preset4` 使用 Fast + R5，`preset5` 与 `preset6` 分别是 S6 和 S8 渐变分流，`preset7` 为原版 S8 搜索。5 和 6 遇到动态范围大、强边缘少的画面时减少线条试算，改用渐变处理。细量化时跳过 R5。原 P2 的命令行名字仍为 `p2`。
 
-命令行试验档 `-mode fusion -preset i1` 会多次编码，比较完整 3840×2160、4:2:0、10 位图块的纯传统、纯神经和融合结果。它在相同 CRF 下检查颜色、线条和接缝等误差，无法保证指定的 VMAF。预览、边块和其他格式按 i2 处理。解码请用同版程序，并一同保留 `ipl-texture.exe`。源码版用 `python -B tools/residual/entropy_build.py hundred` 生成工具。缺少它时编码保留原始熵流，已采用重排的文件仍需该工具才能解码。
+命令行试验档 `-mode fusion -preset i1` 对完整 3840×2160、4:2:0、10 位图块比较整帧传统编码、R5 恢复、纯神经和融合结果。它以 P1 区域编码为参照，检查颜色、线条和接缝等误差，无法保证指定的 VMAF。预览、边块和其他格式按 i2 处理。
+
+建议使用 `-device auto`。指定 `d3d12-linalg` 时 P1 用普通 D3D12，指定 `vulkan` 时跳过 P1 并以预设 2 为参照。CPU 支持 P1，但多轮神经搜索很慢。全范围 YUV 裸帧需显式指定 `-colorspace yuv`。P1 的 R5 恢复使用原精度，`-r5-fp16` 不改变该路径。
+
+解码请用同版程序，保留 `ipl-texture.exe`、`ipl-hyper.dll` 和 `neural` 目录。源码版请使用装有 ONNX Runtime 的图片构建环境，运行 `python -B tools/residual/entropy_build.py hundred` 和 `tools\build_hyper.cmd` 生成配套工具。缺少重排或局部恢复工具时编码跳过相关候选，已使用这些工具的文件仍需对应工具解码。
 
 「融合」中的 `-mode fusion -preset i2` 将 N17 底图与预设 2 残差一起编码。完整的 3840×2160、4:2:0、10 位图块启用专用路径，预览和其他尺寸使用通用 P2 残差，其他采样和位深走分量编码。解码需保留便携包的 neural 和 image-runtime 目录。R5 可通过 DirectML 或 CPU 运行。
 

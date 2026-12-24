@@ -155,9 +155,15 @@ python tools/integrate.py merge --build
 
 ## 10. 当前状态
 
-图片 CLI 的 `p1-color`、`p1-pure` 从 `ipl_planes.py` 经 `uhd.PRESETS` 进入 `uhd/__init__.py`。前者经 `pipe` 单网格启用五种颜色场与恢复 3，Q≥64 兼试关闭颜色场。后者经 `ties` 区域搜索及边缘恢复。两者在完整 UHD 420p10 上走 D3D，不进入神经编码。`_pipe` 的多网格 P2 不满足 `uhd/pipe/encode.inc` 的单网格颜色场条件。核对实际源文件时按 `uhd/build.cmd` 的 `src → uhd/common → uhd/{ties,pipe}` 覆盖顺序检查。两档不改变 `i1` 默认候选。
+图片 CLI 的 `p1-color`、`p1-pure` 从 `ipl_planes.py` 经 `uhd.PRESETS` 进入 `uhd/__init__.py`。前者经 `pipe` 单网格启用五种颜色场与恢复 3，Q≥64 兼试关闭颜色场。后者经 `ties` 区域搜索及边缘恢复。两者可在完整 UHD 420p10 上走 D3D 或 CPU，单独调用时不进入神经编码。`_pipe` 的多网格 P2 不满足 `uhd/pipe/encode.inc` 的单网格颜色场条件。核对实际源文件时按 `uhd/build.cmd` 的 `src → uhd/common → uhd/{ties,pipe}` 覆盖顺序检查。
 
-`ipl_planes.py` 从 IPF1 的 `i1` 分派到 `ipl_adaptive.py`。完整 UHD 420p10 比较整包与原生 i2 的误差，其余沿用 i2。`ipl_phase.py` 处理 240 B 相位校正，`ipl_texture.py` 负责可逆熵编码。`python -B tools/residual/entropy_build.py hundred` 构建配套工具，`tools/stage_dist.py` 收入便携包，`tools/check_adaptive.py` 做无模型测试。
+`ipl_planes.py` 从 IPF1 的 `i1` 分派到 `ipl_adaptive.py`。完整 UHD 420p10 先用 P1 区域作固定误差参照，兼试颜色、线条及其 R5 恢复。显式 LinAlg 下 P1 用 D3D12，显式 Vulkan 仅以预设 2 起步。整帧和步长 150 的残差可用内部 `fine-r5`，保留复制工具和完整熵搜索。神经底图连同必要头部已超预算时跳过重建。其他格式沿用 i2。在线只比较当前图块的误差，离线同分检查见 `ipl_select.py`。
+
+`uhd/__init__.py` 的 IRP5 保存两字节 Q 和 P1 内包，先撤销内包的默认后处理，恢复色度后跑原精度 R5 和一次 finish。线条档使用了色度预测变换时，内部 `p1-direct` 另试原始色度。整帧 R5 候选的暗部或色度超限时，`uhd/bias.py` 可拟合固定位置的偏差表，IDB1 仅包一层 IRP5 或 IPR5，计入表开销再复查。
+
+`ipl_phase.py` 处理 240 B 相位校正，`ipl_texture.py` 重排残差，`ipl_hyper.py` 可将 IPJ 中的 N17R 压成 IZP1，解包还原原始长度和数据后再验 IPJ CRC。YUV 路径还会用 `ipl_local.py` 在同一底图拟合 120 B 局部恢复表，单独写入 IPJ4，不带残差。已有 IPJ1/3 继续用 468 B 表。
+
+源码构建用 `python -B tools/residual/entropy_build.py hundred` 和 `tools\build_hyper.cmd`，后者将 `hyper.cpp` 与 `local.cpp` 一起编进 `ipl-hyper.dll`。`tools/stage_dist.py` 收入便携包。用 `tools/check_adaptive.py`、`tools/check_hyper.py`、`tools/check_local.py` 验证。
 
 [残差研究地图](tools/residual/README.md) 区分 `ledger.py` 的双 95 实包与 `run93.py` 的 V1 同分曲线。`ipl_select.py` 负责跨候选画质检查。研究码流依赖本机 R8 和相应权重，发布 CLI 只读图片包。
 
