@@ -2,6 +2,7 @@
 import numpy as np
 
 import fusion
+import ipl_hyper
 import ipl_texture
 import ipl_phase
 import uhd
@@ -20,11 +21,15 @@ def rotate(data, sign):
     return data[:2*N] + uv.clip(0, 1023).astype("<i2").tobytes()
 
 
-def wrap(tag, packet):
+def wrap(tag, packet, compact=None):
     # 0 IPJ, 1 traditional, 2/3 IPJ with positive/negative chroma rotation.
     # 4 IPJ with phase-dependent correction.
     # Move the IPJ checksum in front so the final ICRJ remains self-delimiting.
     if tag != 1:
+        if compact is not None:
+            # Keep the original IPJ CRC. Restore the length and N17R bytes before checking it.
+            end = 12 + int.from_bytes(packet[8:12], "little")
+            packet = packet[:8] + len(compact).to_bytes(4, "little") + compact + packet[end:]
         packet = packet[-4:] + packet[:-4]
     data = ipl_texture.choose(packet, thorough=len(packet) > 190000)
     return bytes([tag*8 + data[0]]) + data[1:]
@@ -40,8 +45,14 @@ def unwrap(packet):
     if tag == 4:
         weights, data = data[:ipl_phase.SIZE], data[ipl_phase.SIZE:]
     data = data[4:] + data[:4]
-    if data[:4] != b"IPJ3" and (tag or data[:4] != b"IPJ1"):
+    if data[:4] != b"IPJ3" and (tag or data[:4] not in (b"IPJ1", b"IPJ4")):
         raise ValueError("Invalid I1 neural packet")
+    if data[12:16] == b"IZP1":
+        end = 12 + int.from_bytes(data[8:12], "little")
+        if end + (fusion.LOCAL_SIZE if data[:4] == b"IPJ4" else 468) + 4 > len(data):
+            raise ValueError("Truncated I1 neural packet")
+        net = ipl_hyper.restore(data[12:end])
+        data = data[:8] + len(net).to_bytes(4, "little") + net + data[end:]
     def restore_detail(path, pixels):
         base = np.fromfile(path, "<i2")
         if tag == 4:
@@ -78,6 +89,8 @@ def controls(source):
 
 
 def encode(session, raw, output, work, q, dynamic, detail, quantize=None):
+    import ipl_local
+
     src = np.fromfile(raw, "<i2")
     score = controls(src)
     # Measure coherent fields before neural analysis, including common grid pitches.
@@ -89,46 +102,100 @@ def encode(session, raw, output, work, q, dynamic, detail, quantize=None):
         raw = uhd.decode(p, cpu=session.requested == "cpu", devices=session.devices)
         return np.frombuffer(rotate(raw, sign) if sign else raw, "<i2")
 
-    def whole(name):
-        # Every whole-frame candidate sits at its own calibrated CRF point.
-        return wrap(1, detail(raw, q if quantize is None else quantize(name), name))
-
     best = reference = None
-    # The slow P1 family keeps the full traditional tool set: it is asked first and
-    # sets the quality bar; the neural chain is only the last resort.
-    for name in WHOLE:
-        traditional = whole(name)
+
+    def consider(packet):
+        nonlocal best, reference
+        traditional = wrap(1, packet)
         if reference is None:
-            best, reference = traditional, score(decode(unwrap(traditional)[1]))
-        elif len(traditional) < len(best) and not warning(score(decode(unwrap(traditional)[1])), reference):
-            best = traditional
-    traditional = whole("preset2")
-    if len(traditional) < len(best) and not warning(score(decode(unwrap(traditional)[1])), reference):
-        best = traditional
+            best, reference = traditional, score(decode(packet))
+        elif len(traditional) < len(best):
+            rec = decode(packet)
+            flags = warning(score(rec), reference)
+            if flags and packet[:4] in (b"IPR5", b"IRP5") and {"dark", "u", "v"}.intersection(flags):
+                table = uhd.bias.fit(src, rec)
+                traditional = wrap(1, b"IDB1" + len(table).to_bytes(4, "little") + table + packet)
+                if len(traditional) < len(best):
+                    flags = warning(score(uhd.bias.apply(rec, table)), reference)
+            if not flags:
+                best = traditional
+        return best is traditional
+
+    # Keep the first decoded P1 as the fixed quality reference. P1 has no Vulkan backend.
+    family = () if session.requested == "vulkan" else WHOLE
+    for name in family:
+        level = quantize(name) if quantize else q
+        packet = detail(raw, level, name)
+        if name == "p1-color":
+            (work / "short").write_bytes(packet)
+            uhd._run(work, "pipe", "color-mix", "short", "mixed")
+            packet = min(packet, (work / "mixed").read_bytes(), key=len)
+        consider(packet)
+        if level > 8:
+            # The learned filter replaces the IER1 edge pass and runs before finish-3.
+            body = packet[60:] if packet[:4] == b"IER1" else packet
+            accepted = consider(b"IRP5" + level.to_bytes(2, "little") + body)
+            if accepted and name == "p1-pure" and level < 512:
+                # Spend some of the restoration gain on rate, keeping the original guard.
+                coarser = min(512, level + level//8)
+                body = detail(raw, coarser, name)[60:]
+                consider(b"IRP5" + coarser.to_bytes(2, "little") + body)
+            if name == "p1-ties" and body[:4] in (b"ILG8", b"ILF8"):
+                # R5 can predict chroma directly. Avoid a duplicate trial when lift was skipped.
+                direct = detail(raw, level, "p1-direct")[60:]
+                consider(b"IRP5" + level.to_bytes(2, "little") + direct)
+    consider(detail(raw, q, "preset2"))
+    consider(detail(raw, q, "fine-r5"))
     anchor = best
-    for step in (fusion.I2_STEP, 95 if q < 50 else 215):
-        fusion.encode(session, raw, output, work, W, H, q, True, False, detail,
-                      dynamic=dynamic, i2=True, neural_step=step)
+    compact = None
+    local = session.convert == fusion.convert and ipl_local.available()
+
+    def admit_base(net):
+        nonlocal compact
+        packed = ipl_hyper.squeeze(net)
+        compact = None if packed is net else packed
+        # Even the smallest base carries the selector, header, filter and CRC.
+        return 1 + 16 + len(packed) + (fusion.LOCAL_SIZE if local else 468) < len(best)
+
+    for step in (fusion.I2_STEP, 95, 215):
+        if step == 215 and (q < 50 or (simple and best is anchor)):
+            break
+        if not fusion.encode(session, raw, output, work, W, H, q, True, False, detail,
+                             dynamic=dynamic, i2=True, neural_step=step, admit_base=admit_base):
+            continue
         _, _, net, side, residual = fusion.unpack(output)
         base = np.fromfile(work/"filtered.yuv", "<i2")
-        fused = wrap(0, output.read_bytes())
+        fused = wrap(0, output.read_bytes(), compact)
         if len(fused) < len(best):
             errors = score((base + decode(residual) - 512).clip(0, 1023))
             if not warning(errors, reference):
                 best = fused
         fusion.pack(output, W, H, net, side)
-        pure = wrap(0, output.read_bytes())
+        pure = wrap(0, output.read_bytes(), compact)
         if len(pure) < len(best) and not warning(score(base), reference):
             best = pure
-        if step == fusion.I2_STEP and simple and best is anchor:
-            break
+        if local and len(pure) - 468 + fusion.LOCAL_SIZE < len(best):
+            yuv = (work/"neural.yuv").read_bytes()
+            params = ipl_local.fit(src.tobytes(), yuv)
+            corrected = np.frombuffer(ipl_local.apply(yuv, params), "<i2")
+            if not warning(score(corrected), reference):
+                fusion.pack(output, W, H, net, params)
+                best = wrap(0, output.read_bytes(), compact)
         if len(pure) >= len(best):
             continue
         path = work/"diff.yuv"
+        if step == fusion.I2_STEP:
+            body = detail(path, q, "fine-r5")
+            fusion.pack(output, W, H, net, side, body, uhd_detail=True)
+            trial = wrap(0, output.read_bytes(), compact)
+            if len(trial) < len(best):
+                errors = score((base + decode(body) - 512).clip(0, 1023))
+                if not warning(errors, reference):
+                    best = trial
         if step == fusion.I2_STEP and len(residual) > max(20000, len(net)//2) and q < 512:
             body = detail(path, min(512, q + max(1, q//24)))
             fusion.pack(output, W, H, net, side, body, uhd_detail=True)
-            trial = wrap(0, output.read_bytes())
+            trial = wrap(0, output.read_bytes(), compact)
             if len(trial) + ipl_phase.SIZE < len(best):
                 pred = decode(body) - 512
                 weights = ipl_phase.train(base, pred, src)
@@ -144,7 +211,7 @@ def encode(session, raw, output, work, q, dynamic, detail, quantize=None):
         path.write_bytes(rotate(path.read_bytes(), sign))
         body = detail(path)
         fusion.pack(output, W, H, net, side, body, uhd_detail=True)
-        joint = wrap(2 if sign > 0 else 3, output.read_bytes())
+        joint = wrap(2 if sign > 0 else 3, output.read_bytes(), compact)
         if len(joint) < len(best):
             pred = decode(body, -sign)
             if not warning(score((base + pred - 512).clip(0, 1023)), reference):

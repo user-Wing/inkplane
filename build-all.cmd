@@ -15,6 +15,7 @@ call tools\build_plane.cmd || exit /b 1
 if defined VULKAN_SDK python tools\build_vulkan.py || exit /b 1
 if defined JXL_DIR call build.cmd /mini || exit /b 1
 python tools\build_neural.py || exit /b 1
+call tools\build_hyper.cmd || exit /b 1
 python tools\check_devices.py || exit /b 1
 python tools\check_progressive.py || exit /b 1
 python inkplane.py enc --help >nul || exit /b 1

@@ -18,7 +18,8 @@ FFMPEG = "ffmpeg"
 PROFILES = (b"N17L", b"N17B", b"N17F")
 GRAY_PROFILES = (b"N17D", b"N17G")
 COLOR_PROFILES = (b"N17R", b"N17C")
-MAGICS = (*PROFILES, b"IPJ1", b"IPJ2", b"IPJ3", b"IPN1")
+MAGICS = (*PROFILES, b"IPJ1", b"IPJ2", b"IPJ3", b"IPJ4", b"IPN1")
+LOCAL_SIZE = 120
 W, H = 3840, 2160
 I2_STEP = 150
 TRADITIONAL_RESIDUALS = (b"ICR1", b"ICR3", b"ICR4", b"ICR5", b"ICR8", b"ICR9")
@@ -202,6 +203,8 @@ def blend(a, b, dst, w, h, add):
 def pack(dst, w, h, base, side=b"", residual=b"", *, uhd_detail=False):
     body = struct.pack("<HHI", w, h, len(base)) + base + side + residual
     tag = b"IPJ3" if uhd_detail else b"IPJ2" if residual else b"IPJ1" if side else b"IPN1"
+    if len(side) == LOCAL_SIZE and not residual:
+        tag = b"IPJ4"
     dst.write_bytes(tag + body + struct.pack("<I", zlib.crc32(body)))
 
 
@@ -211,12 +214,14 @@ def unpack(packet):
     buf = packet.read_bytes()
     if buf[:4] in PROFILES:
         return W, H, buf, b"", b""
-    if len(buf) < 16 or buf[:4] not in (b"IPJ1", b"IPJ2", b"IPJ3", b"IPN1"):
+    if len(buf) < 16 or buf[:4] not in MAGICS:
         raise ValueError("Invalid neural envelope")
     w, h, n = struct.unpack_from("<HHI", buf, 4)
-    end = 12 + n + (0 if buf[:4] == b"IPN1" else 468)
+    local = buf[:4] == b"IPJ4"
+    end = 12 + n + (LOCAL_SIZE if local else 0 if buf[:4] == b"IPN1" else 468)
     residual = buf[end:-4]
     if not (1 <= w <= W and 1 <= h <= H and 428 <= n <= 128 << 20 and buf[12:16] in (*PROFILES, *COLOR_PROFILES)
+            and (not local or (w, h) == (W, H))
             and len(buf) >= end + 4 and bool(residual) == (buf[:4] in (b"IPJ2", b"IPJ3"))
             and (buf[:4] != b"IPJ2" or residual[:4] in TRADITIONAL_RESIDUALS)
             and (buf[:4] != b"IPJ3" or ((w, h) == (W, H) and residual[:4] in
@@ -239,7 +244,7 @@ def reconstruct(session, base, work, w, h):
 
 
 def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, *, dynamic=False, i2=False,
-           neural_step=None):
+           neural_step=None, admit_base=None):
     ref = source
     if not rgb:
         source = work / "source.rgb16"
@@ -252,6 +257,8 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, 
         if not joint:
             pack(output, w, h, data)
             return
+        if admit_base and not admit_base(data):
+            return False
         rec = work / "reconstructed.rgb16"
         rec.write_bytes(session.tensor("decode", w, h, data, 3)[:6*w*h])
     else:
@@ -261,6 +268,10 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, 
         else:
             raster(source, packed, w, h, True)
         base = work / "base.n17"
+        # File workers refuse to overwrite a previous trial in the same tile directory.
+        if neural_step is not None:
+            base.unlink(missing_ok=True)
+            (work / "full.rgb16").unlink(missing_ok=True)
         session.run("encode" if step == 100 else f"encode:{step}", packed, base)
         if not joint:
             if (w, h) == (W, H):
@@ -269,6 +280,8 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, 
                 pack(output, w, h, base.read_bytes())
             return
         data = base.read_bytes()
+        if admit_base and not admit_base(data):
+            return False
         rec = reconstruct(session, base, work, w, h)
     if rgb:
         ref = work / "source.yuv"
@@ -283,6 +296,7 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, 
         blend(ref, filtered, diff, w, h, False)
         residual = encode_residual(diff)
     pack(output, w, h, data, side.read_bytes(), residual, uhd_detail=i2 and (w, h) == (W, H))
+    return True
 
 
 def decode(session, packet, output, work, workers, *, restore_detail=None):
@@ -299,6 +313,10 @@ def decode(session, packet, output, work, workers, *, restore_detail=None):
         return True
     yuv, params = work / "neural.yuv", work / "joint.bin"
     session.convert(rec, yuv, w, h)
+    if len(side) == LOCAL_SIZE:
+        import ipl_local
+        output.write_bytes(ipl_local.apply(yuv.read_bytes(), side))
+        return False
     params.write_bytes(side)
     filtered = work / "filtered.yuv" if residual else output
     subprocess.run([BUILD / "ink-d3d.exe", "apply-joint", str(w), str(h), yuv, params, filtered], check=True)
