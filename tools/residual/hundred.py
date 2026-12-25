@@ -176,4 +176,4 @@ def audit():
 
 
 if __name__=='__main__':
-    audit()
+    raise SystemExit("1080p VMAF and its cached scores are disabled. Use native vmaf_v1.0.16_1d5h_2160.")

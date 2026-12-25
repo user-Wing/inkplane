@@ -537,7 +537,7 @@ struct StepState {
 #include "avm_qm.inc"
 
 static bool validQmProfile(int profile, int d, int flags, int oldQm, int tools) {
-  return (profile >= 1 && profile <= 4 && (d == 8 || d == 10) || profile == 5 && d == 10) &&
+  return (profile >= 1 && profile <= 4 && (d == 8 || d == 10) || profile == 5 && d == 10 || profile == 6 && d == 10) &&
          flags == 31493 && oldQm == 2 && tools == 111;
 }
 
@@ -712,6 +712,7 @@ struct Pic {
     // 255 = "no decoded mode yet"; the causal neighbour predictor treats it as
     // unavailable.  Sized for the padded plane so mapIdx never runs off the end.
     modeMap.assign(size_t(H / 4 + 1) * (W / 4 + 1), 0xFF);
+    if (qmProfile == 6) eefMode.assign(modeMap.size(), 0xFF);
     if ((railTools & T_RAIL_MODEL) || (lumaExperiment && (experiment & X_MRL_MODEL))) railModeMap.resize(modeMap.size(), 0);
     if (railTools & T_STEP_MODEL) stepModeMap.resize(modeMap.size());
   }
@@ -775,8 +776,64 @@ struct Pic {
     // for 45 deg.  idx is the reference-edge index this sample projects onto.
     int idx = main + rnd(I(cross) * DIRNUM[di], DIRDEN[di]);
     idx = clampi(idx, -1, n - 1);
+    if (qmProfile == 6) return eefDirSample(x, y, n, DIRREF[di] == 0, EEF_ANGLE[di], idx + 1);
     if (DIRREF[di] == 0) return idx < 0 ? anchor(x - 1, y - 1) : anchor(x + idx, y - 1);
     return idx < 0 ? anchor(x - 1, y - 1) : anchor(x - 1, y + idx);
+  }
+  // SVT-AV2/AV2 intra edge filter (recon_intra.c:1185-1277): the above / left
+  // reference lines of a directional block are low-pass filtered before
+  // prediction.  Only qmProfile 6 enables it, and only for luma (the profile is
+  // only selected for the Y Pic).  Angles are the six AV2 base directions in
+  // DIRNUM order (D45, D67, D113, D135, D157, D203).
+  static constexpr int EEF_ANGLE[N_DIR] = {45, 67, 113, 135, 157, 203};
+  static int eefStrength(int blkWh, int d, int type) {
+    int s = 0;
+    if (!type) {
+      if (blkWh <= 8) { if (d >= 56) s = 1; }
+      else if (blkWh <= 12) { if (d >= 40) s = 1; }
+      else if (blkWh <= 16) { if (d >= 40) s = 1; }
+      else if (blkWh <= 24) { if (d >= 8) s = 1; if (d >= 16) s = 2; if (d >= 32) s = 3; }
+      else if (blkWh <= 32) { if (d >= 1) s = 1; if (d >= 4) s = 2; if (d >= 32) s = 3; }
+      else { if (d >= 1) s = 3; }
+    } else {
+      if (blkWh <= 8) { if (d >= 40) s = 1; if (d >= 64) s = 2; }
+      else if (blkWh <= 16) { if (d >= 20) s = 1; if (d >= 48) s = 2; }
+      else if (blkWh <= 24) { if (d >= 4) s = 3; }
+      else { if (d >= 1) s = 3; }
+    }
+    return s;
+  }
+  // 1 when the above or left neighbour leaf used SMOOTH / SMOOTH_V / SMOOTH_H.
+  int eefFiltType(int x, int y) const {
+    if (eefMode.empty()) return 0;
+    auto smooth = [](int m) { return m == M_SMOOTH || m == M_SMOOTH_V || m == M_SMOOTH_H; };
+    int a = 0xFF, b = 0xFF;
+    if (y >= 4) a = eefMode[mapIdx(W, x, y - 4)];
+    if (x >= 4) b = eefMode[mapIdx(W, x - 4, y)];
+    return smooth(a) || smooth(b);
+  }
+  // k = 0 is the shared corner, k = 1..n are the edge samples.  The corner is
+  // changed only by the AV2 corner filter (angles strictly inside (90,180) and
+  // w+h >= 24); the 5-tap edge kernel leaves position 0 untouched.
+  int eefDirSample(int x, int y, int n, bool fromAbove, int angle, int k) const {
+    const int d = abs(fromAbove ? angle - 90 : angle - 180);
+    const int strength = eefStrength(n + n, d, eefFiltType(x, y));
+    const bool cornerFilt = angle > 90 && angle < 180 && 2 * n >= 24;
+    const int corner = cornerFilt
+        ? (5 * ref(x - 1, y) + 6 * ref(x - 1, y - 1) + 5 * ref(x, y - 1) + 8) >> 4
+        : ref(x - 1, y - 1);
+    if (k <= 0) return corner;
+    const auto raw = [&](int t) {
+      if (t <= 0) return corner;
+      if (t > n) t = n;
+      return fromAbove ? ref(x + t - 1, y - 1) : ref(x - 1, y + t - 1);
+    };
+    if (!strength) return raw(k);
+    int s;  // AV2 kernels: 1 {0,4,8,4,0}, 2 {0,5,6,5,0}, 3 {2,4,4,4,2}
+    if (strength == 1) s = 4 * raw(k - 1) + 8 * raw(k) + 4 * raw(k + 1);
+    else if (strength == 2) s = 5 * raw(k - 1) + 6 * raw(k) + 5 * raw(k + 1);
+    else s = 2 * raw(k - 2) + 4 * raw(k - 1) + 4 * raw(k) + 4 * raw(k + 1) + 2 * raw(k + 2);
+    return (s + 8) >> 4;
   }  bool sideOf(int g, int i, int j, int n) const {
     if (g & 1) i = n - 1 - i;
     int boundary = ((g >> 1) & 1) ? n / 2 : i;
@@ -1029,7 +1086,9 @@ struct Pic {
       {0,1360,2704,3344}, {1392,16,1424,2832}, {2768,1552,80,1680}, {3472,3088,2192,336}
     };
     const int plane = (qmProfile - 1) & 1;
-    const uint8_t* weight = (qmProfile == 5 ? ngQm3 : (qmProfile <= 2 ? ngQm4 : ngQm8)[plane]) + offsets[sizeCls(bw)][sizeCls(bh)];
+    // Profile 6 = profile 5 quantisation plus AV2 intra edge filtering.
+    const uint8_t* weight = (qmProfile == 5 || qmProfile == 6 ? ngQm3 : (qmProfile <= 2 ? ngQm4 : ngQm8)[plane]) +
+                            offsets[sizeCls(bw)][sizeCls(bh)];
     // InkPlane's q remains in residual-sample units. No AV2 qindex, scale,
     // quantizer, coefficient syntax or mask. The same Q5 weights are used by
     // scalar forward rounding, real RDO coefficient trials, and dequantization.
@@ -1848,7 +1907,10 @@ struct Pic {
   // Only modes whose prediction depends solely on causal reconstructed neighbours
   // are eligible to be inherited (all of V/H/SMOOTH*/PAETH/directional/DC do, so
   // the whole set qualifies).  DC itself is cheap already, so we exclude it.
-  vector<uint8_t> modeMap, lfEdges;
+  // Committed 4x4 leaf modes for the AV2 EEF neighbour smoothness test, and the
+  // committed prediction mode map.  For profile 6 the mode map keeps the old
+  // (implicit-mode) placeholder so no other syntax or derivation changes.
+  vector<uint8_t> modeMap, lfEdges, eefMode;
   static inline int mapIdx(int W, int x, int y) { return (y / 4) * (W / 4 + 1) + x / 4; }
   int nbrMode(int x, int y) const {
     int a = -1, b = -1;
@@ -2012,6 +2074,7 @@ struct Pic {
       for (int i = 0; i < bw; i += 4) {
         const int idx = mapIdx(W, x + i, y + j);
         modeMap[idx] = k;
+        if (!eefMode.empty()) eefMode[idx] = uint8_t(mode);
         if (!lfEdges.empty()) lfEdges[idx]=uint8_t((lfEdges[idx]&12) | (i==0) | ((j==0)<<1));
         if (!railModeMap.empty()) railModeMap[idx] = railWord;
         if (!stepModeMap.empty()) stepModeMap[idx] = step ? *step : StepState{};
@@ -2133,6 +2196,55 @@ struct Pic {
     return result;
   }
 
+  // AV2 EEF over the rail predictor's reference edges (the immediate above / left
+  // line and their committed extension).  railSlopes are cotangents in Q3:
+  // |slope| = 8*tan(angle from the edge normal), so 3/6/10/16 give 21/37/51/63
+  // degrees, which is the degree delta the AV2 strength table expects.
+  static int eefRailDeg(int slope) {
+    switch (abs(slope)) {
+      case 0: return 0;
+      case 3: return 21;
+      case 6: return 37;
+      case 10: return 51;
+      case 16: return 63;
+      default: return 45;
+    }
+  }
+  static void eefRailCopy(const int* src, int end, int strength, int corner, int* dst) {
+    dst[0] = corner;
+    const auto at = [&](int t) {
+      if (t <= 0) return corner;
+      if (t > end) t = end;
+      return src[t];
+    };
+    if (!strength) {
+      for (int i = 1; i <= end; ++i) dst[i] = src[i];
+      return;
+    }
+    for (int i = 1; i <= end; ++i) {
+      int s;
+      if (strength == 1) s = 4 * at(i - 1) + 8 * at(i) + 4 * at(i + 1);
+      else if (strength == 2) s = 5 * at(i - 1) + 6 * at(i) + 5 * at(i + 1);
+      else s = 2 * at(i - 2) + 4 * at(i - 1) + 4 * at(i) + 4 * at(i + 1) + 2 * at(i + 2);
+      dst[i] = (s + 8) >> 4;
+    }
+  }
+  // Mirror of railPredict() (src/rail.inc) reading the EEF-filtered copies.
+  void railPredictEef(const RailEdges& e, int bw, int bh, int axis, int slope, int* pr, const int* edgeA,
+                      const int* edgeB) const {
+    const int len = axis ? bh : bw, other = axis ? bw : bh;
+    const bool cross = (railTools & T_CROSS) && slope > 0;
+    for (int j = 0; j < bh; ++j)
+      for (int i = 0; i < bw; ++i) {
+        const int u = axis ? j : i, v = axis ? i : j;
+        const int z = 8 * u - slope * (v + 1);
+        const int* edge = axis ? edgeB : edgeA;
+        const int* opp  = axis ? edgeA : edgeB;
+        if (cross && z < -8) pr[j * bw + i] = railInterp(opp, other, 8 * v - rnd(64 * (u + 1), slope));
+        else pr[j * bw + i] = railInterp(edge, slope < 0 ? e.end[axis] : len, z);
+      }
+  }
+
   void railLeaf(int x, int y, int bw, int bh, int dc, int fallback) {
     const RailEdges e = railEdges(x, y, bw, bh);
     if (!e.mask) {
@@ -2171,7 +2283,18 @@ struct Pic {
       railCounts[slot + 2] += shear;
       ++railAxes[axis];
       int pr[32 * 32], map[32 * 32];
-      railPredict(e, bw, bh, axis, slope, pr);
+      if (qmProfile == 6) {
+        int fa[100], fb[100];
+        const int type = eefFiltType(x, y);
+        const int strength = eefStrength(bw + bh, eefRailDeg(slope), type);
+        const bool both = (railTools & T_CROSS) && slope > 0 && bw + bh >= 24 && e.end[0] && e.end[1];
+        const int corner = both ? (5 * e.p[1][1] + 6 * e.p[0][0] + 5 * e.p[0][1] + 8) >> 4 : e.p[0][0];
+        eefRailCopy(e.p[0], e.end[0], strength, corner, fa);
+        eefRailCopy(e.p[1], e.end[1], strength, corner, fb);
+        railPredictEef(e, bw, bh, axis, slope, pr, fa, fb);
+      } else {
+        railPredict(e, bw, bh, axis, slope, pr);
+      }
       if (shear) railMap(bw, bh, axis, slope, map);
       NtFamilyScope ntMode(io.ntTrace, shear ? ntShear : ntRail);
       type = bw == bh ? codeTx(bw, nbrCtx(x, y), type) : 0;
@@ -2498,7 +2621,7 @@ struct Pic {
     Pic* p;
     AC::Checkpoint state;
     vector<int> rect;
-    vector<uint8_t> nzr, modes, railModes, lf;
+    vector<uint8_t> nzr, modes, railModes, lf, eefModes;
     vector<StepState> stepModes;
     array<int, 16> hits;
     array<int, 6> rectSplits;
@@ -2533,6 +2656,8 @@ struct Pic {
       if (p->txDiag) txCounts = p->txCounts;
       if (tree) {
         modes.resize(cells * rows);
+        if (!p->eefMode.empty()) eefModes.resize(cells * rows);
+        else eefModes.clear();
         if (!p->railModeMap.empty()) railModes.resize(cells * rows);
         else railModes.clear();
         if (!p->stepModeMap.empty()) stepModes.resize(cells * rows);
@@ -2552,12 +2677,14 @@ struct Pic {
         modes.clear();
         railModes.clear();
         stepModes.clear();
+        eefModes.clear();
       }
       for (int j = 0; j < rows; ++j) {
         const int idx = mapIdx(p->W, x, y + 4 * j);
         std::copy_n(&p->nz[idx], cells, &nzr[j * cells]);
         if (!lf.empty()) std::copy_n(&p->lfEdges[idx],cells,&lf[j*cells]);
         if (tree) std::copy_n(&p->modeMap[idx], cells, &modes[j * cells]);
+        if (!eefModes.empty()) std::copy_n(&p->eefMode[idx], cells, &eefModes[j * cells]);
         if (!railModes.empty()) std::copy_n(&p->railModeMap[idx], cells, &railModes[j * cells]);
         if (!stepModes.empty()) std::copy_n(&p->stepModeMap[idx], cells, &stepModes[j * cells]);
       }
@@ -2572,6 +2699,7 @@ struct Pic {
         std::copy_n(&nzr[j * cells], cells, &p->nz[idx]);
         if (!lf.empty()) std::copy_n(&lf[j*cells],cells,&p->lfEdges[idx]);
         if (!modes.empty()) std::copy_n(&modes[j * cells], cells, &p->modeMap[idx]);
+        if (!eefModes.empty()) std::copy_n(&eefModes[j * cells], cells, &p->eefMode[idx]);
         if (!railModes.empty()) std::copy_n(&railModes[j * cells], cells, &p->railModeMap[idx]);
         if (!stepModes.empty()) std::copy_n(&stepModes[j * cells], cells, &p->stepModeMap[idx]);
       }
@@ -3175,17 +3303,19 @@ static uint32_t taggedCrc(const V& b) {
 static Header readHeader(const V& b) {
   ck(b.size() >= HDR_V1 && !memcmp(b.data(), MAGIC, 4));
   int version = b[4];
-  ck((version >= 1 && version <= 3) || version == 5 || version == 15);
+  ck((version >= 1 && version <= 3) || version == 5 || version == 15 || version == 16);
   size_t size = version == 1 ? HDR_V1 : version == 2 ? HDR_V2 : version == 3 ? HDR_V3 : HDR_V5;
   uint32_t plen = getLE(b, 15, 4);
   ck(b.size() >= size && plen >= 4 && b.size() - size == plen);
   ck((version == 1 ? crc32(b, size) : taggedCrc(b)) == getLE(b, CRC_OFFSET, 4));
   Header h{version, b[5], int(getLE(b, 6, 2)), b[8], int(getLE(b, 9, 2)),
-           int(getLE(b, 11, 2)), int(getLE(b, 13, 2)), version >= 3 ? b[27] : 0, version == 5 || version == 15 ? b[28] : 0, size, {}, false};
+           int(getLE(b, 11, 2)), int(getLE(b, 13, 2)), version >= 3 ? b[27] : 0,
+           version == 5 || version == 15 || version == 16 ? b[28] : 0, size, {}, false};
   ck(validFlags(h.f) && (version < 3 || validRail(h.f, h.tools)));
-  if (version == 5 || version == 15) {
-    ck(validQmProfile(h.qmProfile,h.d,h.f,h.qm,h.tools) && (h.qmProfile == 5) == (version == 15));
-    if (version == 15) ck(getLE(b,23,4) == 0);
+  if (version == 5 || version == 15 || version == 16) {
+    ck(validQmProfile(h.qmProfile,h.d,h.f,h.qm,h.tools) && (h.qmProfile == 5) == (version == 15) &&
+       (h.qmProfile == 6) == (version == 16));
+    if (version == 15 || version == 16) ck(getLE(b,23,4) == 0);
   }
   if (version > 1) {
     h.tagged = version == 2 || getLE(b, 23, 4) != 0;
@@ -3201,9 +3331,9 @@ static V wrap(const Pic& p, const ChromaTag* tag, int flags, const V& payload, i
   ck(payload.size() <= UINT32_MAX);
   if (tools < 0) tools = p.railTools;
   ck(!p.qmProfile || validQmProfile(p.qmProfile, p.d, flags, p.qm, tools));
-  const int version = p.qmProfile == 5 ? 15 : p.qmProfile ? 5 : tools ? 3 : tag ? 2 : 1;
+  const int version = p.qmProfile == 5 ? 15 : p.qmProfile == 6 ? 16 : p.qmProfile ? 5 : tools ? 3 : tag ? 2 : 1;
   V o(MAGIC, MAGIC + 4);
-  o.reserve((version == 5 || version == 15 ? HDR_V5 : version == 3 ? HDR_V3 : version == 2 ? HDR_V2 : HDR_V1) + payload.size());
+  o.reserve((version == 5 || version == 15 || version == 16 ? HDR_V5 : version == 3 ? HDR_V3 : version == 2 ? HDR_V2 : HDR_V1) + payload.size());
   o.push_back(uint8_t(version));
   o.push_back(uint8_t(p.d));
   putLE(o, uint32_t(flags), 2);
@@ -3219,7 +3349,7 @@ static V wrap(const Pic& p, const ChromaTag* tag, int flags, const V& payload, i
     } else putLE(o, 0, 4);
   }
   if (version >= 3) o.push_back(uint8_t(tools));
-  if (version == 5 || version == 15) o.push_back(uint8_t(p.qmProfile));
+  if (version == 5 || version == 15 || version == 16) o.push_back(uint8_t(p.qmProfile));
   o.insert(o.end(), payload.begin(), payload.end());
   if (version != 1) {
     uint32_t crc = taggedCrc(o);
@@ -3349,7 +3479,7 @@ int main(int ac, char** av) {
              << ",\"depth\":" << h.d << ",\"flags\":" << h.f << ",\"qm\":" << h.qm
              << ",\"q\":" << h.q;
         if (h.version >= 3) cout << ",\"tools\":" << h.tools;
-        if (h.version == 5) cout << ",\"qm_profile\":" << h.qmProfile;
+        if (h.version == 5 || h.version == 15 || h.version == 16) cout << ",\"qm_profile\":" << h.qmProfile;
         if (h.tagged) {
           cout << ",\"matrix\":\"" << h.tag.modelName() << "\",\"component\":\"" << h.tag.componentName()
                << "\",\"primaries\":\"" << (h.tag.matrix == 14 ? "bt2020" : "bt709")

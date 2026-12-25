@@ -2863,7 +2863,7 @@ struct Pic {
 #ifdef IPL_INHERIT
         clearRanks();
 #endif
-        if (blockTools || groups.is_open()) chooseBlock(x,y,defaultLambda,fixedBonus);
+        if (blockTools || groups.is_open()) chooseBlock(x,y,regional ? rdLambdaQ8 : defaultLambda,fixedBonus);
         if (io.ntTrace) io.ntTrace->block={};
         if (rateMode && macroEnabled(x,y)) {
           rateBlock(x,y,baseQ,defaultLambda,deltaQ);

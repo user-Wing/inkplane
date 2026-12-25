@@ -7,6 +7,14 @@ import struct
 from fusion import BUILD
 
 HEADER = 428
+SHORT = 76
+
+
+def short_header(net):
+    """Keep the payload digest and commit to all the native header fields together."""
+    if len(net) < HEADER or net[:4] != b"N17R":
+        return net
+    return b"N17S" + net[4:44] + sha256(net[:HEADER]).digest() + net[HEADER:]
 
 
 @lru_cache(maxsize=1)
@@ -24,16 +32,17 @@ def _transcode(data, capacity, unpack):
 
 
 def squeeze(net: bytes) -> bytes:
-    if net[:4] != b"N17R" or len(net) < HEADER:
+    header = SHORT if net[:4] == b"N17S" else HEADER
+    if net[:4] not in (b"N17R", b"N17S") or len(net) < header:
         return net
     flags, y = struct.unpack_from("<II", net, 4)
     z = flags & 0x3fffff
-    if z <= 48 or len(net) != HEADER + z + y:
+    if z <= 48 or len(net) != header + z + y:
         return net
     try:
-        body = _transcode(net[HEADER:HEADER+z], z-9, False)
+        body = _transcode(net[header:header+z], z-9, False)
         if body:
-            wire = b"IZP1" + struct.pack("<I", len(body)) + net[:HEADER] + body + net[HEADER+z:]
+            wire = b"IZP1" + struct.pack("<I", len(body)) + net[:header] + body + net[header+z:]
             if restore(wire) == net:
                 return wire
     except (OSError, ValueError):
@@ -44,14 +53,15 @@ def squeeze(net: bytes) -> bytes:
 def restore(net: bytes) -> bytes:
     if net[:4] != b"IZP1":
         return net
-    if len(net) < 8 + HEADER or net[8:12] != b"N17R":
+    header = SHORT if net[8:12] == b"N17S" else HEADER
+    if len(net) < 8 + header or net[8:12] not in (b"N17R", b"N17S"):
         raise ValueError("Invalid IZP1 header")
     n, _, flags, y = struct.unpack_from("<IIII", net, 4)
     z, step = flags & 0x3fffff, flags >> 22
     if not (40 <= n < z-8 and y >= 8 and (n | z | y) % 4 == 0
-            and (step == 0 or 25 <= step <= 800) and len(net) == 8 + HEADER + n + y):
+            and (step == 0 or 25 <= step <= 800) and len(net) == 8 + header + n + y):
         raise ValueError("Invalid IZP1 dimensions")
-    start = 8 + HEADER
+    start = 8 + header
     try:
         decoded = _transcode(net[start:start+n], z, True)
     except OSError as exc:

@@ -75,6 +75,8 @@ def pair(frame):
 
 
 def score(frame, pic):
+    if len(pic) != 3840*2160*3 or Path(PLAN[frame]['path']).stat().st_size != len(pic):
+        raise ValueError("Expected one native 3840x2160 yuv420p10le frame per input")
     raw = ('-hwaccel none -threads 1 -f rawvideo -pixel_format yuv420p10le -video_size 3840x2160 '
            '-color_range pc -colorspace bt709 -color_primaries bt709 -color_trc iec61966-2-1 '
            '-chroma_sample_location center -i').split()
@@ -88,6 +90,8 @@ def score(frame, pic):
         obj = json.loads((Path(t) / 'v.json').read_bytes())
     assert obj['version'] == '3.2.0' and len(obj['frames']) == 1
     m = obj['frames'][0]['metrics']
+    if not any('nvd_1.5_rdh_2160' in k for k in m) or 'cambi_cmxv_17_vlt_0.06' not in m:
+        raise ValueError("Expected native VMAF V1 2160p metrics")
     return dict(v1=m['vmaf'], cambi=m['cambi_cmxv_17_vlt_0.06'])
 
 

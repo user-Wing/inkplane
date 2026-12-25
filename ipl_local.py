@@ -1,12 +1,52 @@
 """Per-frame correction for a full UHD 10-bit 4:2:0 neural base."""
 import ctypes as ct
 from functools import lru_cache
+import zlib
 
 import numpy as np
 
 from fusion import BUILD, H, LOCAL_SIZE as SIZE, W
 
 FRAME = W * H * 3
+GRIDS = (64, 32, 16)
+
+
+def fit_grid(src, rec, step):
+    # Repeat the last row to complete the bottom cells.
+    error = (src[:W*H] - rec[:W*H]).reshape(H, W)
+    padded = np.pad(error, ((0, -H % step), (0, 0)), mode="edge")
+    means = padded.reshape(-1, step, W//step, step).mean((1, 3))
+    return bytes([step]) + zlib.compress(means.round().clip(-48, 48).astype("i1").tobytes(), 9)
+
+
+def apply_grid(raw, grid):
+    if not grid or grid[0] not in GRIDS or len(raw) != FRAME:
+        raise ValueError("Invalid luma grid")
+    step = grid[0]
+    width = W//step
+    size = ((H+step-1)//step)*width
+    stream = zlib.decompressobj()
+    try:
+        table = stream.decompress(grid[1:], size+1)
+    except zlib.error as exc:
+        raise ValueError("Corrupt luma grid") from exc
+    if len(table) != size or not stream.eof or stream.unused_data:
+        raise ValueError("Invalid luma grid length")
+    cells = np.frombuffer(table, "i1").reshape(-1, width)
+    if cells.min() < -48 or cells.max() > 48:
+        raise ValueError("Invalid luma offset")
+
+    # Bilinear interpolation at pixel centres. Both weights are exact binary fractions.
+    def expand(x, length):
+        pos = ((np.arange(length, dtype="f") + .5)/step - .5).clip(0, len(x)-1)
+        i = pos.astype("i4")
+        return x[i] + (pos - i.astype("f"))[:, None] * (x[(i+1).clip(max=len(x)-1)] - x[i])
+
+    bias = expand(expand(cells.T.astype("f"), W).T, H)
+    out = np.frombuffer(raw, "<i2").copy()
+    y = out[:W*H].reshape(H, W)
+    y[:] = (y + np.rint(bias).astype("<i2")).clip(0, 1023)
+    return out.tobytes()
 
 
 @lru_cache(maxsize=1)

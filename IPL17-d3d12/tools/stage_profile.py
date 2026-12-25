@@ -76,33 +76,7 @@ def build(q):
 
 
 def vmaf_time(rec4k, refv, work):
-    D = ['-f', 'rawvideo', '-pixel_format', 'yuv420p10le', '-video_size', f'{VW}x{VH}',
-         '-framerate', '24', '-chroma_sample_location', 'center', '-color_range', 'tv',
-         '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709']
-    t = time.perf_counter()
-    v10 = pipe([FF, '-hide_banner', '-nostdin', '-v', 'error', '-xerror', '-y', '-filter_threads', '1',
-                '-f', 'rawvideo', '-video_size', f'{W4K}x{H4K}', '-pixel_format', 'yuv420p10le', *TAGS,
-                '-i', 'pipe:0', '-map', '0:v:0',
-                '-vf', f'scale=w={VW}:h={VH}:{VIEW},format=pix_fmts=yuv420p10le,setsar=1',
-                '-frames:v', '1', '-c:v', 'rawvideo', '-threads:v', '1', '-pix_fmt', '+yuv420p10le',
-                '-f', 'rawvideo', 'pipe:1'], rec4k)
-    t_view = time.perf_counter() - t
-    if not (work / 'model.json').exists():
-        import shutil
-        shutil.copyfile(MODEL, work / 'model.json')
-    opts = r'\\:'.join(['path=model.json', f'cambi.enc_width={W4K}', f'cambi.enc_height={H4K}',
-                        'cambi.enc_bitdepth=10'])
-    graph = (f'[0:v]setpts=PTS-STARTPTS[d];[1:v]setpts=PTS-STARTPTS[r];'
-             f'[d][r]libvmaf=model={opts}:log_fmt=json:log_path=score.json:n_threads=1')
-    t = time.perf_counter()
-    subprocess.run([str(c) for c in [FF, '-hide_banner', '-nostdin', '-v', 'error', '-xerror', '-y',
-                                     '-filter_complex_threads', '1', *D, '-i', 'pipe:0',
-                                     *D, '-i', refv, '-filter_complex', graph, '-frames:v', '1',
-                                     '-f', 'null', '-']],
-                   input=v10, capture_output=True, check=True, cwd=work)
-    t_score = time.perf_counter() - t
-    v = json.loads((work / 'score.json').read_bytes())['frames'][0]['metrics']['vmaf']
-    return v, t_view, t_score
+    raise RuntimeError("1080p VMAF and its cached scores are disabled. Use native vmaf_v1.0.16_1d5h_2160.")
 
 
 def main():
@@ -239,4 +213,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit("1080p VMAF and its cached scores are disabled. Use native vmaf_v1.0.16_1d5h_2160.")

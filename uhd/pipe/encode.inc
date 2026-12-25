@@ -266,6 +266,9 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
   ck(!profileMode || !coarseCell);
   if (coarseCell) coarseWrap=makeCoarse(src,w,h,coarseCell,planeQ(0),guideGrid);
   const bool profile = Pic::envOn("INKPLANE_PROFILE");
+  // AV2-style intra edge filter (EEF): opt-in on luma via profile 6 / header
+  // version 16.  Default off keeps every existing stream byte-identical.
+  const bool eef = Pic::envOn("INK_X_EEF");
   struct JobTime {
     double split, encode, recon, sampledFit, entropy;
     double start,rdEnd,waitAC,entropyStart,entropyEnd;
@@ -295,7 +298,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     const auto& r = job.rect;
     auto& time = times[&job-jobs.data()];
     time.start=msSince(poolStart);
-    auto state=make_shared<Pic>(r.w,r.h,10,planeQ(job.component),flags,qm,true,V{},tools,luma?5:0);
+    auto state=make_shared<Pic>(r.w,r.h,10,planeQ(job.component),flags,qm,true,V{},tools,luma ? (eef ? 6 : 5) : 0);
     Pic& p=*state;
     p.rd = p.partRd = p.pixelRdoq = p.extraRailSlope = true;
     p.trial = 3; p.rdMinLeaf = 4; p.rdLambdaQ8 = 48; p.stepMode = 2; p.residualSearch = luma;
@@ -527,7 +530,7 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
         const auto begin=FrameClock::now();
         auto acCpu=pipe2::threadMs();
         time.waitAC=msSince(readyAC);time.entropyStart=msSince(poolStart);
-        Pic scan(r.w,r.h,10,q0,flags,qm,false,std::move(base),tools,luma?5:0);
+        Pic scan(r.w,r.h,10,q0,flags,qm,false,std::move(base),tools,luma ? (eef ? 6 : 5) : 0);
         scan.committed=pixels.empty()?nullptr:pixels.data();
         scan.setExperiment(experiment);
         scan.lumaExperiment=luma && (experiment & X_NEW);
@@ -731,7 +734,9 @@ void encode(char** arg, bool finerChroma, const std::string& backend = "cpu", bo
     if (quick) {
       ck(nx==ny && nx>=2 && uvGrid>=2 && guide==1 && !last);
       const bool mixed=adaptive && count(tileMix.begin(),tileMix.end(),1);
-      stream=compactPacket(stream,true,0,nullptr,true,mixed?&tileMix:nullptr);
+      // The relative header bit (always 0 before) carries luma profile 6 / v16
+      // through the quick compact container, which strips luma tile headers.
+      stream=compactPacket(stream,true,eef?1:0,nullptr,true,mixed?&tileMix:nullptr);
       if (tileAC && !mixed) stream[3]='K';
       int finish=ending;
       if(tile.period){
