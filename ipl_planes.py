@@ -168,7 +168,12 @@ def encode_tile(session, work, planes, opts):
         preset = "i2"
 
     def encode_uhd(src, q, name):
-        packet, info = uhd.encode(src, q, name, session.requested or "auto")
+        device = session.requested or "auto"
+        if adaptive and name.startswith("p1-") and device == "d3d12-linalg":
+            device = "d3d12"
+        if adaptive and name in ("p1-color", "p1-ibc", "p1-smooth") and device == "vulkan":
+            device = "cpu"
+        packet, info = uhd.encode(src, q, name, device)
         session.devices.add(info["device"])
         if info.get("cuda"):
             session.devices.add("cuda")

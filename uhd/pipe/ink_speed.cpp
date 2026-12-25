@@ -544,7 +544,8 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
     const auto hdr=job.compactQ ? Header{3,10,flags,qm,job.rect.w,job.rect.h,job.compactQ,tools,0,0,{},false}
                                : readHeader(job.bitstream);
     const bool luma = job.component == 0;
-    ck(hdr.version == (luma ? 15 : 3) && hdr.d == 10 && hdr.f == flags && hdr.tools == tools &&
+    const int lumaVersion = hdr.qmProfile == 6 ? 16 : 15;
+    ck(hdr.version == (luma ? lumaVersion : 3) && hdr.d == 10 && hdr.f == flags && hdr.tools == tools &&
        hdr.qm == qm && hdr.w == job.rect.w && hdr.h == job.rect.h && !hdr.tagged);
     const int index=int(&job-jobs.data());
     auto* samples=direct?&output->samples[index]:nullptr;

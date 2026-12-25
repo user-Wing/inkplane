@@ -3,7 +3,7 @@
 // 12-byte outer envelope, 16-bit arithmetic header length, header, then
 // unchanged tile payloads without their four deterministic flushing bytes.
 static bool isCompactHeader(const V& data) {
-  return data.size()>=4 && (!memcmp(data.data(),"ICR5",4) || !memcmp(data.data(),"ICR8",4) || !memcmp(data.data(),"ICR9",4) || (!memcmp(data.data(),"ICR",3) && ((data[3]>='E' && data[3]<='H') || (data[3]=='T' || data[3]=='J' || data[3]=='K' || data[3]>='L' && data[3]<='R'))));
+  return data.size()>=4 && (!memcmp(data.data(),"ICR5",4) || !memcmp(data.data(),"ICR8",4) || !memcmp(data.data(),"ICR9",4) || (!memcmp(data.data(),"ICR",3) && ((data[3]>='E' && data[3]<='H') || data[3]=='T' || data[3]=='J' || data[3]=='K' || data[3]>='L' && data[3]<='R')));
 }
 
 struct HeaderCoder {
@@ -180,12 +180,16 @@ static V compactPacket(const V& src,bool enc,int relative=0,const array<V,3>* re
       ck(n<=src.size()-offset);
       if (compact) j.compactQ=qp;
       else {
-        b={'I','P','C','1',uint8_t(j.component?3:15),10};
+        // Quick containers signal a profile-6 / version-16 luma header through
+        // the `relative` header bit, which is otherwise always 0 for quick
+        // streams. Old quick packets reconstruct profile 5 / version 15.
+        const bool eefLuma = quick && h.relative;
+        b={'I','P','C','1',uint8_t(j.component?3:eefLuma?16:15),10};
         putLE(b,flags,2);putLE(b,qm,1);
         putLE(b,j.rect.w,2);putLE(b,j.rect.h,2);
         putLE(b,qp,2);putLE(b,uint32_t(n)+4,4);
         putLE(b,0,4);putLE(b,0,4);putLE(b,tools,1);
-        if (!j.component) putLE(b,5,1);
+        if (!j.component) putLE(b,uint8_t(eefLuma?6:5),1);
       }
       b.insert(b.end(),src.begin()+offset,src.begin()+offset+n);
       offset+=n;

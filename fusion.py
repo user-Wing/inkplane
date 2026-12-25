@@ -17,8 +17,11 @@ BUILD = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(_
 FFMPEG = "ffmpeg"
 PROFILES = (b"N17L", b"N17B", b"N17F")
 GRAY_PROFILES = (b"N17D", b"N17G")
-COLOR_PROFILES = (b"N17R", b"N17C")
-MAGICS = (*PROFILES, b"IPJ1", b"IPJ2", b"IPJ3", b"IPN1")
+COLOR_PROFILES = (b"N17R", b"N17C", b"N17S")
+MAGICS = (*PROFILES, b"IPJ1", b"IPJ2", b"IPJ3", b"IPJ4", b"IPJ5", b"IPN1")
+LOCAL_SIZE = 120
+# One-byte IPJ5 extension, distinct from the 16/32/64 luma grid pitches.
+FUSED = b"\x80"
 W, H = 3840, 2160
 I2_STEP = 150
 TRADITIONAL_RESIDUALS = (b"ICR1", b"ICR3", b"ICR4", b"ICR5", b"ICR8", b"ICR9")
@@ -39,6 +42,8 @@ class Session:
         self.unavailable = set()
         self.convert = convert
         self.tensor_version = 0
+        self.compact_header = False
+        self.sparse_z = False
         self.mapping = None
 
     def choices(self):
@@ -65,6 +70,8 @@ class Session:
             self.mapping.close()
             self.mapping = None
         self.tensor_version = 0
+        self.compact_header = False
+        self.sparse_z = False
         if self.process:
             try:
                 self.process.stdin.close()
@@ -92,6 +99,8 @@ class Session:
                 ready = json.loads(line) if line else {}
                 if ready.get("backend") == device:
                     self.tensor_version = ready.get("tensor_version", 0)
+                    self.compact_header = ready.get("compact_header", False)
+                    self.sparse_z = ready.get("sparse_z", False)
                     self.backend = device
                     self.profile = profile or (b"N17L" if device == "d3d12-linalg" else b"N17B")
                     return
@@ -109,8 +118,10 @@ class Session:
             profiles = COLOR_PROFILES if channels == 3 else GRAY_PROFILES
             if data[:4] not in profiles:
                 raise ValueError("Invalid dynamic N17 profile")
-            profile = b"N17L" if data[:4] == profiles[0] else b"N17B"
+            profile = b"N17L" if data[:4] in (profiles[0], b"N17S") else b"N17B"
         self.start(profile)
+        if job == "decode" and data[:4] == b"N17S" and not self.compact_header:
+            raise ValueError("N17S requires an updated LinAlg worker")
         if self.tensor_version != 1:
             raise RuntimeError("Dynamic N17 requires an updated compatible GPU worker")
         if self.mapping is None:
@@ -202,6 +213,8 @@ def blend(a, b, dst, w, h, add):
 def pack(dst, w, h, base, side=b"", residual=b"", *, uhd_detail=False):
     body = struct.pack("<HHI", w, h, len(base)) + base + side + residual
     tag = b"IPJ3" if uhd_detail else b"IPJ2" if residual else b"IPJ1" if side else b"IPN1"
+    if len(side) == LOCAL_SIZE:
+        tag = b"IPJ5" if residual else b"IPJ4"
     dst.write_bytes(tag + body + struct.pack("<I", zlib.crc32(body)))
 
 
@@ -211,13 +224,16 @@ def unpack(packet):
     buf = packet.read_bytes()
     if buf[:4] in PROFILES:
         return W, H, buf, b"", b""
-    if len(buf) < 16 or buf[:4] not in (b"IPJ1", b"IPJ2", b"IPJ3", b"IPN1"):
+    if len(buf) < 16 or buf[:4] not in MAGICS:
         raise ValueError("Invalid neural envelope")
     w, h, n = struct.unpack_from("<HHI", buf, 4)
-    end = 12 + n + (0 if buf[:4] == b"IPN1" else 468)
+    local = buf[:4] in (b"IPJ4", b"IPJ5")
+    end = 12 + n + (LOCAL_SIZE if local else 0 if buf[:4] == b"IPN1" else 468)
     residual = buf[end:-4]
-    if not (1 <= w <= W and 1 <= h <= H and 428 <= n <= 128 << 20 and buf[12:16] in (*PROFILES, *COLOR_PROFILES)
-            and len(buf) >= end + 4 and bool(residual) == (buf[:4] in (b"IPJ2", b"IPJ3"))
+    header = 76 if buf[12:16] == b"N17S" else 428
+    if not (1 <= w <= W and 1 <= h <= H and header <= n <= 128 << 20 and buf[12:16] in (*PROFILES, *COLOR_PROFILES)
+            and (not local or (w, h) == (W, H))
+            and len(buf) >= end + 4 and bool(residual) == (buf[:4] in (b"IPJ2", b"IPJ3", b"IPJ5"))
             and (buf[:4] != b"IPJ2" or residual[:4] in TRADITIONAL_RESIDUALS)
             and (buf[:4] != b"IPJ3" or ((w, h) == (W, H) and residual[:4] in
                  (b"IPR5", b"IPW2", b"IPE1", b"IPF1", b"IPP2", b"ICRJ", b"ICRK", b"ICRT")))
@@ -239,7 +255,7 @@ def reconstruct(session, base, work, w, h):
 
 
 def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, *, dynamic=False, i2=False,
-           neural_step=None):
+           neural_step=None, admit_base=None, sparse_z=False):
     ref = source
     if not rgb:
         source = work / "source.rgb16"
@@ -248,10 +264,16 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, 
     if dynamic and not session.external:
         session.start(None)
     if dynamic and session.tensor_version == 1:
-        data = session.tensor(f"encode:{step}", w, h, source.read_bytes(), 3)
+        job = "encode-sparse" if sparse_z else "encode"
+        data = session.tensor(f"{job}:{step}", w, h, source.read_bytes(), 3)
         if not joint:
             pack(output, w, h, data)
             return
+        if admit_base and session.compact_header:
+            from ipl_hyper import short_header
+            data = short_header(data)
+        if admit_base and not admit_base(data):
+            return False
         rec = work / "reconstructed.rgb16"
         rec.write_bytes(session.tensor("decode", w, h, data, 3)[:6*w*h])
     else:
@@ -261,6 +283,10 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, 
         else:
             raster(source, packed, w, h, True)
         base = work / "base.n17"
+        # File workers refuse to overwrite a previous trial in the same tile directory.
+        if neural_step is not None:
+            base.unlink(missing_ok=True)
+            (work / "full.rgb16").unlink(missing_ok=True)
         session.run("encode" if step == 100 else f"encode:{step}", packed, base)
         if not joint:
             if (w, h) == (W, H):
@@ -269,6 +295,8 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, 
                 pack(output, w, h, base.read_bytes())
             return
         data = base.read_bytes()
+        if admit_base and not admit_base(data):
+            return False
         rec = reconstruct(session, base, work, w, h)
     if rgb:
         ref = work / "source.yuv"
@@ -283,6 +311,7 @@ def encode(session, source, output, work, w, h, q, joint, rgb, encode_residual, 
         blend(ref, filtered, diff, w, h, False)
         residual = encode_residual(diff)
     pack(output, w, h, data, side.read_bytes(), residual, uhd_detail=i2 and (w, h) == (W, H))
+    return True
 
 
 def decode(session, packet, output, work, workers, *, restore_detail=None):
@@ -299,6 +328,21 @@ def decode(session, packet, output, work, workers, *, restore_detail=None):
         return True
     yuv, params = work / "neural.yuv", work / "joint.bin"
     session.convert(rec, yuv, w, h)
+    if len(side) == LOCAL_SIZE:
+        import ipl_local
+        pixels = ipl_local.apply(yuv.read_bytes(), side)
+        if residual == FUSED:
+            from uhd.r5 import restore_fused
+            pixels = restore_fused(pixels, getattr(session, "devices", None))
+            if pixels is None:
+                raise RuntimeError("IPJ5 fusion restoration requires DirectML and fused.onnx")
+        elif residual[:1] == b"\x81":
+            import ipl_contour
+            pixels = ipl_contour.apply(pixels, residual)
+        elif residual:
+            pixels = ipl_local.apply_grid(pixels, residual)
+        output.write_bytes(pixels)
+        return False
     params.write_bytes(side)
     filtered = work / "filtered.yuv" if residual else output
     subprocess.run([BUILD / "ink-d3d.exe", "apply-joint", str(w), str(h), yuv, params, filtered], check=True)

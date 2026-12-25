@@ -144,5 +144,5 @@ struct NtCoeffScope {
   ~NtCoeffScope() { if (t) t->active = nullptr; }
 };
 void static ntValidateInput(int version, int depth, int flags, int qm, int tools, bool tagged) {
-  ck((version == 3 || version == 5 || version == 15) && depth == 10 && flags == 31493 && qm == 2 && tools == 111 && !tagged);
+  ck((version == 3 || version == 5 || version == 15 || version == 16) && depth == 10 && flags == 31493 && qm == 2 && tools == 111 && !tagged);
 }

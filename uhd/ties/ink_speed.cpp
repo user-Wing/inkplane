@@ -331,7 +331,7 @@ V decodeFrame(const V& packet, int workers, InkLayout& layout, V& icc, const cha
 #elif defined(IPL_AQ_LAB)
     ck(filtered && !cfl && (coreFlags & ~(X_MACRO|X_LONG64|X_RECT_WIDE|X_STX|X_AQ))==58929);
 #else
-    ck(filtered && !cfl && (coreFlags & ~(X_MACRO|X_LONG64|X_RECT_WIDE|X_STX))==58929);
+    ck(filtered && !cfl && (coreFlags & ~(X_MACRO|X_LONG64|X_RECT_WIDE|X_STX|X_AQ))==58929);
 #endif
     post->base=coreFlags;post->mesh=lean?4:mesh;
   }

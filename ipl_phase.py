@@ -68,3 +68,35 @@ def restore(base, dec, stream):
                         acc += values.astype("i4") * (coeff if coeff < 128 else coeff-256)
             view += ((acc+128)//256).astype("<i2")
     return out.clip(0, 1023).tobytes()
+
+
+MAGIC = b"IPH1"
+_FRAME_SAMPLES = N * 3 // 2
+
+
+def wrap(packet, weights):
+    """Outer phase envelope for non-IPJ packets (e.g. compact fstrong wire)."""
+    if len(weights) != SIZE:
+        raise ValueError("Invalid correction length")
+    if packet[:4] == MAGIC:
+        raise ValueError("Already phase-wrapped")
+    return MAGIC + weights + packet
+
+
+def unwrap(packet):
+    """Return (weights, inner_packet) for IPH1, or None for legacy packets."""
+    if packet[:4] != MAGIC:
+        return None
+    if len(packet) < len(MAGIC) + SIZE:
+        raise ValueError("Truncated phase envelope")
+    return packet[len(MAGIC):len(MAGIC) + SIZE], packet[len(MAGIC) + SIZE:]
+
+
+def apply(base, weights):
+    """Apply a 240-byte phase table after reconstruction (zero residual)."""
+    if len(weights) != SIZE:
+        raise ValueError("Invalid correction length")
+    a = base if isinstance(base, np.ndarray) else np.frombuffer(base, "<i2")
+    if a.size != _FRAME_SAMPLES:
+        raise ValueError("Invalid frame length")
+    return restore(a, np.zeros_like(a), weights)

@@ -212,6 +212,9 @@ public:
         std::cout<<std::fixed<<std::setprecision(4)<<"{"
 #ifdef IPL_TENSOR
                  <<"\"tensor_version\":"<<(!fast?1:0)<<","
+#ifdef IPL_LINALG
+                 <<"\"compact_header\":true,\"sparse_z\":true,"
+#endif
 #endif
                  <<"\"backend\":\""<<backend<<"\",\"adapter\":\""<<engine.d.adapter_name
                  <<"\",\"mode\":"<<mode<<",\"device_ms\":"<<d.device<<",\"pso_ms\":"<<d.psos
@@ -219,7 +222,7 @@ public:
                  <<",\"resident_bytes\":"<<d.residentBytes<<",\"budget_bytes\":"<<d.localBudget<<"}"<<std::endl;
     }
 
-    Bytes run(bool encode,const Bytes& input,Result& stats,UINT step=100,UINT w=0,UINT h=0,UINT channels=0) {
+    Bytes run(bool encode,const Bytes& input,Result& stats,UINT step=100,UINT w=0,UINT h=0,UINT channels=0,bool sparse=false) {
 #ifdef IPL_TENSOR
         resize(w,h,channels);
 #endif
@@ -231,15 +234,23 @@ public:
         Header hdr;
         const char* profile=w?(channels==3?ColorProfile:GrayProfile):fast?"N17F":FullProfile;
         hdr.magic[3]=profile[3];
+        const bool compact=!encode && profile==ColorProfile && profile[3]=='R' &&
+                           input.size()>=4 && !std::memcmp(input.data(),"N17S",4);
+        const size_t headerBytes=compact?76:sizeof(hdr);
+        Digest fullHeader{};
         if(!encode) {
-            require(input.size()>=sizeof(hdr),"short stream");
-            std::memcpy(&hdr,input.data(),sizeof(hdr));
+            require(input.size()>=headerBytes,"short stream");
+            if(compact) {
+                std::memcpy(&hdr,input.data(),44);
+                hdr.magic[3]='R';
+                std::memcpy(fullHeader.data(),input.data()+44,32);
+            } else std::memcpy(&hdr,input.data(),sizeof(hdr));
             step=hdr.zBytes>>ZBits;
             if(!step) step=100;
             hdr.zBytes&=(1u<<ZBits)-1;
-            require(!std::memcmp(hdr.magic,profile,4) && sizeof(hdr)+size_t(hdr.zBytes)+hdr.yBytes==input.size(),
+            require(!std::memcmp(hdr.magic,profile,4) && headerBytes+size_t(hdr.zBytes)+hdr.yBytes==input.size(),
                     "expected matching native profile, not legacy IPB");
-            require(digest(input.data()+sizeof(hdr),hdr.zBytes+hdr.yBytes)==hdr.payload,"payload mismatch");
+            require(digest(input.data()+headerBytes,hdr.zBytes+hdr.yBytes)==hdr.payload,"payload mismatch");
         }
         require(step>=25 && step<=800,"expected quantization step 25 through 800");
         const float gain=100.f/step, interval=step/100.f;
@@ -268,7 +279,7 @@ public:
         std::unique_ptr<entropy::Decoder> dec;
         auto open=[&](entropy::Tables* t,UINT count,UINT offset,UINT length) {
             if(encode) enc.reset(entropy::fast_enc_open(t,count));
-            else dec.reset(entropy::fast_dec_open(t,input.data()+sizeof(hdr)+offset,length));
+            else dec.reset(entropy::fast_dec_open(t,input.data()+headerBytes+offset,length));
             require(enc || dec,"rANS open");
         };
         auto process=[&](const int* idx,int* symbols,UINT n) {
@@ -290,6 +301,18 @@ public:
             stats.cpu+=now_ms()-t;
         };
         if(encode) gpu(0,start,ops[0].in,input.data(),RGB,packet.data(),ZN*4);
+        if(sparse) {
+            require(encode && w==3840 && h==2160 && channels==3 && ZN==256*60*36,"expected UHD RGB hyperprior");
+            // Filter only isolated unit symbols. Both the Y contexts and the bitstream use this Z.
+            std::vector<int> z(packet.begin(),packet.begin()+ZN);
+            for(UINT i=0;i<ZN;++i) {
+                if(std::abs(z[i])!=1) continue;
+                UINT j=i%(60*36);
+                if((j%60 && z[i-1]) || (j%60<59 && z[i+1]) ||
+                   (j>=60 && z[i-60]) || (j<60*35 && z[i+60])) continue;
+                packet[i]=0;
+            }
+        }
         open(zt.get(),ZN,0,hdr.zBytes);
         process(zi.data(),packet.data(),ZN);
         finish(hdr.zBytes);
@@ -316,7 +339,8 @@ public:
                 continue;
             }
             auto key=digest(packet.data(),n*4);
-            if(key!=hdr.indexes[i]) throw std::runtime_error("CDF mismatch before decoding y"+std::to_string(i));
+            if(compact) hdr.indexes[i]=key;
+            else if(key!=hdr.indexes[i]) throw std::runtime_error("CDF mismatch before decoding y"+std::to_string(i));
             symbols=packet.data()+n;
             process(packet.data(),symbols,n);
         }
@@ -326,7 +350,12 @@ public:
             // Verify the CPU copy in parallel with synthesis, before publishing any pixels.
             auto hash=std::async(std::launch::async,[&]{return digest(latent.data(),YN*4);});
             gpu(synthesis,UINT(ops.size()),0,nullptr,0,output.data(),RGB);
-            require(hdr.latent==hash.get(),"latent mismatch");
+            if(compact) {
+                // Check all eleven index digests and the latent together before returning pixels.
+                hdr.latent=hash.get();
+                std::memcpy(&hdr.zBytes,input.data()+4,4);
+                require(digest(&hdr,sizeof(hdr))==fullHeader,"N17S header mismatch");
+            } else require(hdr.latent==hash.get(),"latent mismatch");
         } else {
             hdr.latent=digest(latent.data(),YN*4);
             pending.get();
@@ -370,6 +399,8 @@ int main(int argc,char** argv) try {
             double begin=now_ms();
             auto a=line.find('\t'),b=line.find('\t',a+1);
             auto job=line.substr(0,a);
+            bool sparse=job.rfind("encode-sparse:",0)==0;
+            if(sparse) job.erase(6,7);
             auto step=encodeStep(job);
             bool encode=job=="encode";
             require((encode || job=="decode") && a<b && b!=std::string::npos,"expected action TAB input TAB output");
@@ -389,11 +420,11 @@ int main(int argc,char** argv) try {
                 require(bool(view),"map shared tensor");
                 auto data=static_cast<unsigned char*>(view.get());
                 Result stats;
-                auto output=codec.run(encode,Bytes(data,data+n),stats,step,w,h,channels);
+                auto output=codec.run(encode,Bytes(data,data+n),stats,step,w,h,channels,sparse);
                 require(output.size()<=64u*1024*1024,"tensor output too large");
                 std::memcpy(data,output.data(),output.size());
                 std::cout<<"{\"file_ms\":"<<now_ms()-begin<<",\"bytes\":"<<output.size();
-                stats.print(job.c_str());
+                stats.print(sparse?"encode-sparse":job.c_str());
                 std::cout<<"}"<<std::endl;
                 continue;
             }
@@ -402,6 +433,7 @@ int main(int argc,char** argv) try {
             require(!fs::exists(dst),"output already exists");
             Result stats;
             auto input=encode?pixels(src):readFile(src);
+            require(!sparse,"sparse Z requires a dynamic tensor");
             auto output=codec.run(encode,input,stats,step);
             save(dst,output);
             std::cout<<"{\"file_ms\":"<<now_ms()-begin<<",\"bytes\":"<<(encode?output.size():input.size());

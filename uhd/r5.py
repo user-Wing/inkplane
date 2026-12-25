@@ -73,7 +73,7 @@ def _decode(workers, size, tag):
         raise
 
 
-def _gpu(infer, fp16=False):
+def _gpu(infer, fp16=False, *, fused=False):
     from importlib.util import find_spec
 
     dml = ort = model = None
@@ -86,7 +86,12 @@ def _gpu(infer, fp16=False):
             capi = Path(package.origin).parent / "capi"
             dml = ct.WinDLL(str(capi / "DirectML.dll"))
             ort = ct.WinDLL(str(capi / "onnxruntime.dll"))
-            model = _weights(fp16)
+            if fused:
+                model = Path(__file__).with_name("fused.onnx").read_bytes()
+                if sha256(model).hexdigest() != "6c7d86c54d015a141d0b8b4fb96fb010d8f7601bfff8cd7c01a2507d96bf5b66":
+                    raise ValueError("Unexpected fusion model")
+            else:
+                model = _weights(fp16)
     except OSError:
         return None
     ptr = ct.c_void_p
@@ -154,6 +159,25 @@ def restore_gpu(packet, workers, q, devices, fp16=False):
         if fp16:
             devices.add("fp16")
     return raw[:FRAME]
+
+
+def restore_fused(raw, devices=None):
+    """The fourth-generation dual predictor uses its own weights and fixed Q=128."""
+    if len(raw) != FRAME:
+        raise ValueError("Expected one UHD YUV420P10 frame")
+    with _gpu_lock:
+        if "fused" not in _sessions:
+            _sessions["fused"] = _gpu(True, fused=True)
+        gpu = _sessions["fused"]
+        if not gpu:
+            return None
+        dll, handle, _, _ = gpu
+        result = ct.create_string_buffer(FRAME)
+        if not dll.r5Run(handle, ct.c_char_p(raw), 128, result):
+            raise RuntimeError("DirectML fusion restoration failed")
+        if devices is not None:
+            devices.update(("d3d12", "directml"))
+        return result.raw
 
 
 def restore(raw, q, cpu=False, devices=None):

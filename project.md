@@ -155,11 +155,29 @@ python tools/integrate.py merge --build
 
 ## 10. 当前状态
 
-图片 CLI 的 `p1-color`、`p1-pure` 从 `ipl_planes.py` 经 `uhd.PRESETS` 进入 `uhd/__init__.py`。前者经 `pipe` 单网格启用五种颜色场与恢复 3，Q≥64 兼试关闭颜色场。后者经 `ties` 区域搜索及边缘恢复。两者在完整 UHD 420p10 上走 D3D，不进入神经编码。`_pipe` 的多网格 P2 不满足 `uhd/pipe/encode.inc` 的单网格颜色场条件。核对实际源文件时按 `uhd/build.cmd` 的 `src → uhd/common → uhd/{ties,pipe}` 覆盖顺序检查。两档不改变 `i1` 默认候选。
+图片 CLI 的 `p1-color`、`p1-pure` 从 `ipl_planes.py` 经 `uhd.PRESETS` 进入 `uhd/__init__.py`。前者经 `pipe` 单网格启用五种颜色场与恢复 3。后者经 `ties` 做区域搜索及边缘恢复，模式 5 必须同时打开 X_AQ 位，组权重乘在区域 λ 上。两者可在完整 UHD 420p10 上走 D3D 或 CPU，单独调用时不进入神经编码。核对实际源文件时按 `uhd/build.cmd` 的 `src → uhd/common → uhd/{ties,pipe}` 覆盖顺序检查。
 
-`ipl_planes.py` 从 IPF1 的 `i1` 分派到 `ipl_adaptive.py`。完整 UHD 420p10 比较整包与原生 i2 的误差，其余沿用 i2。`ipl_phase.py` 处理 240 B 相位校正，`ipl_texture.py` 负责可逆熵编码。`python -B tools/residual/entropy_build.py hundred` 构建配套工具，`tools/stage_dist.py` 收入便携包，`tools/check_adaptive.py` 做无模型测试。
+`ipl_planes.py` 从 IPF1 的 `i1` 分派到 `ipl_adaptive.py`。完整 UHD 420p10 在 R5 和 N17 前先用 P1 单网格搜索纯色、一次平面和二次曲面。跨块复制候选 `p1-ibc` 保留三组复制工具，可对同一组系数试用或关闭去色带。显式 LinAlg 下 P1 用 D3D12，显式 Vulkan 下颜色场与复制用 CPU，跳过其余 P1。整帧和步长 150 的残差可用 `fine-r5`。底图和必要头部已超预算时跳过重建。其他格式沿用 i2。
 
-[残差研究地图](tools/residual/README.md) 区分 `ledger.py` 的双 95 实包与 `run93.py` 的 V1 同分曲线。`ipl_select.py` 负责跨候选画质检查。研究码流依赖本机 R8 和相应权重，发布 CLI 只读图片包。
+`ipl_content.py` 按原图采样判断暗部、稀疏着色、纹理和失焦。`shadow_field` 在低反差暗区拟合重叠二次曲面。稀疏着色区比较 1×4、2×2、4×1 色度平均误差，强边原样送入编码器，颜色集中在边缘时加试 `p1-chroma`。失焦通过多尺度亮度、暗部占比和色度突变检查后关闭线条拟合，保留去色带及线条误差保护。跨块复制要求存在重复的高反差 8×8 亮度块。稀疏 Z 独立判断后端能力。
+
+快速补测入口用 `ipl_content.fit_fields` 先对 Y/U/V 分别筛纯色、平面和二次曲面。多网格 P2 的原生层不支持单网格色场，故 `ipl_adaptive.field_candidate` 把拟合图交给 P2 区域量化、复制或模板工具，另保留原图 P2。`ipl_select.choose_v1` 按同分 P2 与起点的较小线条误差设限，返回胜者和每条有效曲线的淘汰原因。只有具备实测夹点的评测流程才调用该选择器。
+
+内部 `fine-template` 在 P2 Fine 中恢复模板预算，`edge-template` 保留同一套工具并启用边缘失真加权。两者都可配合 R5，不改变解码格式。边缘候选更小但重建检查未通过时，若 Q 大于 9 就用更细量化复试一次，仍与原 P2 参照比较。线条掩膜按 10 位原图亮度 3×3 邻域极差大于 80 定义。
+
+离线对比用 `ipl_select.v1_rate` 给同图同配方插值。向 `select_v1` 传入同图同分的 `line_reference` 可排除线条 MAE 缺失或比参照差超过 0.5 dB 的配方。实际命令行按请求的 CRF 比较重建误差，不能用离线最小值代替命令行实测。
+
+`uhd/__init__.py` 的 IRP5 保存两字节 Q 和 P1 内包，先撤销内包的默认后处理，恢复色度后跑原精度 R5 和一次 finish。线条档使用了色度预测变换时，内部 `p1-direct` 另试原始色度。整帧 R5 候选的暗部或色度超限时，`uhd/bias.py` 可拟合固定位置的偏差表，IDB1 仅包一层 IRP5 或 IPR5，计入表开销再复查。
+
+`ipl_phase.py` 处理 240 B 相位校正，`ipl_texture.py` 重排残差，`ipl_hyper.py` 支持 N17R 和 76 B 短头 N17S 的 IZP1 重排。先还原 IPJ 再验 CRC。LinAlg 工作器协商短头与稀疏 Z 编码能力，旧 N17R 仍可读取。
+
+IPJ4 用 `ipl_local.py` 的 120 B 局部表。IPJ5 另带 64、32 或 16 像素亮度偏差网格，或扩展标记。单字节 `0x80` 调用 `uhd/r5.py` 的 DirectML 融合恢复，需要同版 `uhd/fused.onnx`。`0x81` 后跟 `ipl_contour.py` 的六组方向与色度相位系数。IPJ1/3 继续用 468 B 表。
+
+整帧 `fine-template` 在 Fine + R5 原掩码上以预算 2 恢复模板搜索，和常规预算 4 同时竞选。`ipl_adaptive.encode` 按 CRF 和解码误差选实包。离线对照另用 `ipl_select.v1_rate` 按同一源、同一配方的原生 2160p V1 91–97 分实测点，分别插值 93 和 95 分的对数字节。AOM 同法计价。普通候选交给 `select_v1` 按体积选择，同价优先线条误差小者。主动增强须单独检查画质后再入选。
+
+源码构建用 `python -B tools/residual/entropy_build.py hundred` 和 `tools\build_hyper.cmd`，后者将 `hyper.cpp` 与 `local.cpp` 一起编进 `ipl-hyper.dll`。`tools/stage_dist.py` 收入便携包。用 `tools/check_adaptive.py`、`tools/check_hyper.py`、`tools/check_local.py` 验证。
+
+[残差研究地图](tools/residual/README.md) 中的双 95 账本只供历史追溯。旧 IPL17 视口测试、冻结 1080 模型与旧分数续跑入口已停用，历史包仍能用 `finish.py extract` 复解。评分用 `tools/residual/bench.py` 的原生 V1 路径，需全范围和 ADM 1.5H/2160，禁止回退。研究码流依赖本机 R8 和相应权重，发布 CLI 只读图片包。
 
 [静态图片存储能力对照](docs/research/image-storage.zh.md) 记录方向、色彩、元数据与原件归档的现状及验收建议。
 

@@ -43,21 +43,21 @@ def inspect(path: Path) -> dict:
             tag, = read(pos, "4s")
 
         if tag in fusion.MAGICS:
-            rgb = tag not in (b"IPJ1", b"IPJ2", b"IPJ3")
+            rgb = tag not in (b"IPJ1", b"IPJ2", b"IPJ3", b"IPJ4", b"IPJ5")
             kind = "neural" if rgb else "fusion"
             bits = 16 if rgb else 10
             w, h, size = fusion.W, fusion.H, end - pos
             if tag not in fusion.PROFILES:
                 w, h, size = read(pos + 4, "HHI")
                 pos += 12
-                extra = end - pos - size - 4 - (0 if rgb else 468)
-                if w > fusion.W or h > fusion.H or (extra <= 0 if tag in (b"IPJ2", b"IPJ3") else extra != 0):
+                extra = end - pos - size - 4 - (fusion.LOCAL_SIZE if tag in (b"IPJ4", b"IPJ5") else 0 if rgb else 468)
+                if w > fusion.W or h > fusion.H or (extra <= 0 if tag in (b"IPJ2", b"IPJ3", b"IPJ5") else extra != 0):
                     raise ValueError("Invalid neural envelope")
             profile, z, y = read(pos, "4sII")
             step = z >> 22
             z &= (1 << 22) - 1
             if (profile not in (*fusion.PROFILES, *fusion.COLOR_PROFILES) or (step and not 25 <= step <= 800)
-                    or min(z, y) < 8 or 428 + z + y != size or size > 128 << 20):
+                    or min(z, y) < 8 or (76 if profile == b"N17S" else 428) + z + y != size or size > 128 << 20):
                 raise ValueError("Invalid N17 header")
         elif tag in (b"ILL1", b"ILB1", b"ILB2", b"ILM1", b"ILP1", b"ILG1", b"ILR1", b"ILJ1", b"ILJ2", b"ILS1", b"ILS2", b"ILS3"):
             kind = "lossless"
