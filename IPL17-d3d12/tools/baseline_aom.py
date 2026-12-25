@@ -88,21 +88,7 @@ def view(src, dst):
 
 
 def vmaf(d10, refv, work):
-    if not (work / 'model.json').exists():
-        shutil.copyfile(MODEL, work / 'model.json')
-    opts = r'\\:'.join(['path=model.json', f'cambi.enc_width={W}', f'cambi.enc_height={H}',
-                        'cambi.enc_bitdepth=10'])
-    graph = (f'[0:v]setpts=PTS-STARTPTS[d];[1:v]setpts=PTS-STARTPTS[r];'
-             f'[d][r]libvmaf=model={opts}:log_fmt=json:log_path=score.json:n_threads=1')
-    r = run([FF, '-hide_banner', '-nostdin', '-v', 'error', '-xerror', '-y', '-filter_complex_threads', '1',
-             *D10, '-i', d10, *D10, '-i', refv, '-filter_complex', graph, '-frames:v', '1',
-             '-f', 'null', '-'], work)
-    data = json.loads((work / 'score.json').read_bytes())
-    m = data['frames'][0]['metrics']
-    keys = [k for k in m if k.startswith('cambi_')]
-    if len(keys) != 1 or data['version'] != '3.2.0':
-        raise RuntimeError(f'unexpected VMAF features: {keys} version={data.get("version")}')
-    return float(m['vmaf']), r
+    raise RuntimeError("1080p VMAF and its cached scores are disabled. Use native vmaf_v1.0.16_1d5h_2160.")
 
 
 def encode(name, crf):
@@ -230,4 +216,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit("1080p VMAF and its cached scores are disabled. Use native vmaf_v1.0.16_1d5h_2160.")

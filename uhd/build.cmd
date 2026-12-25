@@ -45,6 +45,12 @@ if defined GLSLC (
   set "VKLIB=activity_vk.lib /DELAYLOAD:vulkan-1.dll"
 )
 if defined INK_NVCC "%INK_NVCC%" -O3 -cubin -arch=sm_89 -std=c++17 pipe.cu -o ..\ipl-pipe.cubin || exit /b 1
+if defined INK_ORT_INCLUDE (
+  for %%e in (patchY patchUV compose horizontal finish offsets pack) do (
+    fxc /nologo /O3 /Ges /T cs_5_0 /E %%e /Fh r5_%%e.h /Vn r5_%%e r5.hlsl || exit /b 1
+  )
+  cl %CLFLAGS% /I"%INK_ORT_INCLUDE%" /LD r5.cpp /Fe:..\ipl-r5.dll /link d3d12.lib || exit /b 1
+)
 cl %CLFLAGS% /arch:AVX2 /I"%ZLIB_DIR%" %LINALG% %VK% ink_speed.cpp pipe.cpp asset.cpp prior.res activity.cpp direct3d.cpp inverse_avx512.obj quant512.obj /Fe:..\ipl-pipe.exe /link %VKLIB% %LIBS% ..\..\src\inkz.lib || exit /b 1
 exit /b 0
 

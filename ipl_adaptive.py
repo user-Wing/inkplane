@@ -9,6 +9,7 @@ from ipl_select import warning
 
 W, H = fusion.W, fusion.H
 N = W*H
+WHOLE = ("p1-pure", "p1-color", "p1-ties")
 
 
 def rotate(data, sign):
@@ -76,7 +77,7 @@ def controls(source):
     return errors
 
 
-def encode(session, raw, output, work, q, dynamic, detail):
+def encode(session, raw, output, work, q, dynamic, detail, quantize=None):
     src = np.fromfile(raw, "<i2")
     score = controls(src)
     # Measure coherent fields before neural analysis, including common grid pitches.
@@ -88,31 +89,39 @@ def encode(session, raw, output, work, q, dynamic, detail):
         raw = uhd.decode(p, cpu=session.requested == "cpu", devices=session.devices)
         return np.frombuffer(rotate(raw, sign) if sign else raw, "<i2")
 
-    traditional = wrap(1, detail(raw)) if simple else None
+    def whole(name):
+        # Every whole-frame candidate sits at its own calibrated CRF point.
+        return wrap(1, detail(raw, q if quantize is None else quantize(name), name))
+
     best = reference = None
+    # The slow P1 family keeps the full traditional tool set: it is asked first and
+    # sets the quality bar; the neural chain is only the last resort.
+    for name in WHOLE:
+        traditional = whole(name)
+        if reference is None:
+            best, reference = traditional, score(decode(unwrap(traditional)[1]))
+        elif len(traditional) < len(best) and not warning(score(decode(unwrap(traditional)[1])), reference):
+            best = traditional
+    traditional = whole("preset2")
+    if len(traditional) < len(best) and not warning(score(decode(unwrap(traditional)[1])), reference):
+        best = traditional
+    anchor = best
     for step in (fusion.I2_STEP, 95 if q < 50 else 215):
         fusion.encode(session, raw, output, work, W, H, q, True, False, detail,
                       dynamic=dynamic, i2=True, neural_step=step)
         _, _, net, side, residual = fusion.unpack(output)
         base = np.fromfile(work/"filtered.yuv", "<i2")
         fused = wrap(0, output.read_bytes())
-        if reference is None or len(fused) < len(best):
+        if len(fused) < len(best):
             errors = score((base + decode(residual) - 512).clip(0, 1023))
-            if reference is None:
-                best, reference = fused, errors
-            elif not warning(errors, reference):
+            if not warning(errors, reference):
                 best = fused
         fusion.pack(output, W, H, net, side)
         pure = wrap(0, output.read_bytes())
         if len(pure) < len(best) and not warning(score(base), reference):
             best = pure
-        if step == fusion.I2_STEP:
-            if traditional is None:
-                traditional = wrap(1, detail(raw))
-            if len(traditional) < len(best) and not warning(score(decode(unwrap(traditional)[1])), reference):
-                best = traditional
-                if simple:
-                    break
+        if step == fusion.I2_STEP and simple and best is anchor:
+            break
         if len(pure) >= len(best):
             continue
         path = work/"diff.yuv"

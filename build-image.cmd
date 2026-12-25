@@ -13,6 +13,7 @@ if not exist "%PY%" python -m venv build\image-env || exit /b 1
 "%PY%" -c "import onnxruntime" 2>nul || "%PY%" -m pip install --only-binary=:all: onnxruntime-directml==1.24.4 || exit /b 1
 "%PY%" -m PyInstaller --noconfirm --clean --onedir --name ipl-image --contents-directory image-runtime --workpath build\image-work --specpath build --distpath build\image-dist ^
   --collect-binaries onnxruntime --add-data "%CD%\uhd\r5.onnx;uhd" ^
+  --add-data "%CD%\uhd\r5-fp16.onnx;uhd" ^
   --add-data "%CD%\build\image-env\Lib\site-packages\onnxruntime\LICENSE;onnxruntime" ^
   --add-data "%CD%\build\image-env\Lib\site-packages\onnxruntime\ThirdPartyNotices.txt;onnxruntime" ipl_image.py || exit /b 1
 copy /Y "build\image-dist\ipl-image\ipl-image.exe" "build\ipl-image.exe" >nul || exit /b 1

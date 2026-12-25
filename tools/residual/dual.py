@@ -2,12 +2,10 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
-import shutil
-import subprocess
 from tempfile import TemporaryDirectory
 import numpy as np
 
-from bench import cached_base, OUT, LAB, N, PLAN, RD, FF, original, samples, rows, sha, quality
+from bench import cached_base, OUT, N, RD, original, samples, rows, sha, quality
 from condition import train, restore
 from trial import check
 import entropy_bulk as entropy
@@ -15,21 +13,12 @@ import entropy_bulk as entropy
 FROST = RD/'tail2024/frost'
 DEST = OUT.parent/'dual'
 DEST.mkdir(exist_ok=True)
-GPUCAND = LAB/'Reports/p2-wave-1218-1759/teacher/gpucand'
 PROOF = {r['stem']:r for r in rows(FROST/'proof.csv')}
 BASE = next(r for r in rows(OUT.parent/'ledger/routes378.csv') if r['frame']=='H3')
 
 
 def frozen(pic, frame='H3'):
-    graph = json.loads((GPUCAND/'metric.json').read_bytes())['graph']
-    args = ('-f rawvideo -pixel_format yuv420p10le -video_size 3840x2160 -color_range pc '
-            '-colorspace bt709 -color_primaries bt709 -color_trc iec61966-2-1 -chroma_sample_location center -i').split()
-    with TemporaryDirectory(dir=DEST) as d:
-        shutil.copyfile(GPUCAND/'model.json',Path(d)/'model.json')
-        subprocess.run([FF,'-nostdin','-v','error','-filter_complex_threads','1',*args,'pipe:0',*args,
-                        PLAN[frame]['path'],'-filter_complex',graph,'-frames:v','1','-f','null','NUL'],
-                       input=pic,cwd=d,check=True)
-        return json.loads((Path(d)/'vmaf.json').read_bytes())['frames'][0]['metrics']['vmaf']
+    raise RuntimeError("1080p VMAF and its cached scores are disabled. Use native vmaf_v1.0.16_1d5h_2160.")
 
 
 def inputs(stem):

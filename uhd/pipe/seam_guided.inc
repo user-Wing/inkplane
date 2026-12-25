@@ -15,7 +15,8 @@ static V unpackSeams(const V& payload,V& control) {
   control.assign(payload.begin()+8,payload.begin()+8+n);
   return V(payload.begin()+8+n,payload.end());
 }
-static V guidedSeams(V& raw,int w,int h,const vector<Job>& jobs,int q,const uint8_t* orig,const V& controls) {
+template<class Buffer>
+static V guidedSeams(Buffer& raw,int w,int h,const vector<Job>& jobs,int q,const uint8_t* orig,const V& controls) {
   V chosen;
   size_t pos=0;
   for (int axis=0;axis<2;++axis) {
@@ -33,7 +34,7 @@ static V guidedSeams(V& raw,int w,int h,const vector<Job>& jobs,int q,const uint
           const int x=r.x+(axis?a+b:0),y=r.y+(axis?0:a+b);
           idx[b]=size_t(y)*w+x;
           if (line<3 || line+2>=size) continue;
-          for (int j=-3;j<=2;++j) v[b][j+3]=readSample(raw.data(),int(idx[b])+j*step);
+          for (int j=-3;j<=2;++j) v[b][j+3]=readSample(&raw[0],int(idx[b])+j*step);
           const int* s=v[b];
           const int gap=s[3]-s[2], sl=s[2]-s[1],sr=s[4]-s[3];
           const int local=max({abs(sl),abs(sr),abs(s[1]-s[0]),abs(s[5]-s[4])});

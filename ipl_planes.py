@@ -182,7 +182,7 @@ def encode_tile(session, work, planes, opts):
             yield encode_uhd(raw, q, preset)
             return
         # Previews, partial tiles and other component grids use the generic codec.
-        preset = "p1-fast" if preset == "p1-ties" else "p2"
+        preset = "p1-fast" if preset in ("p1-ties", "p1-color", "p1-pure") else "p2"
 
     def traditional(src, dst, name, q):
         info = core(session, "enc", name, src, dst, "--width", w, "--height", h, "--q", q)
@@ -216,15 +216,17 @@ def encode_tile(session, work, planes, opts):
             yield traditional(raw, stream, preset, q)
         else:
             session.convert = ipt420 if opts.colorspace == "ipt" else fusion.convert
-            def detail(diff, level=q):
+            def detail(diff, level=q, name="preset2"):
                 if preset == "p1":
                     return traditional(diff, work/"detail.ink", "p1-gs", 2*q)
                 if (w, h) != (fusion.W, fusion.H):
                     return traditional(diff, work/"detail.ink", "p2", q)
-                return encode_uhd(diff, level, "preset2")
+                return encode_uhd(diff, level, name)
 
             if adaptive:
-                yield ipl_adaptive.encode(session, raw, stream, work, q, opts.dynamic, detail)
+                yield ipl_adaptive.encode(
+                    session, raw, stream, work, q, opts.dynamic, detail,
+                    lambda name: quantizer(name, opts.crf, opts.colorspace))
                 return
             fusion.encode(session, raw, stream, work, w, h, q, True, False, detail,
                           dynamic=opts.dynamic, i2=preset == "i2")
@@ -249,6 +251,14 @@ def encode_tile(session, work, planes, opts):
             yield ipc(session, work, name, diff.shape, bits, diff, rq)
 
 
+def decode_uhd(session, packet):
+    data = uhd.decode(packet, cpu=session.requested == "cpu", devices=session.devices,
+                      r5_fp16=getattr(session, "r5_fp16", False))
+    w, h = 3840, 2160
+    planes = np.split(np.frombuffer(data, "<u2"), (w*h, w*h + w*h//4))
+    return [p.reshape(shape) for p, shape in zip(planes, shapes(w, h, "yuv420"))]
+
+
 def decode_tile(session, work, w, h, opts, packets):
     layout, bits = shapes(w, h, opts.pix_fmt), opts.depth
     raw, stream = work/"decoded.raw", work/"tile.ipl"
@@ -261,16 +271,14 @@ def decode_tile(session, work, w, h, opts, packets):
             raise ValueError("Invalid lossless component")
         return [tensor[:rows, :cols, i].astype(dtype(bits)) for i,(rows,cols) in enumerate(layout)]
     if opts.pix_fmt == "yuv420" and bits == 10 and opts.mode != "neural":
+        if opts.preset in uhd.PRESETS and (w, h) == (3840, 2160):
+            return decode_uhd(session, next(packets))
         packet, restore_detail = next(packets), None
-        native = opts.preset in uhd.PRESETS
         if opts.preset == "i1" and (w, h) == (fusion.W, fusion.H):
             kind, packet, restore_detail = ipl_adaptive.unwrap(packet)
-            native = kind == "traditional"
+            if kind == "traditional":
+                return decode_uhd(session, packet)
         stream.write_bytes(packet)
-        if native and (w, h) == (3840, 2160):
-            raw.write_bytes(uhd.decode(packet, cpu=session.requested == "cpu", devices=session.devices))
-            with raw.open("rb") as f:
-                return read_planes(f, w, h, opts.pix_fmt, bits)
         # Older IPJ payloads used the visible dimensions even on odd edges.
         pw, ph = check_size(stream, w, h, opts.mode, allow_even=opts.mode == "fusion" and opts.colorspace == "yuv")
         if opts.mode == "fusion":

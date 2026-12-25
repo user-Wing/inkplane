@@ -23,7 +23,8 @@
           const auto addr=rows+16*(group*8192+index);
           return _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(addr)));
         };
-        const unsigned bin=n>127?8:n>63?7:n>31?6:n>15?5:n>7?4:n>3?3:n>1?2:n;
+        unsigned long bit;
+        const unsigned bin=_BitScanReverse(&bit,unsigned(n))?min(8u,unsigned(bit)+1):0;
         if(bins){
           bins->push_back(code | (unsigned(pr)<<16) | (bin<<28) | (uint64_t(local[code]&15)<<33));
           return 0;
@@ -70,19 +71,16 @@
       zero[c].add(x);
       if(type>=6){near[key(c)].add(x);recent=((recent<<1)|x)&15;}
     }
-    int signProb(int a,int d,int flat,int width,int v=-1){
-      return signContext(a+25*(d+16*flat),width,v);
+    static int signCode(int k,int width){return 4096+k+800*(width==8?0:width==16?1:2);}
+    void addSign(int k,int width,int bit){
+      if(type>=8)prior.add(signCode(k,width),bit);
+      ink[k].add(bit);level[k%25].add(bit);
     }
     int signContext(int k,int width,int v){
-      const int a=k%25;
-      const int fallback=level[a].estimate(2048,4);
+      const int fallback=level[k%25].estimate(2048,4);
       int p=clampi(ink[k].estimate(fallback,16),1,4095);
-      if(type>=8){
-        const int c=4096+k+800*(width==8?0:width==16?1:2);
-        p=prior.predict(c,ink[k].total,p);
-        if(v>=0)prior.add(c,v);
-      }
-      if(v>=0){ink[k].add(v);level[a].add(v);}
+      if(type>=8)p=prior.predict(signCode(k,width),ink[k].total,p);
+      if(v>=0)addSign(k,width,v);
       return p;
     }
   } swift;

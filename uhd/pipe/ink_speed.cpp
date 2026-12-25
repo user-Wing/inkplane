@@ -9,6 +9,8 @@
 
 #include "pipe.hpp"
 extern const signed char* priorModel();
+extern unsigned char* mapR5(const char* name,size_t bytes);
+extern void unmapR5(unsigned char* data);
 #define main ipc1_plane_main
 #include "ipc1.cpp"
 #undef main
@@ -312,7 +314,14 @@ static void runChromaPairs(vector<Job>& jobs,int workers,int nY,int nC,Work work
 #include "encode.inc"
 
 struct PostOnly { int wanted; int base=0; int mesh=0; V body; vector<Job> jobs; };
-V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, const char* audit=nullptr, int recode=0, V* recoded=nullptr, PostOnly* post=nullptr,int recodeRich=0,bool recodeCarry=false,int recodeSpectral=0,int recodeExtra=0,int recodeCDF=0,int recodeStep=0,array<V,3>* target=nullptr) {
+// Per-worker storage, indexed by tile rather than by OS thread.
+struct R5Output {
+  uint8_t* pixels;
+  int coeff[16*20+2*4*8];
+  vector<vector<int>> samples;
+  vector<int16_t> delta;
+};
+V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, const char* audit=nullptr, int recode=0, V* recoded=nullptr, PostOnly* post=nullptr,int recodeRich=0,bool recodeCarry=false,int recodeSpectral=0,int recodeExtra=0,int recodeCDF=0,int recodeStep=0,array<V,3>* target=nullptr,R5Output* output=nullptr) {
   // IPE1 changes only the causal probability estimators. The trial
   // entropy model is never visible to the decoder.
   const int models=inputPacket.size()>14&&!memcmp(inputPacket.data(),"IPE1",4)?inputPacket[4]:0;
@@ -417,7 +426,7 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
   ck(workers >= 1 && workers <= 32);
   ck(stream.size()>=envelope);
   const int w = int(getLE(stream, 8, 2)), h = int(getLE(stream, 10, 2));
-  V recon(pictureSize(w, h));
+  const size_t bytes=pictureSize(w,h);
   auto jobs = unpackFrame(stream, w, h);
   const bool lift=stream[3]=='L';
   ck(!lift || (experiment && !cfl && !recode));
@@ -479,6 +488,16 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
   ck(!carry || (richDecoder && (experiment & X_BLOCK)));
   ck(!recodeCarry || (recodeRich && (!carry || transcode) && (experiment & X_BLOCK)));
   vector<uint16_t> cflY,cflU;
+  const bool pairs=swift && cross && nC>1 && !linked && !carry && !extraAC;
+  const bool deferFilter=output && patch && !patch->cross && !(experiment & X_SEAM_LAST) && fx && !original[4];
+  // A complete tiled picture overwrites every sample. Its unfiltered Y
+  // and U guides can be read directly from the shared 4K output.
+  const bool direct=deferFilter && w==3840 && h==2160 && pairs && !cfl &&
+      none_of(jobs.begin(),jobs.begin()+nY,[](const Job& j){return waveTile(j.bitstream);});
+  V recon(direct?0:bytes);
+  auto* pixels=direct?output->pixels:recon.data();
+  if(direct)output->samples.resize(jobs.size());
+  vector<vector<uint16_t>> guides(pairs?nC:0);
   struct Seed {
     decltype(AC::p) probabilities,slow;
     vector<AC::Specialist> experts;
@@ -505,6 +524,11 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
     }
   } seed,outSeed,uvSeed;
   const CoarseGuide guideGrid=coarseWrap.empty()?CoarseGuide{}:readCoarse(coarseWrap,w,h);
+  const bool rows=direct && swift==9 && !(flags&64) && workers>=int(jobs.size());
+  mutex lock;
+  condition_variable readyRows;
+  vector<int> produced(rows?jobs.size():0);
+  bool failed=false;
   const auto decodeJob = [&](Job& job) {
     if (!job.compactQ && waveTile(job.bitstream)) {
       ck(!job.component && experiment && !recoded && !audit && !linked);
@@ -522,9 +546,13 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
     const bool luma = job.component == 0;
     ck(hdr.version == (luma ? 15 : 3) && hdr.d == 10 && hdr.f == flags && hdr.tools == tools &&
        hdr.qm == qm && hdr.w == job.rect.w && hdr.h == job.rect.h && !hdr.tagged);
+    const int index=int(&job-jobs.data());
+    auto* samples=direct?&output->samples[index]:nullptr;
     Pic p(hdr.w, hdr.h, hdr.d, hdr.q, hdr.f, hdr.qm, false,
-          V(job.bitstream.begin() + hdr.size, job.bitstream.end()), hdr.tools, hdr.qmProfile);
+          V(job.bitstream.begin() + hdr.size, job.bitstream.end()), hdr.tools, hdr.qmProfile,samples);
     p.setExperiment(experiment);
+    p.fastIntra=p.nativeFast=swift==9 && !Pic::envOn("INK_P2_SCALAR");
+    p.cacheShape=swift==9;
     p.lumaExperiment=luma && (experiment & X_NEW);
     p.stepLift=luma && lift;
     p.boundaryMap=luma && ((experiment | (post?post->wanted:0)) & X_DEBLOCK);
@@ -544,7 +572,9 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
     if (luma && warpLuma) {p.macroWarp=true;p.io.p.resize(NCTX_R18+85,2048);}
     vector<uint16_t> localY,localU;
     if (cross && job.component==2) {
-      if (nC>1) localU=cropGuide(cflU,(w+1)/2,job.rect);
+      if (rows) localU.resize(size_t(hdr.w)*hdr.h);
+      else if (pairs) localU=blockChroma420(pixels,w,h,job.rect);
+      else if (nC>1) localU=cropGuide(cflU,(w+1)/2,job.rect);
       p.chromaUQ3=nC>1 ? &localU : &cflU;
     }
     if (!luma && ((cross && job.component==2) || ((extraAC|recodeExtra)&1))) p.io.p.resize(NCTX_R18+47,2048);
@@ -614,8 +644,11 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
       p.linkedX=job.rect.x; p.linkedY=job.rect.y;
     }
     if (!luma && (experiment & X_BLOCK)) {
-      if (nC>1) localY=cropGuide(cflY,(w+1)/2,job.rect);
-      p.lumaQ3=nC>1 ? &localY : &cflY;
+      if (pairs) p.lumaQ3=&guides[(&job-jobs.data()-nY)%nC];
+      else {
+        if (nC>1) localY=cropGuide(cflY,(w+1)/2,job.rect);
+        p.lumaQ3=nC>1 ? &localY : &cflY;
+      }
     }
 
     std::unique_ptr<NtTrace> trace;
@@ -634,7 +667,43 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
       }
     }
     if(swift)p.io.swift.init(p.io.p.size(),swift==9 || (swift>=6 && luma),swift,job.component);
+    auto* dst=pixels+sourcePos(w,h,job,0);
+    const int stride=luma?w:(w+1)/2;
+    int sent=0,got=0;
+    if(rows) p.rowSync=[&](int y){
+      // Publish completed rows only. CfL samples one extra luma row
+      // below the current block. V waits for U (which already waited for Y).
+      if(y>sent && job.component!=2){
+        p.outputPlane10(dst,stride,sent,y);
+        sent=y;
+        {lock_guard<mutex> guard(lock);produced[index]=y;}
+        readyRows.notify_all();
+      }
+      if(luma || y>=hdr.h || got==hdr.h)return;
+      const bool u=job.component==1;
+      const int end=min(hdr.h,y+64+int(u));
+      auto r=job.rect;
+      {unique_lock<mutex> guard(lock);
+        readyRows.wait(guard,[&]{
+          if(failed)return true;
+          if(!u)return produced[index-nC]>=end;
+          for(int k=0;k<nY;++k){
+            auto a=jobs[k].rect;
+            if(a.x>=2*(r.x+r.w) || a.x+a.w<=2*r.x || a.y+a.h<=2*(r.y+got))continue;
+            if(produced[k]<min(a.h,2*(r.y+end)-a.y))return false;
+          }
+          return true;
+        });
+        ck(!failed);
+      }
+      r.y+=got;r.h=end-got;
+      auto buf=u?blockLuma420(pixels,w,h,r):blockChroma420(pixels,w,h,r);
+      auto& guide=u?guides[index-nY]:localU;
+      copy(buf.begin(),buf.end(),guide.begin()+size_t(got)*r.w);
+      got=end;
+    };
     p.run();
+    if(rows && job.component!=2)p.rowSync(hdr.h);
     if (target) {
       encoder->flushEnc();
       (*target)[job.component]=std::move(encoder->b);
@@ -648,14 +717,51 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
       trace->finish(dst.c_str(),p.io.b,p.io.pos);
     }
     if (p.boundaryMap) { job.edgeW=p.W/4+1; job.edges=std::move(p.lfEdges); }
-    p.outputPlane10(recon.data()+sourcePos(w,h,job,0),luma?w:(w+1)/2);
+    if(!rows || job.component==2)p.outputPlane10(dst,stride);
+    if (samples) p.rec.swap(*samples);
     if (mirror) {
       mirror->flushEnc();
       // ICT2 carries Q once per plane and no per-tile header.
       job.bitstream=job.compactQ ? std::move(mirror->b) : wrap(p,nullptr,flags,mirror->b);
     }
   };
-  if (experiment & X_BLOCK) {
+  if(rows){
+    // Submit in Y/U/V order. No waiting job precedes its producers.
+    for(int i=0;i<nC;++i){
+      auto r=jobs[nY+i].rect;
+      guides[i].resize(size_t(r.w)*r.h);
+    }
+    runJobs(jobs,workers,[&](Job& job){
+      try {decodeJob(job);}
+      catch(...){
+        {lock_guard<mutex> guard(lock);failed=true;}
+        readyRows.notify_all();
+        throw;
+      }
+    },0,int(jobs.size()));
+  }else if (pairs) {
+    // A chroma rectangle can straddle several Y tiles. Its last producer
+    // can run U then V on the same worker, using the unfiltered Y guide.
+    vector<unsigned> needed(nC);
+    for (int i=0;i<nC;++i) {
+      const Rect uv=jobs[nY+i].rect;
+      for (int j=0;j<nY;++j) {
+        const Rect y=jobs[j].rect;
+        if (y.x<2*(uv.x+uv.w) && y.x+y.w>2*uv.x && y.y<2*(uv.y+uv.h) && y.y+y.h>2*uv.y)
+          needed[i]|=1u<<j;
+      }
+    }
+    atomic<unsigned> ready{0};
+    runJobs(jobs,workers,[&](Job& job) {
+      decodeJob(job);
+      const unsigned bit=1u<<(&job-jobs.data()),done=ready.fetch_or(bit)|bit;
+      for (int i=0;i<nC;++i) if ((needed[i]&bit) && (needed[i]&done)==needed[i]) {
+        guides[i]=blockLuma420(pixels,w,h,jobs[nY+i].rect);
+        decodeJob(jobs[nY+i]);
+        decodeJob(jobs[nY+nC+i]);
+      }
+    },0,nY);
+  } else if (experiment & X_BLOCK) {
     runJobs(jobs,(linked || carry || recodeCarry)?1:workers,decodeJob,0,nY);
     cflY=blockLuma420(recon.data(),w,h);
     if (cross) {
@@ -684,10 +790,18 @@ V decodeFrame(const V& inputPacket, int workers, InkLayout& layout, V& icc, cons
   }
   if (boundaryFilterOn(experiment)) {
     const int baseQ=lumaTileQ(jobs[0].bitstream);
-    if (!control.empty() && !(experiment & X_SEAM_LAST)) guidedSeams(recon,w,h,jobs,baseQ,nullptr,control);
-    reduceEdges(recon,w,h,jobs,baseQ,experiment & (control.empty() ? ~0 : ~X_TILE),workers);
+    if (!control.empty() && !(experiment & X_SEAM_LAST)) guidedSeams(pixels,w,h,jobs,baseQ,nullptr,control);
+    reduceEdges(pixels,w,h,jobs,baseQ,experiment & (control.empty() ? ~0 : ~X_TILE),workers,direct?&output->delta:nullptr);
   }
   layout=yuvLayout(w,h);
+  // Only defer the last independent filter. Other layouts finish on CPU
+  // and pass an identity table to the R5 shaders.
+  if (deferFilter) {
+    int* r5Patch=output->coeff;
+    for (const auto& row:patch->coeff) r5Patch=copy(row.begin(),row.end(),r5Patch);
+    for (int c=1;c<3;++c) for (const auto& row:table[c]) r5Patch=copy(row.begin(),row.end(),r5Patch);
+    return recon;
+  }
   if (patch) recon=patch->apply(recon,w,h,table,workers);
   else if (filtered) recon=experiment & X_RU ? applyRU(recon,w,h,table,ru,experiment & X_MIX_BANK) : experiment & X_WIENER ? orientedRestore(recon,w,h,table,workers) : applyFilter(recon,w,h,table,workers);
   if (experiment & X_SEAM_LAST) {
@@ -857,9 +971,34 @@ int main(int argc, char** argv) {
   try {
     const string command = argc > 1 ? argv[1] : "";
     if (argc == 3 && command == "speed-microbench") speedMicrobench(argv[2]);
+    else if (argc == 2 && command == "dec-r5") {
+      int workers; size_t size; string tag;
+      R5Output output{};
+      string mapped;
+      unique_ptr<uint8_t,decltype(&unmapR5)> raw(nullptr,unmapR5);
+      size_t capacity=0;
+      while (cin>>workers>>size>>tag) {
+        InkLayout layout{}; V icc;
+        fill(begin(output.coeff),end(output.coeff),0);
+        constexpr size_t bytes=3840*2160*3;
+        ck(size>=8 && size<=(256u<<20));
+        if (tag!=mapped || size>capacity) {
+          capacity=max(size,bytes+sizeof(output.coeff));
+          raw.reset(mapR5(tag.c_str(),capacity));
+          ck(raw!=nullptr);
+          mapped=tag;
+        }
+        output.pixels=raw.get();
+        V packet(raw.get(),raw.get()+size);
+        V data=decodeFrame(packet,workers,layout,icc,nullptr,0,nullptr,nullptr,0,false,0,0,0,0,nullptr,&output);
+        ck(layout.w==3840 && layout.h==2160 && (data.empty() || data.size()==bytes));
+        if (!data.empty()) memcpy(raw.get(),data.data(),bytes);
+        memcpy(raw.get()+bytes,output.coeff,sizeof(output.coeff));
+        cout.put('1').flush();
+      }
+    }
     else if (argc == 4 && command == "finish-r5") {
-      V data=loadFile(argv[2]);
-      if (data.size()!=3840*2160*3) return 2;
+      V data=readRaster(argv[2],3840*2160*3);
       finishColor(data,3840,2160,3);
       saveFile(argv[3],data);
     }

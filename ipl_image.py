@@ -40,6 +40,7 @@ def options(argv):
     p.add_argument("-depth", type=int, choices=DEPTHS)
     p.add_argument("-colorspace", type=str.lower, choices=("ipt", "yuv"))
     p.add_argument("-device", choices=("auto", *fusion.WORKERS), default="auto")
+    p.add_argument("-r5-fp16", action="store_true", help="allow mixed-precision R5 GPU decoding (pixels may differ)")
     p.add_argument("-batch-state", type=Path, help="share an existing scratch directory across one batch of encodes")
     probe = p.add_mutually_exclusive_group()
     probe.add_argument("-devices", action="store_true")
@@ -70,6 +71,8 @@ def options(argv):
     if not opt.folder and not opt.output.parent.is_dir():
         p.error("output directory does not exist")
     opt.encode = opt.folder or opt.output.suffix.lower() == ".ipl"
+    if opt.encode and opt.r5_fp16:
+        p.error("-r5-fp16 is a decoder option")
     if opt.batch_state and (not opt.encode or not opt.batch_state.is_dir()):
         p.error("-batch-state requires an existing directory and an encoding job")
     if opt.thumbnail:
@@ -314,6 +317,7 @@ def run_one(opt):
     session = fusion.Session(None if opt.device == "auto" else opt.device, batch=opt.batch_state)
     session.fine_batch = getattr(opt, "fine_batch", None)
     session.devices = set()
+    session.r5_fp16 = opt.r5_fp16
     try:
         if opt.devices:
             session.requested = "d3d12-linalg"

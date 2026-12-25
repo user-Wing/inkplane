@@ -1,6 +1,7 @@
 """Offline curve and I1 payload tests without neural weights."""
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 import numpy as np
 from unittest.mock import patch
@@ -49,6 +50,39 @@ class Adaptive(unittest.TestCase):
             _, restored, combine = adaptive.unwrap(wire)
             self.assertEqual(restored, raw)
             self.assertEqual(combine(path, base.tobytes()), base.tobytes())
+
+    def test_color_fields_before_native_skip(self):
+        uhd = adaptive.uhd
+        masks = []
+
+        def emit(work, engine, command, *args, options=None):
+            self.assertEqual(engine, "pipe")
+            if command == "enc-fine-d3d12":
+                self.assertEqual(args[3:5], (1, 1))
+                self.assertEqual((options["INK_X_SURFACE"], options["INK_FIELD_LIMIT"]), ("3", "256"))
+                self.assertNotIn("INK_X_REVERSE_QUANT", options)
+                masks.append(options["INK_FIELD_MASK"])
+            if command == "compact-header":
+                size = 20 if masks[-1] == "31" else 17
+                (work / "short").write_bytes(b"ICRE" + bytes(size))
+
+        with TemporaryDirectory() as tmp, patch.object(uhd, "_run", emit):
+            self.assertEqual(uhd._color(Path(tmp), 63, "auto")[0], b"ICRH" + bytes(20))
+            self.assertEqual(masks, ["31"])
+            self.assertEqual(uhd._color(Path(tmp), 64, "d3d12")[0], b"ICRH" + bytes(17))
+            self.assertEqual(masks, ["31", "31", "0"])
+            with self.assertRaises(ValueError):
+                uhd._color(Path(tmp), 38, "cpu")
+
+    def test_pure_uses_regional_search(self):
+        uhd = adaptive.uhd
+        with TemporaryDirectory() as tmp, patch.object(uhd, "_ties", return_value=(b"", {})) as ties:
+            src = Path(tmp) / "frame"
+            with src.open("wb") as fp:
+                fp.truncate(uhd.FRAME)
+            for preset in ("p1-ties", "p1-pure"):
+                uhd.encode(src, 49, preset, "d3d12")
+                self.assertEqual(ties.call_args.kwargs["pure"], preset == "p1-pure")
 
     def test_selection_without_worker(self):
         with patch.object(texture, "worker", return_value=Path("missing.exe")):

@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
@@ -661,7 +662,7 @@ struct Pic {
   Fit localLine;
   bool proposeLocalLine = true;
 
-  Pic(int ww, int hh, int dd, int qq, int ff, int qmm, bool ee, V b, int tools = 0, int profile = 0)
+  Pic(int ww, int hh, int dd, int qq, int ff, int qmm, bool ee, V b, int tools = 0, int profile = 0, vector<int>* reuse = nullptr)
       : w(ww), h(hh), d(dd), q(qq), flags(ff), qm(qmm), enc(ee),
         io(ee, move(b), contextsFor(ff, tools)), railTools(tools), qmProfile(profile) {
     ck(w > 0 && h > 0 && w <= 65535 && h <= 65535 && I(w) * h <= 100000000);
@@ -673,6 +674,7 @@ struct Pic {
     mx = (1 << d) - 1;
     W = (w + 63) / 64 * 64;
     H = (h + 63) / 64 * 64;
+    if (reuse) rec.swap(*reuse);
     rec.assign(size_t(W) * H, (mx + 1) / 2);
     nz.assign(size_t(W / 4 + 1) * (H / 4 + 1), 0);
     if (enc) {
@@ -1075,7 +1077,7 @@ struct Pic {
     txMats(bw, type, &unused, &horizontal);
     if (bh == bw) vertical = horizontal;
     else txMats(bh, type, &unused, &vertical);
-    if (enc && d == 10 && type == 0 && inverseDct10(bw, bh, co, out, vertical)) return;
+    if (d == 10 && type == 0 && inverseDct10(bw, bh, co, out, vertical)) return;
     // Same two rounded sums, omitting zero terms. Sparse trial residuals are
     // common in chroma and otherwise pay for a dense inverse on every proposal.
     int nzV[32 * 32], nzValue[32 * 32], offsets[33]{}, columns[32];
@@ -1608,7 +1610,7 @@ struct Pic {
                        : io.bit(c,last>=0);
     if (!enc) fill_n(co, count, 0);
     if (any && (flags & F_REVERSE_COEFF)) {
-      if(fastIntra && enc && !io.mirror && !io.richMode && !io.projected && !io.boundary && io.stepSyntax!=3 && !dq)
+      if(fastIntra && !io.mirror && !io.richMode && !io.projected && !io.boundary && io.stepSyntax!=3 && !dq)
         codeReverseCoeff<true>(bw, bh, s, g, zz, last, co, qs,false);
       else codeReverseCoeff<false>(bw, bh, s, g, zz, last, co, qs,dq);
     } else if (any) {
@@ -3066,6 +3068,7 @@ struct Pic {
 #include "macro_residual.inc"
 #include "surface.inc"
 #include "color_field.inc"
+  std::function<void(int)> rowSync;
   void run() {
     const bool deltaQ=lumaExperiment && (experiment & X_AQ);
     const int baseQ=q,defaultLambda=rdLambdaQ8;
@@ -3079,6 +3082,7 @@ struct Pic {
       for (int x = 0; x < W; x += 64) lineHeader(x);
     for (int y = 0; y < H; y += 64)
       for (int x = 0; x < W; x += 64) {
+        if(!x && rowSync) rowSync(y);
         if(io.sparseUndo)io.undo.clear();
         size_t start=io.pos;
         if(route)tuneRegion(x,y,defaultLambda);
